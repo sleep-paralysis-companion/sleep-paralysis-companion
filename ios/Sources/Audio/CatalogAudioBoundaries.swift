@@ -327,7 +327,11 @@ actor CatalogAudioCacheCoordinator {
             for: asset,
             state: asset.delivery == .bundled ? .availableOffline : fallbackState
         )
-        try await index.save(value)
+        if asset.delivery == .bundled {
+            try? await index.save(value)
+        } else {
+            try await index.save(value)
+        }
         return value
     }
 
@@ -348,10 +352,10 @@ actor CatalogAudioCacheCoordinator {
             try validateRemoteURL(url)
         }
         if asset.delivery == .bundled {
-            if let current = try await index.metadata(assetID: asset.id) {
-                try await index.save(replacing(current, state: .availableOffline, lastAccessedAt: Date()))
+            if let current = try? await index.metadata(assetID: asset.id) {
+                try? await index.save(replacing(current, state: .availableOffline, lastAccessedAt: Date()))
             } else {
-                try await index.save(metadata(for: asset, state: .availableOffline, lastAccessedAt: Date()))
+                try? await index.save(metadata(for: asset, state: .availableOffline, lastAccessedAt: Date()))
             }
         } else {
             if let current = try await index.metadata(assetID: asset.id) {
@@ -509,10 +513,10 @@ actor CatalogAudioCacheCoordinator {
             else {
                 return nil
             }
-            if let current = try await index.metadata(assetID: asset.id) {
-                try await index.save(replacing(current, state: .availableOffline, lastAccessedAt: Date()))
+            if let current = try? await index.metadata(assetID: asset.id) {
+                try? await index.save(replacing(current, state: .availableOffline, lastAccessedAt: Date()))
             } else {
-                try await index.save(metadata(for: asset, state: .availableOffline, lastAccessedAt: Date()))
+                try? await index.save(metadata(for: asset, state: .availableOffline, lastAccessedAt: Date()))
             }
             return bundledURL
         }

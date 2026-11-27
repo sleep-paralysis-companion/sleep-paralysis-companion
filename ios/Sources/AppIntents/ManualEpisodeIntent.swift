@@ -18,16 +18,17 @@ nonisolated enum SleepSessionAudioAction: String, AppEnum, Codable, Sendable {
 final class SleepSessionAudioIntentBridge {
     static let shared = SleepSessionAudioIntentBridge()
 
-    private var handler: (@MainActor (SleepSessionAudioAction) -> Bool)?
+    private var handler: (@MainActor (SleepSessionAudioAction, Bool) async -> Bool)?
 
     private init() {}
 
-    func install(handler: @escaping @MainActor (SleepSessionAudioAction) -> Bool) {
+    func install(handler: @escaping @MainActor (SleepSessionAudioAction, Bool) async -> Bool) {
         self.handler = handler
     }
 
-    func perform(_ action: SleepSessionAudioAction) -> Bool {
-        handler?(action) ?? false
+    func perform(_ action: SleepSessionAudioAction, presentSession: Bool = false) async -> Bool {
+        guard let handler else { return false }
+        return await handler(action, presentSession)
     }
 }
 
@@ -142,7 +143,10 @@ struct ManualEpisodeIntent: AudioPlaybackIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        try ManualEpisodeActivationStore.live().enqueue(action: action)
+        let handled = await SleepSessionAudioIntentBridge.shared.perform(action, presentSession: true)
+        if !handled {
+            try ManualEpisodeActivationStore.live().enqueue(action: action)
+        }
         return .result()
     }
 }
@@ -165,7 +169,7 @@ struct SleepSessionPlaybackIntent: AudioPlaybackIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        let handled = await SleepSessionAudioIntentBridge.shared.perform(action)
+        let handled = await SleepSessionAudioIntentBridge.shared.perform(action, presentSession: false)
         if !handled {
             try ManualEpisodeActivationStore.live().enqueue(action: action)
         }

@@ -351,6 +351,37 @@ final class CatalogAudioBoundaryTests: XCTestCase {
         XCTAssertNotNil(sound)
     }
 
+    func testBundledSecondSleepPlaybackURLSucceedsWithEmptySQLiteCatalog() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spc-catalog-fk-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let database = try LocalDatabase(path: directory.appendingPathComponent("local.sqlite").path)
+        let cache = CatalogAudioCacheCoordinator(
+            remote: TestAudioRemote(),
+            index: LocalDatabaseCatalogAudioCacheIndex(database: database),
+            files: TestAudioFiles(),
+            transfer: TestAudioTransfer(files: TestAudioFiles(), data: Data(), error: nil, delayNanoseconds: 0),
+            capacity: TestAudioCapacity()
+        )
+        let service = CatalogAudioService(
+            remote: TestAudioRemote(),
+            catalogIndex: LocalDatabaseCatalogAudioMetadataIndex(database: database),
+            cache: cache
+        )
+
+        let secondSleep = try XCTUnwrap(
+            CatalogAudioManifest.bundled.assets.first(where: { $0.id == "second-sleep" })
+        )
+        let url = try await service.playbackURL(for: secondSleep, networkAvailable: true)
+        XCTAssertEqual(url.lastPathComponent, "spc_catalog_second-sleep_v1.m4a")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+
+        let state = try await service.state(for: secondSleep, networkAvailable: true)
+        XCTAssertEqual(state.state, .availableOffline)
+    }
+
     private func makeAsset(id: String, data: Data = Data("audio".utf8)) -> CatalogAudioAsset {
         CatalogAudioAsset(
             id: id,

@@ -54,6 +54,9 @@ struct AppRootView: View {
         .onChange(of: model.launchDestination) { _, _ in
             attemptManualEpisodeHandoff()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            attemptManualEpisodeHandoff()
+        }
         .safeAreaInset(edge: .top) {
             if let feedback = model.feedbackMessage,
                model.launchDestination != .authentication

@@ -745,4 +745,29 @@ final class SleepPlayerTests: XCTestCase {
         XCTAssertTrue(model.path.contains(.grounding))
         XCTAssertEqual(model.selectedCatalogAsset?.id, "second-sleep")
     }
+
+    @MainActor
+    func testSleepSessionIntentBridgeStartsAndResumesSecondSleep() async {
+        let model = makeTestAppModel()
+        model.setLaunchDestinationForTesting(.home)
+        model.startSleepSession()
+        model.minimizeSleepSession()
+
+        let started = await SleepSessionAudioIntentBridge.shared.perform(.startOrResume, presentSession: true)
+        XCTAssertTrue(started)
+        XCTAssertTrue(model.isSleepSessionPresented)
+        XCTAssertEqual(model.selectedCatalogAsset?.id, "second-sleep")
+        XCTAssertEqual(model.sleepSessionAudioStatus, .playing)
+
+        let paused = await SleepSessionAudioIntentBridge.shared.perform(.pause, presentSession: false)
+        XCTAssertTrue(paused)
+        XCTAssertEqual(model.sleepSessionAudioStatus, .paused)
+
+        let resumed = await SleepSessionAudioIntentBridge.shared.perform(.startOrResume, presentSession: false)
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(model.sleepSessionAudioStatus, .playing)
+        XCTAssertEqual(model.selectedCatalogAsset?.id, "second-sleep")
+
+        model.endSleepSession()
+    }
 }

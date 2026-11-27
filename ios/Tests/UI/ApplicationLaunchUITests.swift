@@ -490,6 +490,60 @@ final class ApplicationLaunchUITests: XCTestCase {
     }
 
     @MainActor
+    func testSleepSessionEpisodeButtonStartsAndTogglesSecondSleepAudio() {
+        let app = authenticatedApplication()
+        app.launch()
+
+        let weekly = app.buttons["Weekly"]
+        XCTAssertTrue(weekly.waitForExistence(timeout: 8))
+        weekly.tap()
+        let scared = app.buttons["I lie awake scared for a while"]
+        XCTAssertTrue(scared.waitForExistence(timeout: 8))
+        scared.tap()
+        let alone = app.buttons["No – I go through this alone"]
+        XCTAssertTrue(alone.waitForExistence(timeout: 8))
+        alone.tap()
+
+        XCTAssertTrue(app.buttons["comfortVoice.skip"].waitForExistence(timeout: 8))
+        app.buttons["comfortVoice.skip"].tap()
+
+        let continueBtn = app.buttons["Continue to comfort audio"]
+        XCTAssertTrue(continueBtn.waitForExistence(timeout: 8))
+        continueBtn.tap()
+
+        let saveSchedule = app.buttons["schedule.save"]
+        XCTAssertTrue(saveSchedule.waitForExistence(timeout: 8))
+        makeHittable(saveSchedule, in: app)
+        saveSchedule.tap()
+        acceptNotificationPermissionIfNeeded()
+
+        XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 12))
+        app.buttons["sleepSession.start"].tap()
+
+        let episodeBtn = app.buttons["sleepSession.episode"]
+        XCTAssertTrue(episodeBtn.waitForExistence(timeout: 8))
+        XCTAssertEqual(episodeBtn.label, "I just had an episode")
+
+        episodeBtn.tap()
+        XCTAssertTrue(
+            app.buttons["Pause grounding audio"].waitForExistence(timeout: 5),
+            "Expected 'I just had an episode' to start Second Sleep audio"
+        )
+
+        episodeBtn.tap()
+        XCTAssertTrue(
+            app.buttons["Resume grounding audio"].waitForExistence(timeout: 5),
+            "Expected tapping pause to transition to 'Resume grounding audio'"
+        )
+
+        episodeBtn.tap()
+        XCTAssertTrue(
+            app.buttons["Pause grounding audio"].waitForExistence(timeout: 5),
+            "Expected tapping resume to transition back to 'Pause grounding audio'"
+        )
+    }
+
+    @MainActor
     private func freshApplication(arguments: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["SPC_LOCAL_STORE_NAMESPACE"] = UUID().uuidString

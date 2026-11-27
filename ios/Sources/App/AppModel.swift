@@ -234,6 +234,7 @@ final class AppModel {
     @ObservationIgnored private var accountDeletionCoordinator: AccountDeletionCoordinator?
     @ObservationIgnored private var pendingAccountDeletionSession: ReauthenticatedSession?
     @ObservationIgnored private var activationTask: Task<Void, Never>?
+    @ObservationIgnored private var catalogPlaybackTask: Task<Void, Never>?
     @ObservationIgnored private var recordingLimitTask: Task<Void, Never>?
     @ObservationIgnored private var pendingRecordingClipID: UUID?
     @ObservationIgnored private var alarmSchedulingStates: [UUID: AlarmScheduleSchedulingState] = [:]
@@ -300,8 +301,8 @@ final class AppModel {
             }
             self.updateSleepSessionLiveActivityForPlayback()
         }
-        SleepSessionAudioIntentBridge.shared.install { [weak self] action in
-            self?.performSleepSessionAudioAction(action, presentSession: false) ?? false
+        SleepSessionAudioIntentBridge.shared.install { [weak self] action, presentSession in
+            await self?.handleSleepSessionIntent(action, presentSession: presentSession) ?? false
         }
         SystemAudioAssets.ensureDefaultSoundsInstalled()
         startForegroundAlarmMonitoring()
@@ -1176,7 +1177,9 @@ final class AppModel {
         self.audioExportURL = nil
     }
 
-    func play(_ clip: PersonalAudioClipMetadata) {
+    func play(_ clip: PersonalAudioClipMetadata, fallbackToSecondSleep: Bool = false) {
+        catalogPlaybackTask?.cancel()
+        catalogPlaybackTask = nil
         selectedCatalogAsset = nil
         catalogAudioPlayer.stop()
         Task { @MainActor [weak self] in
@@ -1187,9 +1190,13 @@ final class AppModel {
                 playbackState = audioController.playbackState
                 updateSleepSessionLiveActivityForPlayback()
             } catch {
-                audioController.showVisualFallback()
-                playbackState = .visualFallback
-                updateSleepSessionLiveActivityForPlayback()
+                if fallbackToSecondSleep {
+                    playCalmingSecondSleepAudio()
+                } else {
+                    audioController.showVisualFallback()
+                    playbackState = .visualFallback
+                    updateSleepSessionLiveActivityForPlayback()
+                }
             }
         }
     }
@@ -1199,8 +1206,12 @@ final class AppModel {
     }
 
     func playCatalogAsset(_ asset: CatalogAudioAsset) {
+        catalogPlaybackTask?.cancel()
+        catalogPlaybackTask = nil
         selectedCatalogAsset = asset
-        audioController.stopPlayback()
+        if audioController.playbackState != .idle {
+            audioController.stopPlayback()
+        }
 
         #if DEBUG
             if ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] != nil
@@ -1213,10 +1224,29 @@ final class AppModel {
             }
         #endif
 
-        Task { @MainActor [weak self] in
+        if asset.delivery == .bundled,
+           let resourceName = asset.bundledResourceName,
+           let bundledURL = SystemAudioAssets.bundledURL(for: resourceName)
+        {
+            catalogAudioPlayer.play(url: bundledURL, assetID: asset.id, streaming: false)
+            if case .failed = catalogAudioPlayer.state {
+                playbackState = .visualFallback
+            } else {
+                playbackState = .playing(asset.id)
+            }
+            updateSleepSessionLiveActivityForPlayback()
+            let service = catalogAudioService
+            catalogPlaybackTask = Task {
+                _ = try? await service.playbackURL(for: asset, networkAvailable: true)
+            }
+            return
+        }
+
+        catalogPlaybackTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let url = try await catalogAudioService.playbackURL(for: asset, networkAvailable: true)
+                guard !Task.isCancelled else { return }
                 let isStreaming = !url.isFileURL
                 catalogAudioPlayer.play(url: url, assetID: asset.id, streaming: isStreaming)
                 if case .failed = catalogAudioPlayer.state {
@@ -1226,6 +1256,7 @@ final class AppModel {
                 }
                 updateSleepSessionLiveActivityForPlayback()
             } catch {
+                guard !Task.isCancelled else { return }
                 playbackState = .visualFallback
                 updateSleepSessionLiveActivityForPlayback()
             }
@@ -1449,6 +1480,8 @@ final class AppModel {
     }
 
     func stopPlayback() {
+        catalogPlaybackTask?.cancel()
+        catalogPlaybackTask = nil
         cancelSleepTimer()
         audioController.stopPlayback()
         catalogAudioPlayer.stop()
@@ -1572,7 +1605,11 @@ final class AppModel {
         }
         switch action {
         case .startOrResume:
-            beginSleepSessionGrounding()
+            if isRecoveryPlaybackActive, case .paused = playbackState {
+                togglePlayback()
+            } else {
+                beginSleepSessionGrounding()
+            }
         case .pause:
             if case .playing = playbackState {
                 togglePlayback()
@@ -1927,12 +1964,12 @@ final class AppModel {
         switch postSupport {
         case .partnerVoice:
             if case let .personalClip(id) = recoveryAudioDefault,
-               let clip = personalClips.first(where: { $0.id == id })
+               let clip = personalClips.first(where: { $0.id == id && $0.availability == .ready })
             {
-                play(clip)
+                play(clip, fallbackToSecondSleep: true)
                 return
-            } else if let firstClip = personalClips.first {
-                play(firstClip)
+            } else if let firstClip = personalClips.first(where: { $0.availability == .ready }) {
+                play(firstClip, fallbackToSecondSleep: true)
                 return
             }
             playCalmingSecondSleepAudio()
@@ -1980,6 +2017,22 @@ final class AppModel {
         }
         guard action == .startOrResume else { return false }
         return requestManualGrounding()
+    }
+
+    private func handleSleepSessionIntent(
+        _ action: SleepSessionAudioAction,
+        presentSession: Bool
+    ) async -> Bool {
+        if launchDestination == .loading {
+            if activationTask == nil {
+                activate()
+            }
+            await activationTask?.value
+        }
+        if presentSession {
+            return requestSleepSessionAudioAction(action)
+        }
+        return performSleepSessionAudioAction(action, presentSession: false)
     }
 
     @discardableResult
