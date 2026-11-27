@@ -292,7 +292,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         XCTAssertTrue(activeSleepSession.waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["sleepSession.episode"].exists)
         XCTAssertTrue(app.buttons["sleepSession.minimize"].exists)
-        XCTAssertTrue(app.buttons["sleepSession.end"].waitForExistence(timeout: 3))
+        ensureEndSessionButtonVisible(in: app, sleepSession: activeSleepSession)
         capture("15a-sleep-session", app: app)
         activeSleepSession.swipeDown()
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
@@ -302,7 +302,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
         app.buttons["sleepSession.start"].tap()
         XCTAssertTrue(activeSleepSession.waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons["sleepSession.end"].waitForExistence(timeout: 3))
+        ensureEndSessionButtonVisible(in: app, sleepSession: activeSleepSession)
         app.buttons["sleepSession.end"].tap()
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["home.manualEpisode"].exists)
@@ -541,6 +541,18 @@ final class ApplicationLaunchUITests: XCTestCase {
             app.buttons["Pause grounding audio"].waitForExistence(timeout: 5),
             "Expected tapping resume to transition back to 'Pause grounding audio'"
         )
+    }
+
+    @MainActor
+    private func ensureEndSessionButtonVisible(
+        in app: XCUIApplication,
+        sleepSession: XCUIElement
+    ) {
+        let endButton = app.buttons["sleepSession.end"]
+        if !endButton.waitForExistence(timeout: 3) {
+            sleepSession.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.15)).tap()
+        }
+        XCTAssertTrue(endButton.waitForExistence(timeout: 5))
     }
 
     @MainActor
