@@ -55,6 +55,10 @@
 	<string>$(SPC_SUPABASE_PUBLISHABLE_KEY)</string>
 	<key>SPCSupabaseOAuthRedirectURL</key>
 	<string>$(SPC_OAUTH_REDIRECT_URL)</string>
+	<key>PostHogHost</key>
+	<string>$(POSTHOG_HOST)</string>
+	<key>PostHogProjectToken</key>
+	<string>$(POSTHOG_PROJECT_TOKEN)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

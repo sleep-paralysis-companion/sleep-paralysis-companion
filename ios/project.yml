@@ -81,6 +81,9 @@ packages:
   Supabase:
     url: https://github.com/supabase/supabase-swift.git
     exactVersion: 2.53.0
+  PostHog:
+    url: https://github.com/PostHog/posthog-ios.git
+    from: 3.59.3
 
 targets:
   SleepParalysisCompanion:
@@ -112,6 +115,8 @@ targets:
         product: GRDB
       - package: Supabase
         product: Supabase
+      - package: PostHog
+        product: PostHog
       - target: SPCWidgetExtension
     preBuildScripts: []
 

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PostHog
 import SwiftUI
 import UIKit
 import UserNotifications
@@ -517,6 +518,9 @@ final class AppModel {
             do {
                 let value = try await authentication.signIn(provider: provider)
                 try await resume(session: value, restoredState: "")
+                PostHogSDK.shared.capture("sign_in_completed", properties: [
+                    "authentication_provider": provider.rawValue,
+                ])
                 authenticationState = .ready
             } catch AuthenticationError.cancelled {
                 authenticationState = .cancelled
@@ -623,6 +627,7 @@ final class AppModel {
                     updatedAt: wakePreference.updatedAt
                 )
                 alarmSchedules = [namedSchedule]
+                PostHogSDK.shared.capture("onboarding_completed")
                 launchDestination = .home
                 resetNavigation()
                 selectedTab = .home
@@ -722,6 +727,7 @@ final class AppModel {
                 if let index = alarmSchedules.firstIndex(where: { $0.id == persisted.id }) {
                     alarmSchedules[index] = persisted
                 }
+                PostHogSDK.shared.capture("alarm_schedule_saved")
                 try await refreshScheduleDeviceArtifacts(requestPermission: false)
                 if storedSchedule.isEnabled {
                     applyWakeAlarmOutcomeFeedback(
@@ -835,6 +841,7 @@ final class AppModel {
             if let index = alarmSchedules.firstIndex(where: { $0.id == persisted.id }) {
                 alarmSchedules[index] = persisted
             }
+            PostHogSDK.shared.capture("alarm_schedule_saved")
             try await refreshScheduleDeviceArtifacts(requestPermission: false)
             if storedSchedule.isEnabled {
                 applyWakeAlarmOutcomeFeedback(
@@ -968,6 +975,7 @@ final class AppModel {
                     }
                 )
                 personalClips.append(metadata)
+                PostHogSDK.shared.capture("personal_audio_imported")
             } catch {
                 feedbackMessage = "That audio file could not be imported. No partial copy was kept."
             }
@@ -1022,6 +1030,7 @@ final class AppModel {
                 )
                 try await store.saveClip(metadata, userID: userID)
                 personalClips.append(metadata)
+                PostHogSDK.shared.capture("personal_audio_recorded")
                 pendingRecordingClipID = nil
             } catch {
                 await audioFiles.discardRecording(profileID: profileID, clipID: clipID)
@@ -1542,8 +1551,13 @@ final class AppModel {
     func startSleepSession(startAudio: Bool = false) {
         guard launchDestination == .home else { return }
         sleepSessionSourceTab = selectedTab
+        let isNewSession = sleepSessionStartedAt == nil
         let startedAt = sleepSessionStartedAt ?? Date()
         sleepSessionStartedAt = startedAt
+        if isNewSession {
+            PostHogSDK.shared.capture("sleep_session_started", properties: ["mode": "sleep"])
+            PostHogAppLogger.sleepSessionStarted(mode: "sleep")
+        }
         isSleepSessionPresented = true
         UserDefaults.standard.set(startedAt, forKey: Self.sleepSessionStartedAtKey)
         UIApplication.shared.isIdleTimerDisabled = true
@@ -1576,6 +1590,9 @@ final class AppModel {
     }
 
     func endSleepSession() {
+        guard sleepSessionStartedAt != nil else { return }
+        PostHogSDK.shared.capture("sleep_session_ended")
+        PostHogAppLogger.sleepSessionEnded()
         sleepSessionStartedAt = nil
         isSleepSessionPresented = false
         selectedTab = sleepSessionSourceTab
@@ -1832,6 +1849,7 @@ final class AppModel {
         isMorningCheckInPresented = false
 
         let duration = minutes ?? ringingAlarmSchedule?.snoozeMinutes ?? 10
+        PostHogSDK.shared.capture("alarm_snoozed", properties: ["snooze_minutes": duration])
         let fireDate = Date().addingTimeInterval(TimeInterval(duration * 60))
         snoozeFireDate = fireDate
 
@@ -1846,6 +1864,7 @@ final class AppModel {
     }
 
     func stopAlarm() {
+        PostHogSDK.shared.capture("alarm_stopped")
         alarmSnoozeTask?.cancel()
         alarmSnoozeTask = nil
         snoozeFireDate = nil
@@ -1925,8 +1944,13 @@ final class AppModel {
         guard launchDestination == .home else { return }
 
         isSleepSessionPresented = false
+        let isNewSession = sleepSessionStartedAt == nil
         let startedAt = sleepSessionStartedAt ?? Date()
         sleepSessionStartedAt = startedAt
+        if isNewSession {
+            PostHogSDK.shared.capture("sleep_session_started", properties: ["mode": "unwind"])
+            PostHogAppLogger.sleepSessionStarted(mode: "unwind")
+        }
         UserDefaults.standard.set(startedAt, forKey: Self.sleepSessionStartedAtKey)
         startForegroundAlarmMonitoring()
 
@@ -2067,6 +2091,7 @@ final class AppModel {
             try await store.saveCheckIn(value, userID: effectiveUserID)
             checkIns.removeAll { $0.id == value.id }
             checkIns.insert(value, at: 0)
+            PostHogSDK.shared.capture("check_in_submitted")
             return true
         } catch {
             feedbackMessage = "The check-in could not be saved. Your answers remain on screen."
@@ -2145,6 +2170,7 @@ final class AppModel {
                     appVersion: version,
                     directory: structuredExportDirectory
                 ).archiveURL
+                PostHogSDK.shared.capture("structured_export_created")
             } catch {
                 feedbackMessage = "The structured export could not be created."
             }
@@ -2182,6 +2208,7 @@ final class AppModel {
                 await cleanupAllStructuredExports()
                 try await store.deleteAllLocalData(userID: userID)
                 try? await authentication.signOut()
+                PostHogSDK.shared.capture("local_data_deleted")
                 clearSessionState()
                 launchDestination = .splash
             } catch {
@@ -2243,6 +2270,7 @@ final class AppModel {
                     removeLocalData: true
                 )
                 accountDeletionState = .completed
+                PostHogSDK.shared.capture("account_deleted")
                 clearSessionState()
                 launchDestination = .splash
                 feedbackMessage = AccountDeletionFeedback.completed
@@ -2348,6 +2376,10 @@ final class AppModel {
         restoredState: String
     ) async throws {
         let snapshot = try await store.resume(session: session)
+        PostHogSDK.shared.identify(
+            session.userID.uuidString,
+            userProperties: ["authentication_provider": session.provider.rawValue]
+        )
         self.session = session
         userID = session.userID
         profileID = snapshot.profile.id
@@ -2438,6 +2470,7 @@ final class AppModel {
             endSleepSession()
         }
         cancelRecording(reason: nil)
+        PostHogSDK.shared.reset()
         session = nil
         accountDeletionCoordinator = nil
         pendingAccountDeletionSession = nil
