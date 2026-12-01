@@ -549,6 +549,9 @@ final class ApplicationLaunchUITests: XCTestCase {
         sleepSession: XCUIElement
     ) {
         let endButton = app.buttons["sleepSession.end"]
+        // Always tap the background first so SleepSessionView resets its 6s auto-hide timer
+        // even if the button was about to fade out when checked.
+        sleepSession.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.15)).tap()
         if !endButton.waitForExistence(timeout: 3) {
             sleepSession.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.15)).tap()
         }
