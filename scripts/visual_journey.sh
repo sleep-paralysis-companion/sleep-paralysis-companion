@@ -46,7 +46,6 @@ xcodebuild \
   -destination "$SIMULATOR_DESTINATION" \
   -derivedDataPath "$REPOSITORY_ROOT/ios/.generated/DerivedData" \
   -resultBundlePath "$RESULT_BUNDLE" \
-  CODE_SIGNING_ALLOWED=NO \
   GCC_TREAT_WARNINGS_AS_ERRORS=YES \
   test \
   -only-testing:SPCUITests/ApplicationLaunchUITests/testVisualShowcaseJourney

@@ -322,11 +322,11 @@ final class ApplicationLaunchUITests: XCTestCase {
         app.terminate()
 
         captureRoute(
-            "grounding",
-            name: "13-grounding",
+            "audio-player",
+            name: "13-audio-player",
             namespace: namespace,
             userID: userID,
-            expected: { $0.navigationBars["Grounding"] }
+            expected: { $0.staticTexts["Sleep Player"] }
         )
 
         captureRoute(

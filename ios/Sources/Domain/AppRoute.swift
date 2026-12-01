@@ -37,7 +37,6 @@ nonisolated enum AppTab: String, CaseIterable, Codable, Hashable, Sendable {
 }
 
 nonisolated enum AppRoute: String, CaseIterable, Codable, Hashable, Sendable {
-    case grounding
     case audioLibrary
     case audioPlayer
     case curatedAudioLibrary
@@ -127,11 +126,9 @@ nonisolated struct RouteRestorationCodec: Sendable {
 }
 
 nonisolated struct DeepLinkResolver: Sendable {
-    // swiftlint:disable:next cyclomatic_complexity
     func route(for url: URL) -> AppRoute? {
         guard url.scheme?.lowercased() == "spc" else { return nil }
         return switch url.host?.lowercased() {
-        case "grounding", "episode": .grounding
         case "audio": .audioLibrary
         case "player", "audio-player": .audioPlayer
         case "catalog", "curated-audio": .curatedAudioLibrary

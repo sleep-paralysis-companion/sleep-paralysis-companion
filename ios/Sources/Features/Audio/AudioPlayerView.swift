@@ -724,24 +724,6 @@ struct AudioPlayerView: View {
                     }
                 }
 
-                Button {
-                    AppHaptics.primaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                    showGroundingTips = false
-                    model.open(.grounding)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                        Text("Start Grounding Audio")
-                    }
-                    .font(AppFont.inter(size: 16, relativeTo: .headline, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(HomeScreenPalette.accent)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("audioPlayer.startGroundingFromTips")
-
                 Text("When feeling fear or disorientation, use the 5-4-3-2-1 technique:")
                     .font(AppFont.inter(size: 15, relativeTo: .body))
                     .foregroundStyle(HomeScreenPalette.textSecondary)

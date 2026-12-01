@@ -154,8 +154,6 @@ private struct AppRouteDestinationView: View {
 
     var body: some View {
         switch route {
-        case .grounding:
-            GroundingView(model: model)
         case .audioLibrary:
             PersonalAudioSetupView(model: model)
         case .audioPlayer:

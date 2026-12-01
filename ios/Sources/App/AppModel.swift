@@ -431,9 +431,6 @@ final class AppModel {
                 selectedTab = .home
             case "me":
                 selectedTab = .me
-            case "grounding":
-                selectedTab = .sleep
-                path = [.grounding]
             case "audio-library":
                 selectedTab = .sleep
                 path = [.audioLibrary]
@@ -1779,8 +1776,12 @@ final class AppModel {
 
     func beginManualGrounding() {
         guard launchDestination == .home else { return }
-        open(.grounding)
-        playSelectedRecoveryAudio()
+        if sleepSessionStartedAt == nil {
+            startSleepSession(startAudio: false)
+        } else {
+            presentActiveSleepSession()
+        }
+        beginSleepSessionGrounding()
     }
 
     func startSleepSession(startAudio: Bool = false) {
@@ -2260,12 +2261,7 @@ final class AppModel {
     @discardableResult
     func requestManualGrounding() -> Bool {
         guard launchDestination == .home else { return false }
-        if sleepSessionStartedAt != nil {
-            isSleepSessionPresented = true
-            beginSleepSessionGrounding()
-        } else {
-            beginManualGrounding()
-        }
+        beginManualGrounding()
         return true
     }
 
@@ -2533,9 +2529,6 @@ final class AppModel {
             selectedTab = .sleep
         }
         path.append(route)
-        if route == .grounding {
-            logger.record(.routeChanged, category: .navigation)
-        }
     }
 
     func openDeepLink(_ url: URL) {
@@ -2543,6 +2536,10 @@ final class AppModel {
             let host = url.host?.lowercased()
             if host == "sleep-session" {
                 presentActiveSleepSession()
+                return
+            }
+            if host == "grounding" || host == "episode" {
+                beginManualGrounding()
                 return
             }
             if host == "alarm-ringing" || host == "ring" {
@@ -2569,11 +2566,7 @@ final class AppModel {
         // NavigationStateTests.testOAuthCallbackDeepLinkProducesNoNavigationOrFeedback).
         guard let route = deepLinkResolver.route(for: url) else { return }
         if launchDestination == .home {
-            if route == .grounding {
-                beginManualGrounding()
-            } else {
-                open(route)
-            }
+            open(route)
         }
     }
 

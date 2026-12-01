@@ -9,7 +9,7 @@ for required in \
   "$SOURCE_ROOT/Authentication/OAuthSessionService.swift" \
   "$SOURCE_ROOT/Features/Onboarding/IntegratedOnboardingViews.swift" \
   "$SOURCE_ROOT/Features/Audio/PersonalAudioViews.swift" \
-  "$SOURCE_ROOT/Features/Grounding/GroundingView.swift" \
+  "$SOURCE_ROOT/Features/Sleep/SleepSessionView.swift" \
   "$SOURCE_ROOT/Features/CheckIn/MorningCheckInView.swift" \
   "$SOURCE_ROOT/SleepSchedule/SleepReminderService.swift" \
   "$REPOSITORY_ROOT/ios/Widget/SleepParalysisCompanionManualEpisodeWidget.swift"

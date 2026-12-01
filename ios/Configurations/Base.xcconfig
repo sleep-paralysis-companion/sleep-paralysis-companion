@@ -10,7 +10,10 @@ CODE_SIGNING_ALLOWED = NO
 CODE_SIGNING_REQUIRED = NO
 DEVELOPMENT_TEAM =
 CODE_SIGNING_ALLOWED[sdk=iphonesimulator*] = YES
-CODE_SIGNING_IDENTITY[sdk=iphonesimulator*] = -
+CODE_SIGNING_REQUIRED[sdk=iphonesimulator*] = YES
+CODE_SIGN_IDENTITY[sdk=iphonesimulator*] = -
+ENTITLEMENTS_REQUIRED[sdk=iphonesimulator*] = YES
+CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*] =
 SPC_PUBLIC_API_BASE_URL = https:/$()/nfzvlvukbeapcnlmyecf.supabase.co
 SPC_ALLOWED_API_HOSTS = nfzvlvukbeapcnlmyecf.supabase.co
 SPC_PRODUCTION_API_HOSTS = nfzvlvukbeapcnlmyecf.supabase.co

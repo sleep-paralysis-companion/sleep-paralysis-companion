@@ -109,9 +109,10 @@ final class SleepPlayerTests: XCTestCase {
 
         model.beginManualGrounding()
         XCTAssertTrue(
-            model.path.contains(.grounding),
-            "Manual grounding must be invoked from Second Sleep CTA"
+            model.isSleepSessionPresented,
+            "Manual grounding must present the sleep session without navigating to the removed grounding screen"
         )
+        XCTAssertEqual(model.sleepSessionAudioStatus, .playing)
 
         model.endSleepSession()
         XCTAssertFalse(model.isSleepSessionPresented)
@@ -240,7 +241,10 @@ final class SleepPlayerTests: XCTestCase {
         XCTAssertTrue(handled)
         XCTAssertEqual(model.selectedCatalogAsset?.id, "second-sleep")
         XCTAssertEqual(model.activeTrackTitle, "Calming Second Sleep")
-        XCTAssertTrue(model.path.contains(.grounding))
+        XCTAssertNotNil(model.sleepSessionStartedAt)
+        XCTAssertTrue(model.isSleepSessionPresented)
+        XCTAssertEqual(model.sleepSessionAudioStatus, .playing)
+        model.endSleepSession()
     }
 
     @MainActor
@@ -746,8 +750,10 @@ final class SleepPlayerTests: XCTestCase {
         model.setSessionForTesting(profileID: profileID, userID: userID, settings: settings)
 
         model.beginManualGrounding()
-        XCTAssertTrue(model.path.contains(.grounding))
+        XCTAssertNotNil(model.sleepSessionStartedAt)
+        XCTAssertTrue(model.isSleepSessionPresented)
         XCTAssertEqual(model.selectedCatalogAsset?.id, "second-sleep")
+        model.endSleepSession()
     }
 
     @MainActor

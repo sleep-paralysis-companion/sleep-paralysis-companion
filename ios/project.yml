@@ -46,8 +46,10 @@ settings:
     CLANG_WARN__DUPLICATE_METHOD_MATCH: YES
     CODE_SIGNING_ALLOWED: NO
     "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
-    "CODE_SIGNING_IDENTITY[sdk=iphonesimulator*]": "-"
+    "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
     CODE_SIGNING_REQUIRED: NO
+    "CODE_SIGNING_REQUIRED[sdk=iphonesimulator*]": YES
+    "ENTITLEMENTS_REQUIRED[sdk=iphonesimulator*]": YES
     COPY_PHASE_STRIP: NO
     CURRENT_PROJECT_VERSION: 1
     DEAD_CODE_STRIPPING: YES
@@ -102,6 +104,8 @@ targets:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: Resources/SleepParalysisCompanion.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": ""
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
         INFOPLIST_FILE: Resources/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: "$(SPC_BUNDLE_IDENTIFIER)"
         PRODUCT_MODULE_NAME: SleepParalysisCompanion
@@ -136,10 +140,12 @@ targets:
       base:
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_ENTITLEMENTS: Widget/SPCWidgetExtension.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": ""
         CODE_SIGNING_ALLOWED: NO
         "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
-        "CODE_SIGNING_IDENTITY[sdk=iphonesimulator*]": "-"
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
         CODE_SIGNING_REQUIRED: NO
+        "CODE_SIGNING_REQUIRED[sdk=iphonesimulator*]": YES
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Widget/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: "$(SPC_BUNDLE_IDENTIFIER).widget"
