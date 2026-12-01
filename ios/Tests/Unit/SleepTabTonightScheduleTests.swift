@@ -739,4 +739,58 @@ final class SleepTabTonightScheduleTests: XCTestCase {
         XCTAssertEqual(model.tonightScheduleUIModel.gentleWakeLeadMinutes, 15)
         XCTAssertEqual(model.sleepSchedule.wakeReminderLeadMinutes, 15)
     }
+
+    @MainActor
+    func testToggleTonightScheduleUpdatesSummaryAndCancelsPlans() throws {
+        let model = makeTestAppModel()
+        model.setLaunchDestinationForTesting(.home)
+        model.setSessionForTesting(profileID: UUID(), userID: UUID())
+        let initialID = model.tonightScheduleUIModel.id
+
+        model.toggleTonightSchedule(enabled: false)
+
+        XCTAssertFalse(model.tonightScheduleUIModel.isEnabled)
+        XCTAssertFalse(model.sleepSchedule.isEnabled)
+        XCTAssertEqual(model.tonightScheduleID, initialID)
+        XCTAssertNil(model.feedbackMessage)
+        XCTAssertNil(model.nextUpcomingWakeSchedule)
+
+        let disabledSchedule = try XCTUnwrap(model.tonightSchedule)
+        XCTAssertTrue(WakeAlarmPlanner.plans(for: disabledSchedule).isEmpty)
+        XCTAssertTrue(SleepReminderPlanner.plans(for: disabledSchedule).isEmpty)
+
+        model.toggleTonightSchedule(enabled: true)
+
+        XCTAssertTrue(model.tonightScheduleUIModel.isEnabled)
+        XCTAssertTrue(model.sleepSchedule.isEnabled)
+        XCTAssertEqual(model.tonightScheduleID, initialID)
+        XCTAssertNil(model.feedbackMessage)
+        XCTAssertNotNil(model.nextUpcomingWakeSchedule)
+    }
+
+    @MainActor
+    func testSleepTabViewReflectsDisabledScheduleAndToggle() {
+        let model = makeTestAppModel()
+        model.setLaunchDestinationForTesting(.home)
+        model.setSessionForTesting(profileID: UUID(), userID: UUID())
+
+        model.toggleTonightSchedule(enabled: false)
+        let disabledTonight = model.tonightScheduleUIModel
+        XCTAssertFalse(disabledTonight.isEnabled)
+
+        let view = SleepTabView(model: model, initialDraft: disabledTonight)
+        XCTAssertFalse(view.currentDraft.isEnabled)
+
+        view.toggleAlarm()
+        XCTAssertTrue(model.tonightScheduleUIModel.isEnabled)
+        XCTAssertTrue(model.sleepSchedule.isEnabled)
+
+        view.toggleAlarm()
+        XCTAssertFalse(model.tonightScheduleUIModel.isEnabled)
+        XCTAssertFalse(model.sleepSchedule.isEnabled)
+
+        view.saveAlarm()
+        XCTAssertTrue(model.tonightScheduleUIModel.isEnabled)
+        XCTAssertTrue(model.sleepSchedule.isEnabled)
+    }
 }

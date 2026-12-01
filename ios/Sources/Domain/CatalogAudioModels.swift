@@ -414,19 +414,19 @@ nonisolated struct CatalogAudioManifest: Codable, Equatable, Sendable {
                 title: "Slow Unwind",
                 shortDescription: "The long-form catalog session for a slower transition into rest.",
                 localeIdentifier: "en",
-                delivery: .bundled,
+                delivery: .downloadable,
                 status: .approved,
-                durationMilliseconds: 5_170_642,
-                byteCount: 85_201_262,
+                durationMilliseconds: 5_170_643,
+                byteCount: 41_890_450,
                 mimeType: "audio/mp4",
                 codec: "aac-lc",
                 sampleRateHz: 44100,
                 channels: 2,
-                sha256: "e00421526fda96c132295ae46f2bf2558db26d6aac53a2e04992c23bdbea88fc",
-                previewPathID: nil,
-                downloadPathID: nil,
-                offlineCacheAllowed: false,
-                bundledResourceName: "spc_catalog_slow-unwind_v1.m4a",
+                sha256: "9b8cdde8f33493cdca8eadad5299e898d0c554d4cd5e1f2a232a85a1d55b4f15",
+                previewPathID: "previews/slow-unwind/v1/preview.m4a",
+                downloadPathID: "catalog/slow-unwind/v1/full.m4a",
+                offlineCacheAllowed: true,
+                bundledResourceName: nil,
                 minimumAppVersion: "1.0.0",
                 minimumCatalogSchema: 1,
                 provenanceReference: "audio-owner-supplied-2026-08-17",
@@ -556,6 +556,18 @@ nonisolated enum CatalogAudioBoundaryError: Error, Equatable, Sendable {
     case cacheCorrupt
     case playbackFailed
     case alarmAssetNotLocal
+}
+
+extension CatalogAudioBoundaryError {
+    var accessibilityReason: String {
+        switch self {
+        case .storageFull: "Not enough storage"
+        case .checksumMismatch, .byteCountMismatch: "The downloaded file did not pass integrity checks"
+        case .offline: "The network is unavailable"
+        case .interrupted, .cancelled: "The download was interrupted"
+        default: "Download failed"
+        }
+    }
 }
 
 nonisolated enum CatalogAudioManifestValidator {

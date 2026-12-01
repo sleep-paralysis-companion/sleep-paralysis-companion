@@ -118,19 +118,25 @@ actor ScriptedOAuthSessionService: OAuthSessionServicing {
     nonisolated let isConfigured: Bool
     private var result: Result<AuthenticationSessionMaterial, any Error>
     private var restoreResult: SessionRestoreResult?
+    private var restoreError: (any Error)?
 
     init(
         isConfigured: Bool = true,
         result: Result<AuthenticationSessionMaterial, any Error> = .failure(AuthenticationError.cancelled),
-        restoreResult: SessionRestoreResult? = nil
+        restoreResult: SessionRestoreResult? = nil,
+        restoreError: (any Error)? = nil
     ) {
         self.isConfigured = isConfigured
         self.result = result
         self.restoreResult = restoreResult
+        self.restoreError = restoreError
     }
 
     func restore() async throws -> SessionRestoreResult? {
-        restoreResult
+        if let restoreError {
+            throw restoreError
+        }
+        return restoreResult
     }
 
     func signIn(provider: AuthenticationProvider) async throws -> AuthenticationSessionMaterial {
@@ -179,7 +185,9 @@ func makeTestPhase1Store(namespace: String = "test-\(UUID().uuidString)") -> Int
 func makeTestAppModel(
     authService: any OAuthSessionServicing = UnavailableOAuthSessionService(),
     store: IntegratedPhase1Store? = nil,
-    reminders: SleepReminderService? = nil
+    reminders: SleepReminderService? = nil,
+    catalogAudioService: (any CatalogAudioLibraryServicing)? = nil,
+    analytics: (any UsageAnalyticsRecording)? = nil
 ) -> AppModel {
     let resolvedStore = store ?? makeTestPhase1Store(namespace: "test-auth-\(UUID().uuidString)")
     let resolvedReminders = reminders ?? SleepReminderService(scheduler: NoOpReminderScheduler())
@@ -189,6 +197,8 @@ func makeTestAppModel(
         store: resolvedStore,
         authentication: authService,
         reminders: resolvedReminders,
-        logger: NoOpPrivacySafeLogger()
+        catalogAudioService: catalogAudioService,
+        logger: NoOpPrivacySafeLogger(),
+        analytics: analytics ?? NoOpUsageAnalyticsRecorder()
     )
 }

@@ -1,5 +1,8 @@
+import Network
 import SwiftUI
 
+// swiftlint:disable file_length
+// swiftlint:disable:next type_body_length
 struct AudioPlayerView: View {
     @Bindable var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -8,6 +11,7 @@ struct AudioPlayerView: View {
     @State private var seekValue: Double = 0
     @State private var showSleepTimerPicker = false
     @State private var showGroundingTips = false
+    @State private var networkAvailable = true
 
     var body: some View {
         ZStack {
@@ -58,6 +62,43 @@ struct AudioPlayerView: View {
         }
         .onAppear {
             ensureUnwindTrackSelected()
+        }
+        .task {
+            #if DEBUG
+                let isOffline = ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] == "offline"
+            #else
+                let isOffline = false
+            #endif
+            if isOffline {
+                networkAvailable = false
+            }
+            await model.refreshSleepPlayerCatalogState(networkAvailable: isOffline ? false : networkAvailable)
+
+            let monitor = NWPathMonitor()
+            let queue = DispatchQueue(label: "app.sleepcompanion.audio-player-network")
+            monitor.pathUpdateHandler = { path in
+                Task { @MainActor in
+                    #if DEBUG
+                        if ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] == "offline" {
+                            networkAvailable = false
+                            return
+                        }
+                    #endif
+                    let satisfied = (path.status == .satisfied)
+                    if networkAvailable != satisfied {
+                        networkAvailable = satisfied
+                        await model.refreshSleepPlayerCatalogState(networkAvailable: satisfied)
+                    }
+                }
+            }
+            monitor.start(queue: queue)
+
+            do {
+                while !Task.isCancelled {
+                    try await Task.sleep(nanoseconds: 3_600_000_000_000)
+                }
+            } catch {}
+            monitor.cancel()
         }
     }
 
@@ -175,81 +216,184 @@ struct AudioPlayerView: View {
     private var trackSelectionSection: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
-                trackPill(
-                    id: "quick-unwind",
-                    title: "Quick Unwind",
-                    icon: "bolt.fill",
-                    iconColor: Color(red: 1.0, green: 0.78, blue: 0.22)
-                )
-
-                trackPill(
-                    id: "slow-unwind",
-                    title: "Slow Unwind",
-                    icon: "moon.fill",
-                    iconColor: Color(red: 0.95, green: 0.85, blue: 0.45)
-                )
+                ForEach(model.sleepPlayerTracks) { asset in
+                    trackPill(for: asset)
+                }
             }
             .padding(.horizontal, 20)
         }
         .accessibilityIdentifier("audioPlayer.trackList")
     }
 
-    private func trackPill(id: String, title: String, icon: String, iconColor: Color) -> some View {
-        let active = isCurrentTrack(id: id)
-        let playing = isTrackPlaying(id: id)
+    private func trackPill(for asset: CatalogAudioAsset) -> some View {
+        let active = isCurrentTrack(id: asset.id)
+        let playing = isTrackPlaying(id: asset.id)
+        let icon = trackIcon(for: asset.id)
+        let iconColor = trackIconColor(for: asset.id)
 
-        return Button {
-            if active {
-                AppHaptics.playbackToggle(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                model.togglePlayback()
-            } else {
-                AppHaptics.selectionChanged(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                if let asset = CatalogAudioManifest.bundled.assets.first(where: { $0.id == id }) {
+        return HStack(spacing: 4) {
+            Button {
+                if active {
+                    AppHaptics.playbackToggle(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                    model.togglePlayback()
+                } else {
+                    AppHaptics.selectionChanged(hapticsEnabled: model.settings?.hapticsEnabled != false)
                     model.playCatalogAsset(asset)
                 }
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(iconColor)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: icon)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(iconColor)
 
-                Text(title)
-                    .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .semibold))
-                    .foregroundStyle(active ? .white : HomeScreenPalette.textSecondary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 16)
-            .frame(minWidth: 160, minHeight: 48)
-            .background {
-                if active {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(red: 0.16, green: 0.24, blue: 0.42).opacity(0.85))
-                } else {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(red: 0.10, green: 0.08, blue: 0.24).opacity(0.65))
+                    Text(asset.title)
+                        .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .semibold))
+                        .foregroundStyle(active ? .white : HomeScreenPalette.textSecondary)
+                        .lineLimit(1)
                 }
+                .padding(.leading, 16)
+                .padding(.trailing, 4)
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
             }
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(
-                        active
-                            ? Color(red: 0.35, green: 0.58, blue: 0.95)
-                            : Color(red: 0.22, green: 0.16, blue: 0.42).opacity(0.7),
-                        lineWidth: active ? 1.5 : 1
-                    )
-            }
-            .shadow(
-                color: active ? Color(red: 0.35, green: 0.58, blue: 0.95).opacity(0.28) : .clear,
-                radius: 10,
-                y: 3
-            )
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("audioPlayer.track.\(asset.id)")
+            .accessibilityLabel(asset.title)
+            .accessibilityHint(playing ? "Pauses audio" : "Plays \(asset.title)")
+
+            trackTrailingControl(for: asset)
+                .padding(.trailing, 8)
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("audioPlayer.track.\(id)")
-        .accessibilityLabel(title)
-        .accessibilityHint(playing ? "Pauses audio" : "Plays \(title)")
+        .frame(minWidth: 170, minHeight: 48)
+        .background {
+            if active {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color(red: 0.16, green: 0.24, blue: 0.42).opacity(0.85))
+            } else {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color(red: 0.10, green: 0.08, blue: 0.24).opacity(0.65))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(
+                    active
+                        ? Color(red: 0.35, green: 0.58, blue: 0.95)
+                        : Color(red: 0.22, green: 0.16, blue: 0.42).opacity(0.7),
+                    lineWidth: active ? 1.5 : 1
+                )
+        }
+        .shadow(
+            color: active ? Color(red: 0.35, green: 0.58, blue: 0.95).opacity(0.28) : .clear,
+            radius: 10,
+            y: 3
+        )
+    }
+
+    @ViewBuilder
+    private func trackTrailingControl(for asset: CatalogAudioAsset) -> some View {
+        if asset.delivery == .bundled {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color(red: 0.45, green: 0.75, blue: 0.65).opacity(0.85))
+                .frame(width: 44, height: 44)
+                .accessibilityLabel("Included with app")
+        } else {
+            let cacheState = model.sleepTrackCacheState(for: asset, networkAvailable: networkAvailable)
+            switch cacheState {
+            case .downloadQueued:
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                    .scaleEffect(0.8)
+                    .frame(width: 44, height: 44)
+                    .accessibilityLabel("Download queued")
+                    .accessibilityIdentifier("audioPlayer.progress.\(asset.id)")
+
+            case .downloading:
+                let progress = model.sleepTrackDownloadProgress(for: asset)
+                ProgressView(value: progress)
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                    .scaleEffect(0.8)
+                    .frame(width: 44, height: 44)
+                    .accessibilityLabel("Downloading \(Int(progress * 100))%")
+                    .accessibilityIdentifier("audioPlayer.progress.\(asset.id)")
+
+            case .downloadFailed:
+                Button {
+                    AppHaptics.selectionChanged(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                    Task {
+                        await model.downloadSleepTrack(asset)
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Retry download for offline listening")
+                .accessibilityIdentifier("audioPlayer.retryDownload.\(asset.id)")
+
+            case .availableOffline, .verified:
+                Menu {
+                    Button(role: .destructive) {
+                        AppHaptics.warning(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                        Task {
+                            await model.removeSleepTrackDownload(asset, networkAvailable: networkAvailable)
+                        }
+                    } label: {
+                        Label("Remove offline download", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.45, green: 0.75, blue: 0.65))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Available offline. Options")
+                .accessibilityIdentifier("audioPlayer.offlineMenu.\(asset.id)")
+
+            default:
+                Button {
+                    AppHaptics.selectionChanged(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                    Task {
+                        await model.downloadSleepTrack(asset)
+                    }
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Download \(asset.title) for offline listening")
+                .accessibilityIdentifier("audioPlayer.download.\(asset.id)")
+            }
+        }
+    }
+
+    private func trackIcon(for id: String) -> String {
+        switch id {
+        case "slow-unwind":
+            "moon.fill"
+        default:
+            "bolt.fill"
+        }
+    }
+
+    private func trackIconColor(for id: String) -> Color {
+        switch id {
+        case "slow-unwind":
+            Color(red: 0.95, green: 0.85, blue: 0.45)
+        default:
+            Color(red: 1.0, green: 0.78, blue: 0.22)
+        }
     }
 
     // MARK: - Artwork Section
@@ -670,7 +814,9 @@ struct AudioPlayerView: View {
                 model.settings?.defaultSleepSupport == .longSleepAid ? "slow-unwind" : "quick-unwind"
             }
 
-            if let asset = CatalogAudioManifest.bundled.assets.first(where: { $0.id == preferredTrackID }) {
+            if let asset = model.sleepPlayerTracks.first(where: { $0.id == preferredTrackID })
+                ?? CatalogAudioManifest.bundled.assets.first(where: { $0.id == preferredTrackID })
+            {
                 model.selectCatalogAsset(asset)
             }
         }
@@ -690,7 +836,9 @@ struct AudioPlayerView: View {
                 let preferredTrackID = model.settings?.defaultSleepSupport == .longSleepAid
                     ? "slow-unwind"
                     : "quick-unwind"
-                if let asset = CatalogAudioManifest.bundled.assets.first(where: { $0.id == preferredTrackID }) {
+                if let asset = model.sleepPlayerTracks.first(where: { $0.id == preferredTrackID })
+                    ?? CatalogAudioManifest.bundled.assets.first(where: { $0.id == preferredTrackID })
+                {
                     model.playCatalogAsset(asset)
                 }
             }

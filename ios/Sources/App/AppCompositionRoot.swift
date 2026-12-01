@@ -34,6 +34,7 @@ enum AppCompositionRoot {
                     let authStorage = SupabaseKeychainLocalStorage(
                         keychain: SystemKeychainClient(),
                         service: SupabaseKeychainLocalStorage.service(
+                            bundleIdentifier: Bundle.main.bundleIdentifier ?? "app.sleepcompanion.spc",
                             projectRef: configuration.projectRef
                         )
                     )
@@ -62,6 +63,7 @@ enum AppCompositionRoot {
                 let authStorage = SupabaseKeychainLocalStorage(
                     keychain: SystemKeychainClient(),
                     service: SupabaseKeychainLocalStorage.service(
+                        bundleIdentifier: Bundle.main.bundleIdentifier ?? "app.sleepcompanion.spc",
                         projectRef: configuration.projectRef
                     )
                 )
@@ -106,6 +108,18 @@ enum AppCompositionRoot {
             )
         #endif
 
+        let rawAPIKey = Bundle.main.object(forInfoDictionaryKey: "SPCPostHogAPIKey") as? String
+        let rawHost = Bundle.main.object(forInfoDictionaryKey: "SPCPostHogHost") as? String
+        let isTestingOrDisabled = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.environment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] != nil
+            || disablesAuthentication
+
+        let analytics = Self.makeUsageAnalyticsRecorder(
+            rawAPIKey: rawAPIKey,
+            rawHost: rawHost,
+            isTestingOrDisabled: isTestingOrDisabled
+        )
+
         return AppModel(
             environment: environment,
             accessPolicy: AccessPolicy(),
@@ -113,8 +127,43 @@ enum AppCompositionRoot {
             authentication: authentication,
             accountDeletionGateway: accountDeletionGateway,
             catalogAudioConfiguration: catalogAudioConfiguration,
-            logger: logger
+            logger: logger,
+            analytics: analytics
         )
+    }
+
+    static func makeUsageAnalyticsRecorder(
+        rawAPIKey: String?,
+        rawHost: String?,
+        isTestingOrDisabled: Bool
+    ) -> any UsageAnalyticsRecording {
+        guard !isTestingOrDisabled,
+              let trimmedKey = rawAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmedKey.isEmpty,
+              !trimmedKey.hasPrefix("$"),
+              trimmedKey != "phc_replace_with_project_token"
+        else {
+            return NoOpUsageAnalyticsRecorder()
+        }
+
+        let resolvedHost: String
+        if let trimmedHost = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedHost.isEmpty,
+           !trimmedHost.hasPrefix("$")
+        {
+            guard let components = URLComponents(string: trimmedHost),
+                  components.scheme?.lowercased() == "https",
+                  let host = components.host,
+                  !host.isEmpty
+            else {
+                return NoOpUsageAnalyticsRecorder()
+            }
+            resolvedHost = trimmedHost
+        } else {
+            resolvedHost = "https://us.i.posthog.com"
+        }
+
+        return PostHogUsageAnalyticsRecorder(apiKey: trimmedKey, host: resolvedHost)
     }
 }
 

@@ -195,6 +195,7 @@ final class CatalogAudioLibraryModel {
         #if DEBUG
             if uiTestScenario != nil {
                 playbackState = .playing(asset.id)
+                appModel?.trackRecordingPlayed(source: "catalog", assetID: asset.id, category: asset.category.rawValue)
                 return
             }
         #endif
@@ -205,6 +206,7 @@ final class CatalogAudioLibraryModel {
             audioPlayer.play(url: url, assetID: asset.id, streaming: isStreaming)
             playbackState = isStreaming ? .streaming(asset.id) : .playing(asset.id)
             appModel?.selectCatalogAsset(asset)
+            appModel?.trackRecordingPlayed(source: "catalog", assetID: asset.id, category: asset.category.rawValue)
         } catch CatalogAudioBoundaryError.offline {
             playbackState = .offlineFallback(asset.id)
             actionMessage = "This preview is unavailable offline because the audio has not been downloaded."
@@ -1190,18 +1192,6 @@ private extension CatalogAudioAsset {
 
     var byteSizeText: String {
         ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file)
-    }
-}
-
-private extension CatalogAudioBoundaryError {
-    var accessibilityReason: String {
-        switch self {
-        case .storageFull: "Not enough storage"
-        case .checksumMismatch, .byteCountMismatch: "The downloaded file did not pass integrity checks"
-        case .offline: "The network is unavailable"
-        case .interrupted, .cancelled: "The download was interrupted"
-        default: "Download failed"
-        }
     }
 }
 

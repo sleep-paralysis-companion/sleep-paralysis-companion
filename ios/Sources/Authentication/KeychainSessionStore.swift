@@ -12,7 +12,7 @@ import Supabase
 ///    used by the app for cold-launch restore decisions, wrong-account validations,
 ///    and data-rights flows.
 /// 3. `SystemKeychainClient`: Hardware-backed Keychain operations enforcing
-///    `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`.
+///    `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
 ///
 /// See `docs/PHASE_SIGN_IN_FLOW.md` Section 4 for the complete storage inventory.
 nonisolated protocol KeychainClient: Sendable {
@@ -39,7 +39,10 @@ nonisolated struct SystemKeychainClient: KeychainClient {
 
     func write(_ data: Data, service: String, account: String) throws {
         let query = baseQuery(service: service, account: account)
-        let attributes = [kSecValueData as String: data]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess {
             return
@@ -49,7 +52,7 @@ nonisolated struct SystemKeychainClient: KeychainClient {
         }
         var insert = query
         insert[kSecValueData as String] = data
-        insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         guard SecItemAdd(insert as CFDictionary, nil) == errSecSuccess else {
             throw AuthenticationError.keychainFailure
         }

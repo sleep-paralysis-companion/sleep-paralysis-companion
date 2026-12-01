@@ -290,10 +290,14 @@ actor CatalogAudioCacheCoordinator {
                existing.state == .availableOffline || existing.state == .verified
             {
                 do {
-                    guard try await files.byteCount(at: localURL) == asset.byteCount,
-                          try await files.sha256(at: localURL).lowercased() == asset.sha256.lowercased()
-                    else {
+                    let localBytes = try await files.byteCount(at: localURL)
+                    guard localBytes == asset.byteCount else {
                         throw CatalogAudioBoundaryError.checksumMismatch
+                    }
+                    if existing.verifiedAt == nil {
+                        guard try await files.sha256(at: localURL).lowercased() == asset.sha256.lowercased() else {
+                            throw CatalogAudioBoundaryError.checksumMismatch
+                        }
                     }
                     let value = replacing(
                         existing,

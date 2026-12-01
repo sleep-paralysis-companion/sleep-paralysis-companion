@@ -45,6 +45,8 @@ settings:
     CLANG_WARN_UNREACHABLE_CODE: YES
     CLANG_WARN__DUPLICATE_METHOD_MATCH: YES
     CODE_SIGNING_ALLOWED: NO
+    "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
+    "CODE_SIGNING_IDENTITY[sdk=iphonesimulator*]": "-"
     CODE_SIGNING_REQUIRED: NO
     COPY_PHASE_STRIP: NO
     CURRENT_PROJECT_VERSION: 1
@@ -81,6 +83,9 @@ packages:
   Supabase:
     url: https://github.com/supabase/supabase-swift.git
     exactVersion: 2.53.0
+  PostHog:
+    url: https://github.com/PostHog/posthog-ios.git
+    exactVersion: 4.1.1
 
 targets:
   SleepParalysisCompanion:
@@ -92,6 +97,7 @@ targets:
         buildPhase: resources
         excludes:
           - Info.plist
+          - "Provided audio/**"
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -112,6 +118,8 @@ targets:
         product: GRDB
       - package: Supabase
         product: Supabase
+      - package: PostHog
+        product: PostHog
       - target: SPCWidgetExtension
     preBuildScripts: []
 
@@ -129,6 +137,8 @@ targets:
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_ENTITLEMENTS: Widget/SPCWidgetExtension.entitlements
         CODE_SIGNING_ALLOWED: NO
+        "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
+        "CODE_SIGNING_IDENTITY[sdk=iphonesimulator*]": "-"
         CODE_SIGNING_REQUIRED: NO
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Widget/Info.plist

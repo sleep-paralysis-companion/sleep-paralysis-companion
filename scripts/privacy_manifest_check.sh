@@ -13,13 +13,21 @@ plutil -convert json -o - "$MANIFEST" | jq -e '
       == ([
         "NSPrivacyCollectedDataTypeHealth",
         "NSPrivacyCollectedDataTypeOtherUserContent",
+        "NSPrivacyCollectedDataTypeProductInteraction",
         "NSPrivacyCollectedDataTypeUserID"
       ] | sort)
   and ([.NSPrivacyCollectedDataTypes[] |
+        select(.NSPrivacyCollectedDataType != "NSPrivacyCollectedDataTypeProductInteraction") |
         .NSPrivacyCollectedDataTypeLinked == true
         and .NSPrivacyCollectedDataTypeTracking == false
         and .NSPrivacyCollectedDataTypePurposes
             == ["NSPrivacyCollectedDataTypePurposeAppFunctionality"]] | all)
+  and ([.NSPrivacyCollectedDataTypes[] |
+        select(.NSPrivacyCollectedDataType == "NSPrivacyCollectedDataTypeProductInteraction") |
+        .NSPrivacyCollectedDataTypeLinked == true
+        and .NSPrivacyCollectedDataTypeTracking == false
+        and .NSPrivacyCollectedDataTypePurposes
+            == ["NSPrivacyCollectedDataTypePurposeAnalytics"]] | length == 1)
   and ([.NSPrivacyAccessedAPITypes[].NSPrivacyAccessedAPIType] | sort)
       == ([
         "NSPrivacyAccessedAPICategoryDiskSpace",

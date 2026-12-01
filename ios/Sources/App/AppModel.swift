@@ -40,6 +40,12 @@ final class AppModel {
     private(set) var catalogAudioService: any CatalogAudioLibraryServicing
     @ObservationIgnored let catalogAudioPlayer = CatalogAudioPlayer()
     var selectedCatalogAsset: CatalogAudioAsset?
+    private(set) var sleepTrackMetadataByID: [String: AudioCacheMetadata] = [:]
+    private(set) var sleepPlayerDownloadError: String?
+    private(set) var sleepPlayerTracks: [CatalogAudioAsset] = CatalogAudioManifest.bundled.assets.filter {
+        $0.category == .quickUnwind || $0.category == .slowUnwind
+    }
+
     private(set) var exportURL: URL?
     private(set) var audioExportURL: URL?
     private(set) var selectedCheckInID: UUID?
@@ -234,11 +240,15 @@ final class AppModel {
     @ObservationIgnored private var accountDeletionCoordinator: AccountDeletionCoordinator?
     @ObservationIgnored private var pendingAccountDeletionSession: ReauthenticatedSession?
     @ObservationIgnored private var activationTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var catalogPlaybackTask: Task<Void, Never>?
     @ObservationIgnored private var recordingLimitTask: Task<Void, Never>?
     @ObservationIgnored private var pendingRecordingClipID: UUID?
     @ObservationIgnored private var alarmSchedulingStates: [UUID: AlarmScheduleSchedulingState] = [:]
     @ObservationIgnored private var sleepSessionSourceTab: AppTab = .sleep
+    let analytics: any UsageAnalyticsRecording
+    @ObservationIgnored private var hasEnteredBackgroundSinceLaunch = false
+    @ObservationIgnored private var hasTrackedColdOpen = false
 
     init(
         environment: AppEnvironment,
@@ -254,7 +264,9 @@ final class AppModel {
         reminders: SleepReminderService = SleepReminderService(),
         wakeAlarms: WakeAlarmService = WakeAlarmService(),
         catalogAudioConfiguration: CatalogAudioRemoteConfiguration? = nil,
+        catalogAudioService: (any CatalogAudioLibraryServicing)? = nil,
         logger: any PrivacySafeLogging,
+        analytics: any UsageAnalyticsRecording = NoOpUsageAnalyticsRecorder(),
         restorationCodec: RouteRestorationCodec = RouteRestorationCodec(),
         deepLinkResolver: DeepLinkResolver = DeepLinkResolver()
     ) {
@@ -270,10 +282,11 @@ final class AppModel {
         self.audioController = audioController
         self.sleepSessionLiveActivities = sleepSessionLiveActivities
         self.catalogAudioConfiguration = catalogAudioConfiguration
-        self.catalogAudioService = UnavailableCatalogAudioService()
+        self.catalogAudioService = catalogAudioService ?? UnavailableCatalogAudioService()
         self.reminders = reminders
         self.wakeAlarms = wakeAlarms
         self.logger = logger
+        self.analytics = analytics
         self.restorationCodec = restorationCodec
         self.deepLinkResolver = deepLinkResolver
         self.audioController.recordingEndedUnexpectedly = { [weak self] in
@@ -316,12 +329,15 @@ final class AppModel {
 
     func activate(restoredState: String = "") {
         activationTask?.cancel()
+        backgroundRefreshTask?.cancel()
+        backgroundRefreshTask = nil
 
         #if DEBUG
             if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_AUDIO_LIBRARY"] == "1" {
                 launchDestination = .home
                 selectedTab = .me
                 path = [.curatedAudioLibrary]
+                trackColdOpenIfNeeded()
                 return
             }
         #endif
@@ -329,10 +345,14 @@ final class AppModel {
         launchDestination = .loading
         activationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            try? await store.cleanupStructuredExports(
-                in: structuredExportDirectory,
-                maximumEntries: 64
-            )
+            defer { self.trackColdOpenIfNeeded() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                try? await self.store.cleanupStructuredExports(
+                    in: self.structuredExportDirectory,
+                    maximumEntries: 64
+                )
+            }
             await configureCatalogAudioServiceIfAvailable()
             reminderAuthorization = await reminders.authorizationState()
             do {
@@ -351,6 +371,15 @@ final class AppModel {
                 authenticationState = .sessionExpired
                 accountAccessState = .expired
                 launchDestination = .authentication
+            } catch AuthenticationError.keychainFailure {
+                feedbackMessage = "Your protected session is temporarily locked. Unlock your device and tap Try again."
+                launchDestination = .recoverableError
+            } catch AuthenticationError.wrongAccount {
+                session = nil
+                authenticationState = .failed
+                accountAccessState = .wrongAccount
+                feedbackMessage = "This account does not match the protected profile on this device."
+                launchDestination = .authentication
             } catch is AuthenticationError {
                 session = nil
                 authenticationState = .failed
@@ -362,6 +391,23 @@ final class AppModel {
                 launchDestination = .recoverableError
             }
         }
+    }
+
+    private func trackColdOpenIfNeeded() {
+        guard !hasTrackedColdOpen else { return }
+        hasTrackedColdOpen = true
+        analytics.track(.appOpened, parameters: ["open_type": "cold"])
+    }
+
+    func trackRecordingPlayed(source: String, assetID: String? = nil, category: String? = nil) {
+        var params: [String: String] = ["source": source]
+        if let assetID {
+            params["asset_id"] = assetID
+        }
+        if let category {
+            params["category"] = category
+        }
+        analytics.track(.recordingPlayed, parameters: params)
     }
 
     #if DEBUG
@@ -692,6 +738,8 @@ final class AppModel {
             return false
         }
 
+        analytics.track(.alarmSaved, parameters: ["enabled": schedule.isEnabled ? "true" : "false"])
+
         let previous = alarmSchedules
         alarmSchedules = proposed.sorted { ($0.sortOrder, $0.createdAt) < ($1.sortOrder, $1.createdAt) }
         selectedAlarmScheduleID = schedule.id
@@ -760,6 +808,7 @@ final class AppModel {
     func toggleScheduleUI(_ value: ScheduleUIModel, enabled: Bool) {
         var draft = value
         draft.isEnabled = enabled
+        analytics.track(.alarmToggled, parameters: ["enabled": enabled ? "true" : "false"])
         _ = saveScheduleUI(draft)
     }
 
@@ -783,6 +832,8 @@ final class AppModel {
             feedbackMessage = message
             return false
         }
+
+        analytics.track(.alarmSaved, parameters: ["enabled": schedule.isEnabled ? "true" : "false"])
 
         tonightScheduleID = schedule.id
         alarmSchedules = proposed.sorted { ($0.sortOrder, $0.createdAt) < ($1.sortOrder, $1.createdAt) }
@@ -850,6 +901,7 @@ final class AppModel {
     func toggleTonightSchedule(enabled: Bool) {
         var draft = tonightScheduleUIModel
         draft.isEnabled = enabled
+        analytics.track(.alarmToggled, parameters: ["enabled": enabled ? "true" : "false"])
         saveTonightScheduleDraft(draft, immediate: true)
     }
 
@@ -1037,27 +1089,9 @@ final class AppModel {
 
     func handleScenePhase(_ phase: ScenePhase) {
         if phase == .active {
-            startForegroundAlarmMonitoring()
-            checkForegroundAlarmTriggers()
-            cancelPendingSnoozeBackupNotification()
-            if let fireDate = snoozeFireDate {
-                if Date() >= fireDate {
-                    alarmSnoozeTask?.cancel()
-                    alarmSnoozeTask = nil
-                    snoozeFireDate = nil
-                    triggerAlarmRinging(schedule: ringingAlarmSchedule, isSnooze: true)
-                } else if alarmSnoozeTask == nil || alarmSnoozeTask?.isCancelled == true {
-                    let remaining = fireDate.timeIntervalSinceNow
-                    alarmSnoozeTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(for: .seconds(remaining))
-                        guard !Task.isCancelled, let self else { return }
-                        self.snoozeFireDate = nil
-                        self.cancelPendingSnoozeBackupNotification()
-                        self.triggerAlarmRinging(schedule: self.ringingAlarmSchedule, isSnooze: true)
-                    }
-                }
-            }
+            handleActiveScenePhase()
         } else if phase == .background {
+            hasEnteredBackgroundSinceLaunch = true
             if snoozeFireDate != nil {
                 scheduleSnoozeBackupNotification()
             }
@@ -1073,6 +1107,36 @@ final class AppModel {
             reason: "Recording stopped when Sleep Paralysis Companion left the foreground. " +
                 "No partial recording was kept."
         )
+    }
+
+    private func handleActiveScenePhase() {
+        if hasEnteredBackgroundSinceLaunch {
+            hasEnteredBackgroundSinceLaunch = false
+            analytics.track(.appOpened, parameters: ["open_type": "foreground"])
+        }
+        startForegroundAlarmMonitoring()
+        checkForegroundAlarmTriggers()
+        cancelPendingSnoozeBackupNotification()
+        resumeOrTriggerPendingSnooze()
+    }
+
+    private func resumeOrTriggerPendingSnooze() {
+        guard let fireDate = snoozeFireDate else { return }
+        if Date() >= fireDate {
+            alarmSnoozeTask?.cancel()
+            alarmSnoozeTask = nil
+            snoozeFireDate = nil
+            triggerAlarmRinging(schedule: ringingAlarmSchedule, isSnooze: true)
+        } else if alarmSnoozeTask == nil || alarmSnoozeTask?.isCancelled == true {
+            let remaining = fireDate.timeIntervalSinceNow
+            alarmSnoozeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(remaining))
+                guard !Task.isCancelled, let self else { return }
+                self.snoozeFireDate = nil
+                self.cancelPendingSnoozeBackupNotification()
+                self.triggerAlarmRinging(schedule: self.ringingAlarmSchedule, isSnooze: true)
+            }
+        }
     }
 
     private func cancelRecording(reason: String?) {
@@ -1189,6 +1253,7 @@ final class AppModel {
                 try audioController.play(url: url, identifier: clip.id.uuidString)
                 playbackState = audioController.playbackState
                 updateSleepSessionLiveActivityForPlayback()
+                analytics.track(.recordingPlayed, parameters: ["source": "personal"])
             } catch {
                 if fallbackToSecondSleep {
                     playCalmingSecondSleepAudio()
@@ -1220,6 +1285,7 @@ final class AppModel {
             {
                 playbackState = .playing(asset.id)
                 updateSleepSessionLiveActivityForPlayback()
+                trackRecordingPlayed(source: "catalog", assetID: asset.id, category: asset.category.rawValue)
                 return
             }
         #endif
@@ -1233,6 +1299,7 @@ final class AppModel {
                 playbackState = .visualFallback
             } else {
                 playbackState = .playing(asset.id)
+                trackRecordingPlayed(source: "catalog", assetID: asset.id, category: asset.category.rawValue)
             }
             updateSleepSessionLiveActivityForPlayback()
             let service = catalogAudioService
@@ -1253,13 +1320,29 @@ final class AppModel {
                     playbackState = .visualFallback
                 } else {
                     playbackState = .playing(asset.id)
+                    trackRecordingPlayed(source: "catalog", assetID: asset.id, category: asset.category.rawValue)
                 }
                 updateSleepSessionLiveActivityForPlayback()
             } catch {
                 guard !Task.isCancelled else { return }
                 playbackState = .visualFallback
                 updateSleepSessionLiveActivityForPlayback()
+                handleCatalogPlaybackError(error)
             }
+        }
+    }
+
+    private func handleCatalogPlaybackError(_ error: any Error) {
+        #if DEBUG
+            let isTesting = ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] != nil
+                || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+                || NSClassFromString("XCTestCase") != nil
+            guard !isTesting else { return }
+        #endif
+        if case CatalogAudioBoundaryError.offline = error {
+            feedbackMessage = "This audio is unavailable offline. Download it for offline listening."
+        } else {
+            feedbackMessage = "Could not play audio. Please check your connection."
         }
     }
 
@@ -1490,12 +1573,6 @@ final class AppModel {
         updateSleepSessionLiveActivityForPlayback()
     }
 
-    var sleepPlayerTracks: [CatalogAudioAsset] {
-        CatalogAudioManifest.bundled.assets.filter {
-            $0.category == .quickUnwind || $0.category == .slowUnwind
-        }
-    }
-
     func sleepTrackDurationText(for asset: CatalogAudioAsset) -> String {
         switch asset.category {
         case .quickUnwind:
@@ -1512,26 +1589,193 @@ final class AppModel {
         }
     }
 
+    func refreshSleepPlayerCatalogState(networkAvailable: Bool = true) async {
+        do {
+            let manifest = try await catalogAudioService.loadCatalog()
+            try CatalogAudioManifestValidator.validate(manifest)
+            let filtered = manifest.assets.filter {
+                $0.category == .quickUnwind || $0.category == .slowUnwind
+            }
+            if !filtered.isEmpty {
+                sleepPlayerTracks = filtered
+            }
+        } catch {
+            if sleepPlayerTracks.isEmpty {
+                sleepPlayerTracks = CatalogAudioManifest.bundled.assets.filter {
+                    $0.category == .quickUnwind || $0.category == .slowUnwind
+                }
+            }
+        }
+
+        for asset in sleepPlayerTracks {
+            if let current = sleepTrackMetadataByID[asset.id],
+               current.state == .downloading || current.state == .downloadQueued
+            {
+                continue
+            }
+            do {
+                let metadata = try await catalogAudioService.state(for: asset, networkAvailable: networkAvailable)
+                sleepTrackMetadataByID[asset.id] = metadata
+            } catch {
+                if sleepTrackMetadataByID[asset.id] == nil {
+                    let fallbackState: AudioCacheState = if asset.delivery == .bundled {
+                        .availableOffline
+                    } else if networkAvailable {
+                        .availableRemotely
+                    } else {
+                        .notAvailable
+                    }
+                    sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+                        assetID: asset.id,
+                        catalogVersion: asset.contentVersion,
+                        state: fallbackState,
+                        relativeFileName: nil,
+                        verifiedAt: nil,
+                        byteCount: Int64(asset.byteCount),
+                        progress: asset.delivery == .bundled ? 1 : 0,
+                        failureReason: nil,
+                        lastAccessedAt: Date()
+                    )
+                }
+            }
+        }
+    }
+
+    func sleepTrackCacheState(for asset: CatalogAudioAsset, networkAvailable: Bool = true) -> AudioCacheState {
+        if asset.delivery == .bundled {
+            guard let resourceName = asset.bundledResourceName,
+                  SystemAudioAssets.bundledURL(for: resourceName) != nil
+            else {
+                return .notAvailable
+            }
+            if let metadata = sleepTrackMetadataByID[asset.id],
+               metadata.state == .revoked || metadata.state == .revokedUnavailable
+            {
+                return metadata.state
+            }
+            return .availableOffline
+        }
+        if let metadata = sleepTrackMetadataByID[asset.id] {
+            return metadata.state
+        }
+        return networkAvailable ? .availableRemotely : .notAvailable
+    }
+
+    func sleepTrackDownloadProgress(for asset: CatalogAudioAsset) -> Double {
+        sleepTrackMetadataByID[asset.id]?.progress ?? 0
+    }
+
     func isSleepTrackDownloaded(_ asset: CatalogAudioAsset) -> Bool {
         if asset.delivery == .bundled {
+            if let resourceName = asset.bundledResourceName {
+                return SystemAudioAssets.bundledURL(for: resourceName) != nil
+            }
             return true
         }
-        if let resourceName = asset.bundledResourceName,
-           SystemAudioAssets.bundledURL(for: resourceName) != nil
-        {
-            return true
-        }
-        return false
+        let state = sleepTrackCacheState(for: asset)
+        return state == .availableOffline || state == .verified
     }
 
     func downloadSleepTrack(_ asset: CatalogAudioAsset) async {
         guard asset.delivery == .downloadable else { return }
+        if let current = sleepTrackMetadataByID[asset.id],
+           current.state == .downloadQueued || current.state == .downloading
+        {
+            return
+        }
+        sleepPlayerDownloadError = nil
+        sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+            assetID: asset.id,
+            catalogVersion: asset.contentVersion,
+            state: .downloadQueued,
+            relativeFileName: nil,
+            verifiedAt: nil,
+            byteCount: 0,
+            progress: 0,
+            failureReason: nil,
+            lastAccessedAt: Date()
+        )
         do {
-            _ = try await catalogAudioService.download(asset, progress: { _ in })
+            _ = try await catalogAudioService.download(asset) { [weak self] progress in
+                await MainActor.run {
+                    guard let self else { return }
+                    self.sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+                        assetID: asset.id,
+                        catalogVersion: asset.contentVersion,
+                        state: .downloading,
+                        relativeFileName: nil,
+                        verifiedAt: nil,
+                        byteCount: progress.bytesReceived,
+                        progress: progress.fractionCompleted,
+                        failureReason: nil,
+                        lastAccessedAt: Date()
+                    )
+                }
+            }
+            sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+                assetID: asset.id,
+                catalogVersion: asset.contentVersion,
+                state: .availableOffline,
+                relativeFileName: nil,
+                verifiedAt: Date(),
+                byteCount: Int64(asset.byteCount),
+                progress: 1,
+                failureReason: nil,
+                lastAccessedAt: Date()
+            )
+            sleepPlayerDownloadError = nil
         } catch {
-            feedbackMessage = "Could not download track for offline listening."
+            let errorMessage = "Could not download \(asset.title) for offline listening."
+            sleepPlayerDownloadError = errorMessage
+            feedbackMessage = errorMessage
+            let failureReason = (error as? CatalogAudioBoundaryError)?.accessibilityReason ?? error.localizedDescription
+            sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+                assetID: asset.id,
+                catalogVersion: asset.contentVersion,
+                state: .downloadFailed,
+                relativeFileName: nil,
+                verifiedAt: nil,
+                byteCount: 0,
+                progress: 0,
+                failureReason: failureReason,
+                lastAccessedAt: Date()
+            )
         }
     }
+
+    func removeSleepTrackDownload(_ asset: CatalogAudioAsset, networkAvailable: Bool = true) async {
+        guard asset.delivery == .downloadable else { return }
+        do {
+            try await catalogAudioService.deleteCachedAudio(asset)
+            if let refreshed = try? await catalogAudioService.state(for: asset, networkAvailable: networkAvailable) {
+                sleepTrackMetadataByID[asset.id] = refreshed
+            } else {
+                sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+                    assetID: asset.id,
+                    catalogVersion: asset.contentVersion,
+                    state: networkAvailable ? .availableRemotely : .notAvailable,
+                    relativeFileName: nil,
+                    verifiedAt: nil,
+                    byteCount: 0,
+                    progress: 0,
+                    failureReason: nil,
+                    lastAccessedAt: Date()
+                )
+            }
+        } catch {
+            feedbackMessage = "Could not remove downloaded audio."
+        }
+    }
+
+    #if DEBUG
+        func setSleepTrackMetadataForTesting(assetID: String, metadata: AudioCacheMetadata) {
+            sleepTrackMetadataByID[assetID] = metadata
+        }
+
+        func setCatalogAudioServiceForTesting(_ service: any CatalogAudioLibraryServicing) {
+            self.catalogAudioService = service
+        }
+    #endif
 
     func beginManualGrounding() {
         guard launchDestination == .home else { return }
@@ -1541,6 +1785,7 @@ final class AppModel {
 
     func startSleepSession(startAudio: Bool = false) {
         guard launchDestination == .home else { return }
+        let isNewSession = sleepSessionStartedAt == nil
         sleepSessionSourceTab = selectedTab
         let startedAt = sleepSessionStartedAt ?? Date()
         sleepSessionStartedAt = startedAt
@@ -1548,6 +1793,9 @@ final class AppModel {
         UserDefaults.standard.set(startedAt, forKey: Self.sleepSessionStartedAtKey)
         UIApplication.shared.isIdleTimerDisabled = true
         startForegroundAlarmMonitoring()
+        if isNewSession {
+            analytics.track(.sleepSessionStarted, parameters: ["entry": "sleep_session"])
+        }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1576,6 +1824,11 @@ final class AppModel {
     }
 
     func endSleepSession() {
+        if let startedAt = sleepSessionStartedAt {
+            let durationSeconds = max(0, Date().timeIntervalSince(startedAt))
+            let durationMinutes = Int((durationSeconds / 60.0).rounded())
+            analytics.track(.sleepSessionEnded, parameters: ["duration_minutes": String(durationMinutes)])
+        }
         sleepSessionStartedAt = nil
         isSleepSessionPresented = false
         selectedTab = sleepSessionSourceTab
@@ -1695,6 +1948,7 @@ final class AppModel {
         ringingAlarmSchedule = targetSchedule
         isMorningCheckInPresented = false
         isAlarmRinging = true
+        analytics.track(.alarmTriggered, parameters: ["is_snooze": isSnooze ? "true" : "false"])
 
         let domainSchedule = targetSchedule.flatMap { ts in alarmSchedules.first(where: { $0.id == ts.id }) }
         let audioURL = resolveAlarmPlaybackURL(target: targetSchedule, domain: domainSchedule)
@@ -1834,6 +2088,7 @@ final class AppModel {
         let duration = minutes ?? ringingAlarmSchedule?.snoozeMinutes ?? 10
         let fireDate = Date().addingTimeInterval(TimeInterval(duration * 60))
         snoozeFireDate = fireDate
+        analytics.track(.alarmSnoozed, parameters: [:])
 
         alarmSnoozeTask?.cancel()
         alarmSnoozeTask = Task { @MainActor [weak self] in
@@ -1857,6 +2112,7 @@ final class AppModel {
             isMorningCheckInPresented = true
         }
         ringingAlarmSchedule = nil
+        analytics.track(.alarmStopped, parameters: [:])
         if isSleepSessionPresented || sleepSessionStartedAt != nil {
             endSleepSession()
         }
@@ -1923,12 +2179,15 @@ final class AppModel {
 
     func startUnwindSession() {
         guard launchDestination == .home else { return }
-
+        let isNewSession = sleepSessionStartedAt == nil
         isSleepSessionPresented = false
         let startedAt = sleepSessionStartedAt ?? Date()
         sleepSessionStartedAt = startedAt
         UserDefaults.standard.set(startedAt, forKey: Self.sleepSessionStartedAtKey)
         startForegroundAlarmMonitoring()
+        if isNewSession {
+            analytics.track(.sleepSessionStarted, parameters: ["entry": "unwind_player"])
+        }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2067,6 +2326,10 @@ final class AppModel {
             try await store.saveCheckIn(value, userID: effectiveUserID)
             checkIns.removeAll { $0.id == value.id }
             checkIns.insert(value, at: 0)
+            analytics.track(.dailyCheckInSubmitted, parameters: [
+                "occurrence": occurrence.rawValue,
+                "is_edit": editing == nil ? "false" : "true",
+            ])
             return true
         } catch {
             feedbackMessage = "The check-in could not be saved. Your answers remain on screen."
@@ -2351,6 +2614,7 @@ final class AppModel {
         self.session = session
         userID = session.userID
         profileID = snapshot.profile.id
+        analytics.identify(userID: session.userID)
         accountAccessState = .signedInMatching
         questionnaireDraft = snapshot.questionnaireDraft
         persona = snapshot.persona
@@ -2360,11 +2624,6 @@ final class AppModel {
             ($0.sortOrder, $0.createdAt) < ($1.sortOrder, $1.createdAt)
         }
         updateLegacyScheduleSummary()
-        do {
-            try await refreshScheduleDeviceArtifacts(requestPermission: false)
-        } catch {
-            wakeAlarmOutcome = .failed
-        }
         checkIns = snapshot.checkIns.sorted { $0.reportedForLocalDate > $1.reportedForLocalDate }
         partnerContact = snapshot.partnerContact
         profile = snapshot.profile
@@ -2381,6 +2640,17 @@ final class AppModel {
             launchDestination = .home
             restore(restoredState, profileID: snapshot.profile.id)
             restoreSleepSessionIfNeeded()
+        }
+
+        backgroundRefreshTask?.cancel()
+        backgroundRefreshTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            do {
+                try await self.refreshScheduleDeviceArtifacts(requestPermission: false)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.wakeAlarmOutcome = .failed
+            }
         }
     }
 
@@ -2434,6 +2704,9 @@ final class AppModel {
     static let sleepSessionStartedAtKey = "spc.sleepSession.startedAt.v1"
 
     private func clearSessionState() {
+        analytics.identify(userID: nil)
+        backgroundRefreshTask?.cancel()
+        backgroundRefreshTask = nil
         if sleepSessionStartedAt != nil {
             endSleepSession()
         }
