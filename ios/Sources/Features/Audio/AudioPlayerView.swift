@@ -65,14 +65,11 @@ struct AudioPlayerView: View {
         }
         .task {
             #if DEBUG
-                let isOffline = ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] == "offline"
-            #else
-                let isOffline = false
+                if ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] == "offline" {
+                    networkAvailable = false
+                }
             #endif
-            if isOffline {
-                networkAvailable = false
-            }
-            await model.refreshSleepPlayerCatalogState(networkAvailable: isOffline ? false : networkAvailable)
+            await model.refreshSleepPlayerCatalogState(networkAvailable: networkAvailable)
 
             let monitor = NWPathMonitor()
             let queue = DispatchQueue(label: "app.sleepcompanion.audio-player-network")
