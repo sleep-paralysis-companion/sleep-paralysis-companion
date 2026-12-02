@@ -42,4 +42,7 @@ supabase/.temp/
 *.tmp
 *.log
 
+# Developer-only local tooling
+mcp-server/
+
 /agents.md
