@@ -41,6 +41,11 @@ final nonisolated class PostHogUsageAnalyticsRecorder: UsageAnalyticsRecording {
         let config = PostHogConfig(projectToken: apiKey, host: host)
         config.captureApplicationLifecycleEvents = false
         config.captureScreenViews = false
+        config.enableSwizzling = false
+        config.capturePushNotificationSubscriptions = false
+        config.capturePushNotificationOpened = false
+        config.preloadFeatureFlags = false
+        config.sendFeatureFlagEvent = false
         config.personProfiles = .identifiedOnly
         config.sessionReplay = false
         config.captureElementInteractions = false

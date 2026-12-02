@@ -20,7 +20,7 @@ escape_xcconfig_url() {
 
 # Determine if any provisioning variables are present in the environment
 HAS_ENV_CONFIG=false
-if [[ -n "${SPC_SUPABASE_PUBLISHABLE_KEY:-}" ]] || [[ -n "${SPC_OAUTH_REDIRECT_URL:-}" ]] || [[ -n "${SPC_SUPABASE_URL:-}" ]]; then
+if [[ -n "${SPC_SUPABASE_PUBLISHABLE_KEY:-}" ]] || [[ -n "${SPC_OAUTH_REDIRECT_URL:-}" ]] || [[ -n "${SPC_SUPABASE_URL:-}" ]] || [[ -n "${SPC_POSTHOG_API_KEY:-}" ]] || [[ -n "${SPC_POSTHOG_HOST:-}" ]]; then
   HAS_ENV_CONFIG=true
 fi
 
@@ -64,6 +64,15 @@ if [[ "$HAS_ENV_CONFIG" == "true" ]]; then
     fi
 
     echo "SPC_OAUTH_REDIRECT_URL = $ESCAPED_REDIRECT"
+
+    if [[ -n "${SPC_POSTHOG_API_KEY:-}" ]]; then
+      echo "SPC_POSTHOG_API_KEY = $SPC_POSTHOG_API_KEY"
+    else
+      echo "SPC_POSTHOG_API_KEY ="
+    fi
+    if [[ -n "${SPC_POSTHOG_HOST:-}" ]]; then
+      echo "SPC_POSTHOG_HOST = $(escape_xcconfig_url "$SPC_POSTHOG_HOST")"
+    fi
   } > "$TMP_FILE"
 
   chmod 600 "$TMP_FILE" 2>/dev/null || true

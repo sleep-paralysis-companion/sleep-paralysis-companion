@@ -57,6 +57,8 @@ jobs:
       APPSTORE_API_KEY_ID: ${{ vars.APPSTORE_API_KEY_ID }}
       SPC_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SPC_SUPABASE_PUBLISHABLE_KEY }}
       SPC_OAUTH_REDIRECT_URL: ${{ vars.SPC_OAUTH_REDIRECT_URL }}
+      SPC_POSTHOG_API_KEY: ${{ secrets.SPC_POSTHOG_API_KEY }}
+      SPC_POSTHOG_HOST: ${{ vars.SPC_POSTHOG_HOST }}
     steps:
       - name: Check out the release candidate
         uses: actions/checkout@v6
@@ -79,6 +81,7 @@ jobs:
           test -n "$APPSTORE_CERTIFICATES_PASSWORD" || { echo "Missing repository secret APPSTORE_CERTIFICATES_PASSWORD" >&2; exit 1; }
           test -n "$SPC_SUPABASE_PUBLISHABLE_KEY" || { echo "Missing repository secret SPC_SUPABASE_PUBLISHABLE_KEY" >&2; exit 1; }
           test -n "$SPC_OAUTH_REDIRECT_URL" || { echo "Missing repository variable SPC_OAUTH_REDIRECT_URL" >&2; exit 1; }
+          test -n "$SPC_POSTHOG_API_KEY" || { echo "Missing repository secret SPC_POSTHOG_API_KEY" >&2; exit 1; }
           [[ "$SPC_SUPABASE_PUBLISHABLE_KEY" =~ ^sb_publishable_[A-Za-z0-9_-]{20,}$ ]] || {
             echo "SPC_SUPABASE_PUBLISHABLE_KEY is not a valid publishable-key value" >&2
             exit 1
@@ -87,6 +90,16 @@ jobs:
             echo "SPC_OAUTH_REDIRECT_URL must exactly match the approved production redirect" >&2
             exit 1
           }
+          [[ "$SPC_POSTHOG_API_KEY" =~ ^phc_[A-Za-z0-9_-]{20,}$ ]] || {
+            echo "SPC_POSTHOG_API_KEY is not a valid PostHog project token" >&2
+            exit 1
+          }
+          if [[ -n "${SPC_POSTHOG_HOST:-}" ]]; then
+            [[ "$SPC_POSTHOG_HOST" =~ ^https:// ]] || {
+              echo "SPC_POSTHOG_HOST must be an https:// URL" >&2
+              exit 1
+            }
+          fi
 
       - name: Restore pinned build tools and Swift packages
         uses: actions/cache@v5
