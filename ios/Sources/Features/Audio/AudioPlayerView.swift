@@ -300,23 +300,37 @@ struct AudioPlayerView: View {
             let cacheState = model.sleepTrackCacheState(for: asset, networkAvailable: networkAvailable)
             switch cacheState {
             case .downloadQueued:
-                ProgressView()
-                    .progressViewStyle(.circular)
-                    .tint(.white)
-                    .scaleEffect(0.8)
-                    .frame(width: 44, height: 44)
-                    .accessibilityLabel("Download queued")
-                    .accessibilityIdentifier("audioPlayer.progress.\(asset.id)")
+                Button {
+                    AppHaptics.selectionChanged(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                    model.cancelSleepTrackDownload(asset)
+                } label: {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(.white)
+                        .scaleEffect(0.8)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Download queued")
+                .accessibilityIdentifier("audioPlayer.progress.\(asset.id)")
 
             case .downloading:
                 let progress = model.sleepTrackDownloadProgress(for: asset)
-                ProgressView(value: progress)
-                    .progressViewStyle(.circular)
-                    .tint(.white)
-                    .scaleEffect(0.8)
-                    .frame(width: 44, height: 44)
-                    .accessibilityLabel("Downloading \(Int(progress * 100))%")
-                    .accessibilityIdentifier("audioPlayer.progress.\(asset.id)")
+                Button {
+                    AppHaptics.selectionChanged(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                    model.cancelSleepTrackDownload(asset)
+                } label: {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.circular)
+                        .tint(.white)
+                        .scaleEffect(0.8)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Downloading \(Int(progress * 100))%")
+                .accessibilityIdentifier("audioPlayer.progress.\(asset.id)")
 
             case .downloadFailed:
                 Button {

@@ -961,6 +961,76 @@ extension SleepPlayerTests {
         XCTAssertNil(model.catalogAudioPlayer.currentAssetID)
         XCTAssertEqual(model.playbackState, .idle)
     }
+
+    @MainActor
+    func testCancelSleepTrackDownloadCancelsCleanlyWithoutError() async throws {
+        let mockService = MockDownloadCatalogAudioService()
+        mockService.downloadDelayNanoseconds = 2_000_000_000
+        let model = makeTestAppModel(catalogAudioService: mockService)
+        model.setLaunchDestinationForTesting(.home)
+        await model.refreshSleepPlayerCatalogState(networkAvailable: true)
+
+        guard let slowUnwind = model.sleepPlayerTracks.first(where: { $0.id == "slow-unwind" }) else {
+            XCTFail("Missing slow-unwind track")
+            return
+        }
+
+        let downloadTask = Task { @MainActor in
+            await model.downloadSleepTrack(slowUnwind)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        model.cancelSleepTrackDownload(slowUnwind)
+        await downloadTask.value
+
+        XCTAssertNil(model.sleepPlayerDownloadError)
+        XCTAssertNil(model.feedbackMessage)
+        XCTAssertEqual(model.sleepTrackCacheState(for: slowUnwind), .availableRemotely)
+        XCTAssertEqual(model.sleepTrackDownloadProgress(for: slowUnwind), 0)
+        XCTAssertFalse(model.isSleepTrackDownloaded(slowUnwind))
+    }
+
+    @MainActor
+    func testCatalogAudioLibraryModelSyncsMetadataWithAppModelOnDownloadCancelAndRemove() async throws {
+        let mockService = MockDownloadCatalogAudioService()
+        let model = makeTestAppModel(catalogAudioService: mockService)
+        model.setLaunchDestinationForTesting(.home)
+        let libraryModel = CatalogAudioLibraryModel(
+            service: mockService,
+            networkAvailable: true,
+            audioPlayer: model.catalogAudioPlayer,
+            appModel: model
+        )
+
+        guard let slowUnwind = model.sleepPlayerTracks.first(where: { $0.id == "slow-unwind" }) else {
+            XCTFail("Missing slow-unwind track")
+            return
+        }
+
+        // Download via CatalogAudioLibraryModel -> AppModel stays synced
+        await libraryModel.download(slowUnwind)
+        XCTAssertEqual(libraryModel.cacheState(for: slowUnwind), .availableOffline)
+        XCTAssertEqual(model.sleepTrackCacheState(for: slowUnwind), .availableOffline)
+        XCTAssertTrue(model.isSleepTrackDownloaded(slowUnwind))
+
+        // Remove via CatalogAudioLibraryModel -> AppModel stays synced
+        await libraryModel.removeDownload(slowUnwind)
+        XCTAssertEqual(libraryModel.cacheState(for: slowUnwind), .availableRemotely)
+        XCTAssertEqual(model.sleepTrackCacheState(for: slowUnwind), .availableRemotely)
+        XCTAssertFalse(model.isSleepTrackDownloaded(slowUnwind))
+
+        // Cancel via CatalogAudioLibraryModel -> AppModel stays synced
+        mockService.downloadDelayNanoseconds = 2_000_000_000
+        let downloadTask = Task { @MainActor in
+            await libraryModel.download(slowUnwind)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        libraryModel.cancelDownload(slowUnwind)
+        await downloadTask.value
+
+        XCTAssertEqual(libraryModel.cacheState(for: slowUnwind), .availableRemotely)
+        XCTAssertEqual(model.sleepTrackCacheState(for: slowUnwind), .availableRemotely)
+        XCTAssertNil(model.sleepPlayerDownloadError)
+    }
 }
 
 // MARK: - Test Mock for Catalog Audio Download
@@ -977,6 +1047,7 @@ private final class MockDownloadCatalogAudioService: CatalogAudioLibraryServicin
     var failureError: (any Error)?
     var downloadProgressSteps: [Double] = [0.25, 0.5, 0.75, 1.0]
     var currentStateByAssetID: [String: AudioCacheState] = [:]
+    var downloadDelayNanoseconds: UInt64 = 0
     var onDownloadStart: (@Sendable () -> Void)?
 
     func loadCatalog() async throws -> CatalogAudioManifest {
@@ -1041,11 +1112,15 @@ private final class MockDownloadCatalogAudioService: CatalogAudioLibraryServicin
         _ asset: CatalogAudioAsset,
         progress: @escaping @Sendable (CatalogAudioDownloadProgress) async -> Void
     ) async throws -> URL {
-        let (shouldFail, err, steps, onStart) = lock.withLock {
+        let (shouldFail, err, steps, delayNs, onStart) = lock.withLock {
             downloadCallCount += 1
-            return (shouldFailDownload, failureError, downloadProgressSteps, onDownloadStart)
+            return (shouldFailDownload, failureError, downloadProgressSteps, downloadDelayNanoseconds, onDownloadStart)
         }
         onStart?()
+
+        if delayNs > 0 {
+            try await Task.sleep(nanoseconds: delayNs)
+        }
 
         for step in steps {
             let received = Int64(Double(asset.byteCount) * step)
@@ -1073,5 +1148,11 @@ private final class MockDownloadCatalogAudioService: CatalogAudioLibraryServicin
 
     func preflightAlarm(_: CatalogAudioAsset) async throws -> URL {
         URL(fileURLWithPath: "/dev/null")
+    }
+
+    func invalidateCorruptLocalCache(for asset: CatalogAudioAsset) async {
+        lock.withLock {
+            currentStateByAssetID[asset.id] = .downloadFailed
+        }
     }
 }

@@ -1,7 +1,10 @@
 import CryptoKit
 import Foundation
 @testable import SleepParalysisCompanion
+import Synchronization
 import XCTest
+
+// swiftlint:disable file_length
 
 final class CatalogAudioBoundaryTests: XCTestCase {
     func testManifestValidationRejectsDuplicateIDsAndWrongLongSessionDelivery() {
@@ -382,6 +385,231 @@ final class CatalogAudioBoundaryTests: XCTestCase {
         XCTAssertEqual(state.state, .availableOffline)
     }
 
+    func testURLSessionTransferDownloadsBytesAndReportsProgress() async throws {
+        let payload = Data(repeating: 0x4A, count: 16384)
+        let targetURL = try XCTUnwrap(URL(string: "https://cdn.example.com/audio/track.m4a"))
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spc-transfer-\(UUID().uuidString).partial")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        StubCatalogURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(
+                url: request.url ?? targetURL,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "\(payload.count)"]
+            )
+            return .success(
+                response: response,
+                chunks: [
+                    Data(payload.prefix(8192)),
+                    Data(payload.suffix(8192)),
+                ],
+                delayPerChunk: nil
+            )
+        }
+        defer { StubCatalogURLProtocol.reset() }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubCatalogURLProtocol.self]
+        let transfer = URLSessionCatalogAudioTransfer(
+            session: URLSession(configuration: config),
+            allowedHosts: ["cdn.example.com"]
+        )
+
+        let recordedProgress = Mutex<[CatalogAudioDownloadProgress]>([])
+        let result = try await transfer.download(
+            from: targetURL,
+            to: tempURL,
+            assetID: "slow-unwind",
+            expectedByteCount: Int64(payload.count)
+        ) { value in
+            recordedProgress.withLock { $0.append(value) }
+        }
+
+        XCTAssertEqual(result.temporaryURL, tempURL)
+        XCTAssertEqual(result.byteCount, Int64(payload.count))
+        XCTAssertEqual(try Data(contentsOf: tempURL), payload)
+        let events = recordedProgress.withLock { $0 }
+        XCTAssertEqual(events.last?.bytesReceived, Int64(payload.count))
+        XCTAssertEqual(events.last?.fractionCompleted, 1.0)
+    }
+
+    func testURLSessionTransferRejectsNon2xxAndDisallowedHost() async throws {
+        let targetURL = try XCTUnwrap(URL(string: "https://cdn.example.com/audio/track.m4a"))
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spc-transfer-err-\(UUID().uuidString).partial")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubCatalogURLProtocol.self]
+        let transfer = URLSessionCatalogAudioTransfer(
+            session: URLSession(configuration: config),
+            allowedHosts: ["cdn.example.com"]
+        )
+
+        StubCatalogURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(
+                url: request.url ?? targetURL,
+                statusCode: 403,
+                httpVersion: "HTTP/1.1",
+                headerFields: nil
+            )
+            return .success(response: response, chunks: [Data("forbidden".utf8)], delayPerChunk: nil)
+        }
+        defer { StubCatalogURLProtocol.reset() }
+
+        do {
+            _ = try await transfer.download(
+                from: targetURL,
+                to: tempURL,
+                assetID: "slow-unwind",
+                expectedByteCount: 9,
+                progress: { _ in }
+            )
+            XCTFail("Expected HTTP 403 error")
+        } catch let error as CatalogAudioBoundaryError {
+            XCTAssertEqual(error, .httpStatus(403))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempURL.path))
+
+        let badResponseURL = try XCTUnwrap(URL(string: "https://evil.example.org/track.m4a"))
+        StubCatalogURLProtocol.setHandler { _ in
+            let response = HTTPURLResponse(
+                url: badResponseURL,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: nil
+            )
+            return .success(response: response, chunks: [Data("audio".utf8)], delayPerChunk: nil)
+        }
+
+        do {
+            _ = try await transfer.download(
+                from: targetURL,
+                to: tempURL,
+                assetID: "slow-unwind",
+                expectedByteCount: 5,
+                progress: { _ in }
+            )
+            XCTFail("Expected disallowed response host rejection")
+        } catch let error as CatalogAudioBoundaryError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempURL.path))
+    }
+
+    func testURLSessionTransferCancellationThrowsInterruptedAndCleansTemporaryFile() async throws {
+        let targetURL = try XCTUnwrap(URL(string: "https://cdn.example.com/audio/slow.m4a"))
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spc-transfer-cancel-\(UUID().uuidString).partial")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        StubCatalogURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(
+                url: request.url ?? targetURL,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "2048"]
+            )
+            return .success(
+                response: response,
+                chunks: [Data(repeating: 0x11, count: 512), Data(repeating: 0x22, count: 1536)],
+                delayPerChunk: 0.25
+            )
+        }
+        defer { StubCatalogURLProtocol.reset() }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubCatalogURLProtocol.self]
+        let transfer = URLSessionCatalogAudioTransfer(
+            session: URLSession(configuration: config),
+            allowedHosts: ["cdn.example.com"]
+        )
+
+        let task = Task {
+            try await transfer.download(
+                from: targetURL,
+                to: tempURL,
+                assetID: "slow-unwind",
+                expectedByteCount: 2048,
+                progress: { _ in }
+            )
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            XCTFail("Expected .interrupted error upon cancellation")
+        } catch let error as CatalogAudioBoundaryError {
+            XCTAssertEqual(error, .interrupted)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempURL.path))
+    }
+
+    func testLocalPlaybackURLSkipsRedundantSHA256WhenAlreadyVerified() async throws {
+        let payload = Data("verified-audio-content".utf8)
+        let asset = makeAsset(id: "verified-skip-sha", data: payload)
+        let context = makeContext(downloadData: payload)
+
+        _ = try await context.cache.download(asset)
+        let countAfterDownload = await context.files.sha256CallCount()
+        XCTAssertEqual(countAfterDownload, 1)
+
+        let firstPlaybackURL = try await context.cache.localPlaybackURL(for: asset)
+        XCTAssertNotNil(firstPlaybackURL)
+        let secondPlaybackURL = try await context.cache.localPlaybackURL(for: asset)
+        XCTAssertNotNil(secondPlaybackURL)
+
+        let countAfterPlayback = await context.files.sha256CallCount()
+        XCTAssertEqual(
+            countAfterPlayback,
+            1,
+            "localPlaybackURL must skip full-file SHA-256 when verifiedAt is already recorded"
+        )
+
+        // When verifiedAt is cleared, localPlaybackURL must re-verify once and record verifiedAt
+        if let existing = try await context.index.metadata(assetID: asset.id) {
+            let unverified = AudioCacheMetadata(
+                assetID: existing.assetID,
+                catalogVersion: existing.catalogVersion,
+                state: .availableOffline,
+                relativeFileName: existing.relativeFileName,
+                verifiedAt: nil,
+                byteCount: existing.byteCount,
+                progress: existing.progress,
+                failureReason: nil,
+                lastAccessedAt: existing.lastAccessedAt
+            )
+            try await context.index.save(unverified)
+        }
+        let reverifiedURL = try await context.cache.localPlaybackURL(for: asset)
+        XCTAssertNotNil(reverifiedURL)
+        let countAfterUnverifiedPlayback = await context.files.sha256CallCount()
+        XCTAssertEqual(countAfterUnverifiedPlayback, 2)
+    }
+
+    func testInvalidateCorruptLocalCacheRemovesCorruptFileAndMarksDownloadFailed() async throws {
+        let payload = Data("valid-audio-content".utf8)
+        let asset = makeAsset(id: "corrupt-cache", data: payload)
+        let context = makeContext(downloadData: payload)
+
+        _ = try await context.cache.download(asset)
+        let localURLBefore = try await context.files.localURL(for: asset)
+        XCTAssertNotNil(localURLBefore)
+
+        // Corrupt the cached file on disk
+        await context.files.corruptLocalFile(for: asset, data: Data("corrupted-bytes-xxx".utf8))
+        await context.cache.invalidateCorruptLocalCache(for: asset)
+
+        let localURLAfter = try await context.files.localURL(for: asset)
+        XCTAssertNil(localURLAfter)
+        let metadata = try await context.index.metadata(assetID: asset.id)
+        XCTAssertEqual(metadata?.state, .downloadFailed)
+        XCTAssertEqual(metadata?.failureReason, "checksum_failure")
+    }
+
     func testFullPlaybackURLRequestsFullDownloadWhilePlaybackURLRequestsPreview() async throws {
         let asset = makeAsset(id: "slow-unwind")
         let context = makeContext()
@@ -568,6 +796,7 @@ private actor TestAudioIndex: CatalogAudioCacheIndexing {
 private actor TestAudioFiles: CatalogAudioFileStoring {
     private var bytes: [String: Data] = [:]
     private var temporaryFiles: Set<String> = []
+    private var sha256Calls = 0
 
     func temporaryURL(for asset: CatalogAudioAsset) async throws -> URL {
         let url = URL(fileURLWithPath: "/tmp/\(asset.id)-\(UUID().uuidString).partial")
@@ -606,8 +835,17 @@ private actor TestAudioFiles: CatalogAudioFileStoring {
     }
 
     func sha256(at url: URL) async throws -> String {
+        sha256Calls += 1
         guard let data = bytes[url.path] else { throw CatalogAudioBoundaryError.cacheCorrupt }
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func sha256CallCount() -> Int {
+        sha256Calls
+    }
+
+    func corruptLocalFile(for asset: CatalogAudioAsset, data: Data) {
+        bytes[destinationURL(for: asset).path] = data
     }
 
     func write(_ data: Data, to url: URL) {
@@ -751,5 +989,67 @@ private nonisolated struct TestAudioCapacity: CatalogAudioStorageCapacityCheckin
         if let error {
             throw error
         }
+    }
+}
+
+private final nonisolated class StubCatalogURLProtocol: URLProtocol, Sendable {
+    enum StubResult: Sendable {
+        case success(response: HTTPURLResponse?, chunks: [Data], delayPerChunk: TimeInterval?)
+    }
+
+    private static let handlerStore = Mutex<(@Sendable (URLRequest) -> StubResult)?>(nil)
+    private let cancelledFlag = Mutex(false)
+
+    static func setHandler(_ handler: @escaping @Sendable (URLRequest) -> StubResult) {
+        handlerStore.withLock { $0 = handler }
+    }
+
+    static func reset() {
+        handlerStore.withLock { $0 = nil }
+    }
+
+    override static func canInit(with _: URLRequest) -> Bool {
+        true
+    }
+
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let handler = Self.handlerStore.withLock({ $0 }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        switch handler(request) {
+        case let .success(response, chunks, delayPerChunk):
+            if let response {
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            }
+            if let delayPerChunk {
+                DispatchQueue.global().async { [weak self] in
+                    guard let self else { return }
+                    for chunk in chunks {
+                        Thread.sleep(forTimeInterval: delayPerChunk)
+                        if self.cancelledFlag.withLock({ $0 }) {
+                            return
+                        }
+                        self.client?.urlProtocol(self, didLoad: chunk)
+                    }
+                    if !self.cancelledFlag.withLock({ $0 }) {
+                        self.client?.urlProtocolDidFinishLoading(self)
+                    }
+                }
+            } else {
+                for chunk in chunks {
+                    client?.urlProtocol(self, didLoad: chunk)
+                }
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+    }
+
+    override func stopLoading() {
+        cancelledFlag.withLock { $0 = true }
     }
 }

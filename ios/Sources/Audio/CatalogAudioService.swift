@@ -82,4 +82,8 @@ actor CatalogAudioService {
     func preflightAlarm(_ asset: CatalogAudioAsset) async throws -> URL {
         try await cache.preflightAlarm(asset)
     }
+
+    func invalidateCorruptLocalCache(for asset: CatalogAudioAsset) async {
+        await cache.invalidateCorruptLocalCache(for: asset)
+    }
 }

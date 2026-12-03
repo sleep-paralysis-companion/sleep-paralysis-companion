@@ -69,6 +69,7 @@ nonisolated protocol CatalogAudioLibraryServicing: Sendable {
     ) async throws -> URL
     func deleteCachedAudio(_ asset: CatalogAudioAsset) async throws
     func preflightAlarm(_ asset: CatalogAudioAsset) async throws -> URL
+    func invalidateCorruptLocalCache(for asset: CatalogAudioAsset) async
 }
 
 extension CatalogAudioService: CatalogAudioLibraryServicing {}
@@ -132,4 +133,6 @@ nonisolated struct UnavailableCatalogAudioService: CatalogAudioLibraryServicing 
         }
         throw CatalogAudioBoundaryError.alarmAssetNotLocal
     }
+
+    func invalidateCorruptLocalCache(for _: CatalogAudioAsset) async {}
 }
