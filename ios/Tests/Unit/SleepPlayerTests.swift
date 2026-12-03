@@ -894,6 +894,61 @@ final class SleepPlayerTests: XCTestCase {
 
 extension SleepPlayerTests {
     @MainActor
+    func testClearSleepPlayerFeedbackClearsDownloadErrorAndFeedbackMessage() async throws {
+        let mockService = MockDownloadCatalogAudioService()
+        mockService.shouldFailDownload = true
+        let model = makeTestAppModel(catalogAudioService: mockService)
+        model.setLaunchDestinationForTesting(.home)
+
+        let slowUnwind = try XCTUnwrap(
+            model.sleepPlayerTracks.first(where: { $0.id == "slow-unwind" })
+        )
+        await model.downloadSleepTrack(slowUnwind)
+
+        XCTAssertNotNil(model.sleepPlayerDownloadError)
+        XCTAssertNotNil(model.feedbackMessage)
+
+        model.clearSleepPlayerFeedback()
+
+        XCTAssertNil(model.sleepPlayerDownloadError)
+        XCTAssertNil(model.feedbackMessage)
+    }
+
+    func testAudioPlayerTimeFormatterFormatsAndClampsSafely() {
+        XCTAssertEqual(AudioPlayerTimeFormatter.formatTime(0), "00:00")
+        XCTAssertEqual(AudioPlayerTimeFormatter.formatTime(65), "01:05")
+        XCTAssertEqual(AudioPlayerTimeFormatter.formatTime(5170), "1:26:10")
+        XCTAssertEqual(AudioPlayerTimeFormatter.formatTime(.nan), "00:00")
+
+        XCTAssertEqual(AudioPlayerTimeFormatter.formatRemainingTime(current: 708, duration: 5170), "-1:14:22")
+        XCTAssertEqual(AudioPlayerTimeFormatter.formatRemainingTime(current: 5200, duration: 5170), "-00:00")
+        XCTAssertEqual(AudioPlayerTimeFormatter.formatRemainingTime(current: 10, duration: 0), "-00:00")
+
+        XCTAssertEqual(AudioPlayerTimeFormatter.formatTimer(900), "15:00")
+        XCTAssertEqual(AudioPlayerTimeFormatter.formatTimer(3661), "1:01:01")
+
+        XCTAssertEqual(AudioPlayerTimeFormatter.clampedScrubProgress(locationX: 50, width: 0), 0)
+        XCTAssertEqual(AudioPlayerTimeFormatter.clampedScrubProgress(locationX: -20, width: 200), 0)
+        XCTAssertEqual(AudioPlayerTimeFormatter.clampedScrubProgress(locationX: 100, width: 200), 0.5)
+        XCTAssertEqual(AudioPlayerTimeFormatter.clampedScrubProgress(locationX: 260, width: 200), 1.0)
+    }
+
+    @MainActor
+    func testAudioPlayerViewInstantiationAndGuardHelpers() {
+        let model = makeTestAppModel()
+        model.setLaunchDestinationForTesting(.home)
+        let playerView = AudioPlayerView(model: model)
+
+        playerView.ensureUnwindTrackSelected()
+        XCTAssertEqual(model.selectedCatalogAsset?.id, "quick-unwind")
+
+        playerView.handleMainPlaybackToggle()
+        XCTAssertEqual(model.playbackState, .playing("quick-unwind"))
+    }
+}
+
+extension SleepPlayerTests {
+    @MainActor
     func testDownloadSleepTrackUpgradesActiveRemoteStreamToLocalFile() async throws {
         let mockService = MockDownloadCatalogAudioService()
         let localURL = try XCTUnwrap(

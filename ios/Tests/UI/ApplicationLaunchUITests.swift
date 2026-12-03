@@ -544,6 +544,56 @@ final class ApplicationLaunchUITests: XCTestCase {
     }
 
     @MainActor
+    func testSleepPlayerRendersScrubberTransportTrackPillsAndTimer() {
+        let namespace = UUID().uuidString
+        let userID = UUID().uuidString
+        var app = authenticatedApplication(namespace: namespace, userID: userID)
+        app.launch()
+
+        let weekly = app.buttons["Weekly"]
+        XCTAssertTrue(weekly.waitForExistence(timeout: 8))
+        weekly.tap()
+        let scared = app.buttons["I lie awake scared for a while"]
+        XCTAssertTrue(scared.waitForExistence(timeout: 8))
+        scared.tap()
+        let alone = app.buttons["No – I go through this alone"]
+        XCTAssertTrue(alone.waitForExistence(timeout: 8))
+        alone.tap()
+
+        XCTAssertTrue(app.buttons["comfortVoice.skip"].waitForExistence(timeout: 8))
+        app.buttons["comfortVoice.skip"].tap()
+
+        let continueBtn = app.buttons["Continue to comfort audio"]
+        XCTAssertTrue(continueBtn.waitForExistence(timeout: 8))
+        continueBtn.tap()
+
+        let saveSchedule = app.buttons["schedule.save"]
+        XCTAssertTrue(saveSchedule.waitForExistence(timeout: 8))
+        makeHittable(saveSchedule, in: app)
+        saveSchedule.tap()
+        acceptNotificationPermissionIfNeeded()
+
+        XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 12))
+        app.terminate()
+
+        app = authenticatedApplication(
+            namespace: namespace,
+            userID: userID,
+            showcaseRoute: "audio-player"
+        )
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["Sleep Player"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["audioPlayer.track.quick-unwind"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["audioPlayer.track.slow-unwind"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["audioPlayer.scrubber"].exists, app.debugDescription)
+        XCTAssertTrue(app.buttons["audioPlayer.rewind"].exists)
+        XCTAssertTrue(app.buttons["audioPlayer.playPause"].exists)
+        XCTAssertTrue(app.buttons["audioPlayer.fastForward"].exists)
+        XCTAssertTrue(app.buttons["audioPlayer.sleepTimer"].exists)
+    }
+
+    @MainActor
     private func ensureEndSessionButtonVisible(
         in app: XCUIApplication,
         sleepSession: XCUIElement

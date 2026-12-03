@@ -1880,6 +1880,11 @@ final class AppModel {
         sleepTrackMetadataByID[assetID] = metadata
     }
 
+    func clearSleepPlayerFeedback() {
+        sleepPlayerDownloadError = nil
+        feedbackMessage = nil
+    }
+
     private func catalogAsset(forID assetID: String) -> CatalogAudioAsset? {
         sleepPlayerTracks.first(where: { $0.id == assetID })
             ?? (selectedCatalogAsset?.id == assetID ? selectedCatalogAsset : nil)
