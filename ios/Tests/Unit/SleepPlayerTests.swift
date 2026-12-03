@@ -871,6 +871,25 @@ final class SleepPlayerTests: XCTestCase {
         XCTAssertFalse(model.isSleepTrackDownloaded(slowUnwind))
         XCTAssertEqual(model.sleepTrackCacheState(for: slowUnwind), .availableRemotely)
     }
+
+    @MainActor
+    func testAppModelPlaybackDurationAndBufferingForwarding() throws {
+        let model = makeTestAppModel()
+        model.setLaunchDestinationForTesting(.home)
+
+        XCTAssertFalse(model.isPlaybackBuffering)
+        XCTAssertEqual(model.playbackBufferedProgress, 1.0, accuracy: 0.001)
+
+        let slowUnwind = try XCTUnwrap(
+            CatalogAudioManifest.bundled.assets.first(where: { $0.id == "slow-unwind" })
+        )
+        model.selectCatalogAsset(slowUnwind)
+
+        let expectedDuration = Double(slowUnwind.durationMilliseconds) / 1000.0
+        XCTAssertEqual(model.playbackDuration, expectedDuration, accuracy: 0.001)
+        XCTAssertEqual(model.isPlaybackBuffering, model.catalogAudioPlayer.isBuffering)
+        XCTAssertEqual(model.playbackBufferedProgress, model.catalogAudioPlayer.bufferedProgress, accuracy: 0.001)
+    }
 }
 
 extension SleepPlayerTests {

@@ -1531,9 +1531,17 @@ final class AppModel {
             if playerDur > 0 {
                 return playerDur
             }
-            return Double(selectedCatalogAsset.durationMilliseconds) / 1000.0
+            return max(0, Double(selectedCatalogAsset.durationMilliseconds) / 1000.0)
         }
         return audioController.duration
+    }
+
+    var isPlaybackBuffering: Bool {
+        selectedCatalogAsset != nil ? catalogAudioPlayer.isBuffering : false
+    }
+
+    var playbackBufferedProgress: Double {
+        selectedCatalogAsset != nil ? catalogAudioPlayer.bufferedProgress : 1.0
     }
 
     func seekPlayback(to time: TimeInterval) {

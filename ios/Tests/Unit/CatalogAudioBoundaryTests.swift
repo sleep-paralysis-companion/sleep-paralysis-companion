@@ -713,6 +713,85 @@ final class CatalogAudioBoundaryTests: XCTestCase {
         XCTAssertEqual(player.state, .paused("slow-unwind"))
     }
 
+    @MainActor
+    func testCatalogAudioPlayerClampedSeekingAndSkipRespectsBounds() async throws {
+        let localURL = try XCTUnwrap(
+            SystemAudioAssets.bundledURL(for: "spc_catalog_quick-unwind_v1.m4a")
+        )
+        let player = CatalogAudioPlayer()
+        defer { player.stop() }
+
+        player.play(url: localURL, assetID: "quick-unwind", streaming: false)
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while player.duration <= 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        XCTAssertGreaterThan(player.duration, 0)
+        XCTAssertEqual(player.bufferedProgress, 1.0, accuracy: 0.001)
+
+        player.seek(to: -25)
+        XCTAssertEqual(player.currentTime, 0)
+
+        player.seek(to: player.duration + 500)
+        XCTAssertEqual(player.currentTime, player.duration, accuracy: 0.001)
+
+        player.skip(by: 30)
+        XCTAssertEqual(player.currentTime, player.duration, accuracy: 0.001)
+
+        player.skip(by: -(player.duration + 30))
+        XCTAssertEqual(player.currentTime, 0)
+    }
+
+    @MainActor
+    func testCatalogAudioPlayerVolumePersistsAcrossResumeAndResetsOnStop() throws {
+        let localURL = try XCTUnwrap(
+            SystemAudioAssets.bundledURL(for: "spc_catalog_quick-unwind_v1.m4a")
+        )
+        let player = CatalogAudioPlayer()
+        defer { player.stop() }
+
+        player.play(url: localURL, assetID: "quick-unwind", streaming: false)
+        XCTAssertEqual(player.targetVolume, 1.0, accuracy: 0.001)
+
+        player.setVolume(0.35)
+        XCTAssertEqual(player.targetVolume, 0.35, accuracy: 0.001)
+
+        player.pause()
+        player.resume()
+        XCTAssertEqual(player.targetVolume, 0.35, accuracy: 0.001)
+
+        player.stop()
+        XCTAssertEqual(player.targetVolume, 1.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testCatalogAudioLibraryModelReflectsAudioPlayerStateWithoutDrift() throws {
+        let localURL = try XCTUnwrap(
+            SystemAudioAssets.bundledURL(for: "spc_catalog_quick-unwind_v1.m4a")
+        )
+        let quickUnwind = try XCTUnwrap(
+            CatalogAudioManifest.bundled.assets.first(where: { $0.id == "quick-unwind" })
+        )
+        let player = CatalogAudioPlayer()
+        defer { player.stop() }
+        let libraryModel = CatalogAudioLibraryModel(audioPlayer: player)
+
+        XCTAssertEqual(libraryModel.playbackState, .idle)
+
+        player.play(url: localURL, assetID: quickUnwind.id, streaming: false)
+        XCTAssertEqual(libraryModel.playbackState, .playing(quickUnwind.id))
+        XCTAssertTrue(libraryModel.isPlaying(quickUnwind))
+
+        player.pause()
+        XCTAssertEqual(libraryModel.playbackState, .paused(quickUnwind.id))
+        XCTAssertTrue(libraryModel.isPaused(quickUnwind))
+
+        player.stop()
+        XCTAssertEqual(libraryModel.playbackState, .idle)
+    }
+
     private func makeAsset(id: String, data: Data = Data("audio".utf8)) -> CatalogAudioAsset {
         CatalogAudioAsset(
             id: id,

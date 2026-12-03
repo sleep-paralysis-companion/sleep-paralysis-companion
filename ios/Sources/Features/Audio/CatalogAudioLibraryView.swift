@@ -18,11 +18,24 @@ final class CatalogAudioLibraryModel {
     private(set) var loadState: CatalogAudioLibraryLoadState = .ready
     private(set) var assets: [CatalogAudioAsset] = CatalogAudioManifest.bundled.assets
     private(set) var metadataByID: [String: AudioCacheMetadata] = [:]
-    private(set) var playbackState = CatalogAudioPlaybackState.idle
+    private var uiTestPlaybackState = CatalogAudioPlaybackState.idle
+    private var pendingFailureState: CatalogAudioPlaybackState?
     private(set) var selectedAlarmAssetID: String?
     private(set) var selectedNotificationAssetID: String?
     var selectedBedtimeAssetID: String = "quick-unwind"
     private(set) var actionMessage: String?
+
+    var playbackState: CatalogAudioPlaybackState {
+        #if DEBUG
+            if uiTestScenario != nil {
+                return uiTestPlaybackState
+            }
+        #endif
+        if audioPlayer.state == .idle, let pendingFailureState {
+            return pendingFailureState
+        }
+        return audioPlayer.state
+    }
 
     private(set) var networkAvailable: Bool
 
@@ -173,16 +186,25 @@ final class CatalogAudioLibraryModel {
 
     func togglePlayback(_ asset: CatalogAudioAsset) async {
         appModel?.selectCatalogAsset(asset)
+        pendingFailureState = nil
 
         if isPlaying(asset) {
             audioPlayer.pause()
-            playbackState = .paused(asset.id)
+            #if DEBUG
+                if uiTestScenario != nil {
+                    uiTestPlaybackState = .paused(asset.id)
+                }
+            #endif
             return
         }
 
         if isPaused(asset) {
             audioPlayer.resume()
-            playbackState = .playing(asset.id)
+            #if DEBUG
+                if uiTestScenario != nil {
+                    uiTestPlaybackState = .playing(asset.id)
+                }
+            #endif
             return
         }
 
@@ -195,7 +217,7 @@ final class CatalogAudioLibraryModel {
 
         #if DEBUG
             if uiTestScenario != nil {
-                playbackState = .playing(asset.id)
+                uiTestPlaybackState = .playing(asset.id)
                 appModel?.trackRecordingPlayed(source: "catalog", assetID: asset.id, category: asset.category.rawValue)
                 return
             }
@@ -205,14 +227,13 @@ final class CatalogAudioLibraryModel {
             let url = try await service.playbackURL(for: asset, networkAvailable: networkAvailable)
             let isStreaming = cacheState(for: asset) == .availableRemotely
             audioPlayer.play(url: url, assetID: asset.id, streaming: isStreaming)
-            playbackState = isStreaming ? .streaming(asset.id) : .playing(asset.id)
             appModel?.selectCatalogAsset(asset)
             appModel?.trackRecordingPlayed(source: "catalog", assetID: asset.id, category: asset.category.rawValue)
         } catch CatalogAudioBoundaryError.offline {
-            playbackState = .offlineFallback(asset.id)
+            pendingFailureState = .offlineFallback(asset.id)
             actionMessage = "This preview is unavailable offline because the audio has not been downloaded."
         } catch {
-            playbackState = .failed(asset.id, .playerItemFailed)
+            pendingFailureState = .failed(asset.id, .playerItemFailed)
             actionMessage = "This preview could not be played. The verified local file was not changed."
         }
     }
@@ -259,9 +280,6 @@ final class CatalogAudioLibraryModel {
             guard !Task.isCancelled else { return }
             setMetadata(for: asset, state: .availableOffline, progress: 1, failureReason: nil)
             audioPlayer.upgradeToLocalFile(url: localURL, assetID: asset.id)
-            if audioPlayer.currentAssetID == asset.id {
-                playbackState = audioPlayer.state
-            }
         } catch is CancellationError {
             // Intentional cancellation handled by cancelDownload.
         } catch CatalogAudioBoundaryError.interrupted where Task.isCancelled {
@@ -302,7 +320,7 @@ final class CatalogAudioLibraryModel {
         do {
             if audioPlayer.currentAssetID == asset.id, !audioPlayer.isStreamingCurrentItem {
                 audioPlayer.stop()
-                playbackState = .idle
+                pendingFailureState = nil
             }
             #if DEBUG
                 if uiTestScenario == nil {
@@ -431,7 +449,12 @@ final class CatalogAudioLibraryModel {
 
     private func stopPlayback() {
         audioPlayer.stop()
-        playbackState = .idle
+        pendingFailureState = nil
+        #if DEBUG
+            if uiTestScenario != nil {
+                uiTestPlaybackState = .idle
+            }
+        #endif
     }
 
     private func apply(progress: CatalogAudioDownloadProgress) {

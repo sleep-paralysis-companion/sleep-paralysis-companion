@@ -427,9 +427,11 @@ struct AudioPlayerView: View {
 
     private var scrubberSection: some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-            let duration = max(model.playbackDuration, 180)
+            let rawDuration = model.playbackDuration
+            let hasValidDuration = rawDuration > 0
+            let duration = max(rawDuration, 1)
             let current = isSeeking ? seekValue : model.playbackCurrentTime
-            let progress = min(max(current / duration, 0), 1)
+            let progress = hasValidDuration ? min(max(current / duration, 0), 1) : 0
 
             VStack(spacing: 8) {
                 GeometryReader { geometry in
@@ -476,7 +478,7 @@ struct AudioPlayerView: View {
 
                     Spacer()
 
-                    Text(formatTime(duration))
+                    Text(formatTime(hasValidDuration ? rawDuration : 0))
                         .font(AppFont.inter(size: 13, relativeTo: .caption, weight: .medium))
                         .foregroundStyle(HomeScreenPalette.textSecondary)
                 }
@@ -864,16 +866,26 @@ struct AudioPlayerView: View {
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds)
-        let mins = total / 60
+        guard seconds.isFinite else { return "00:00" }
+        let total = max(0, Int(seconds))
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
         let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
         return String(format: "%02d:%02d", mins, secs)
     }
 
     private func formatTimer(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds)
-        let mins = total / 60
+        guard seconds.isFinite else { return "0:00" }
+        let total = max(0, Int(seconds))
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
         let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
         return String(format: "%d:%02d", mins, secs)
     }
 }
