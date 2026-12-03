@@ -340,6 +340,17 @@ actor CatalogAudioCacheCoordinator {
     }
 
     func beginPreview(for asset: CatalogAudioAsset) async throws -> URL {
+        try await beginStream(for: asset, purpose: .preview)
+    }
+
+    func beginFullStream(for asset: CatalogAudioAsset) async throws -> URL {
+        try await beginStream(for: asset, purpose: .fullDownload)
+    }
+
+    private func beginStream(
+        for asset: CatalogAudioAsset,
+        purpose: CatalogAudioURLPurpose
+    ) async throws -> URL {
         guard !asset.isRevokedOrRetired else {
             throw CatalogAudioBoundaryError.unsupportedAsset
         }
@@ -352,7 +363,7 @@ actor CatalogAudioCacheCoordinator {
             }
             url = bundledURL
         } else {
-            url = try await remote.authorizedURL(for: asset, purpose: .preview)
+            url = try await remote.authorizedURL(for: asset, purpose: purpose)
             try validateRemoteURL(url)
         }
         if asset.delivery == .bundled {
@@ -362,10 +373,16 @@ actor CatalogAudioCacheCoordinator {
                 try? await index.save(metadata(for: asset, state: .availableOffline, lastAccessedAt: Date()))
             }
         } else {
-            if let current = try await index.metadata(assetID: asset.id) {
-                try await index.save(replacing(current, state: .streaming))
-            } else {
-                try await index.save(metadata(for: asset, state: .streaming))
+            let current = try await index.metadata(assetID: asset.id)
+            let isDownloadInFlight = activeDownloads.contains(asset.id)
+                || current?.state == .downloadQueued
+                || current?.state == .downloading
+            if !isDownloadInFlight {
+                if let current {
+                    try await index.save(replacing(current, state: .streaming))
+                } else {
+                    try await index.save(metadata(for: asset, state: .streaming))
+                }
             }
         }
         return url

@@ -382,6 +382,109 @@ final class CatalogAudioBoundaryTests: XCTestCase {
         XCTAssertEqual(state.state, .availableOffline)
     }
 
+    func testFullPlaybackURLRequestsFullDownloadWhilePlaybackURLRequestsPreview() async throws {
+        let asset = makeAsset(id: "slow-unwind")
+        let context = makeContext()
+        let service = CatalogAudioService(
+            remote: context.remote,
+            catalogIndex: TestMetadataIndex(),
+            cache: context.cache
+        )
+
+        let preview = try await service.playbackURL(for: asset, networkAvailable: true)
+        XCTAssertEqual(preview.absoluteString, "https://audio.example.test/preview/slow-unwind")
+
+        let full = try await service.fullPlaybackURL(for: asset, networkAvailable: true)
+        XCTAssertEqual(
+            full.absoluteString,
+            "https://audio.example.test/\(CatalogAudioURLPurpose.fullDownload.rawValue)/slow-unwind"
+        )
+
+        do {
+            _ = try await service.fullPlaybackURL(for: asset, networkAvailable: false)
+            XCTFail("Expected offline error when not cached and network unavailable")
+        } catch let error as CatalogAudioBoundaryError {
+            XCTAssertEqual(error, .offline)
+        }
+    }
+
+    func testBeginStreamDoesNotClobberInFlightDownloadState() async throws {
+        let data = Data("slow-unwind-audio".utf8)
+        let asset = makeAsset(id: "slow-unwind", data: data)
+        let context = makeContext(downloadData: data, transferDelayNanoseconds: 250_000_000)
+
+        let downloadTask = Task {
+            try await context.cache.download(asset)
+        }
+
+        // Wait until the download enters .downloading state.
+        for _ in 0 ..< 50 {
+            if let meta = try await context.index.metadata(assetID: asset.id),
+               meta.state == .downloading
+            {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let currentBefore = try await context.index.metadata(assetID: asset.id)
+        XCTAssertEqual(currentBefore?.state, .downloading)
+
+        _ = try await context.cache.beginFullStream(for: asset)
+        let afterFullStream = try await context.index.metadata(assetID: asset.id)
+        XCTAssertEqual(afterFullStream?.state, .downloading)
+
+        _ = try await context.cache.beginPreview(for: asset)
+        let afterPreview = try await context.index.metadata(assetID: asset.id)
+        XCTAssertEqual(afterPreview?.state, .downloading)
+
+        _ = try await downloadTask.value
+        let completed = try await context.index.metadata(assetID: asset.id)
+        XCTAssertEqual(completed?.state, .availableOffline)
+    }
+
+    @MainActor
+    func testCatalogAudioPlayerUpgradeToLocalFilePreservesStateAndIgnoresMismatches() throws {
+        let localURL = try XCTUnwrap(
+            SystemAudioAssets.bundledURL(for: "spc_catalog_second-sleep_v1.m4a")
+        )
+        let remoteURL = try XCTUnwrap(URL(string: "https://audio.example.test/full/slow-unwind.m4a"))
+        let player = CatalogAudioPlayer()
+        defer { player.stop() }
+
+        player.play(url: remoteURL, assetID: "slow-unwind", streaming: true)
+        XCTAssertTrue(player.isStreamingCurrentItem)
+        XCTAssertEqual(player.currentAssetID, "slow-unwind")
+        XCTAssertEqual(player.state, .streaming("slow-unwind"))
+
+        // Mismatched assetID must be ignored.
+        player.upgradeToLocalFile(url: localURL, assetID: "other-track")
+        XCTAssertTrue(player.isStreamingCurrentItem)
+        XCTAssertEqual(player.state, .streaming("slow-unwind"))
+
+        // Matching assetID upgrades from streaming to local playing.
+        player.upgradeToLocalFile(url: localURL, assetID: "slow-unwind")
+        XCTAssertFalse(player.isStreamingCurrentItem)
+        XCTAssertEqual(player.state, .playing("slow-unwind"))
+
+        // Second upgrade when already local must be a no-op.
+        player.pause()
+        XCTAssertEqual(player.state, .paused("slow-unwind"))
+        player.upgradeToLocalFile(url: localURL, assetID: "slow-unwind")
+        XCTAssertFalse(player.isStreamingCurrentItem)
+        XCTAssertEqual(player.state, .paused("slow-unwind"))
+
+        // Paused remote stream preserves paused state on upgrade.
+        player.play(url: remoteURL, assetID: "slow-unwind", streaming: true)
+        player.pause()
+        XCTAssertTrue(player.isStreamingCurrentItem)
+        XCTAssertEqual(player.state, .paused("slow-unwind"))
+
+        player.upgradeToLocalFile(url: localURL, assetID: "slow-unwind")
+        XCTAssertFalse(player.isStreamingCurrentItem)
+        XCTAssertEqual(player.state, .paused("slow-unwind"))
+    }
+
     private func makeAsset(id: String, data: Data = Data("audio".utf8)) -> CatalogAudioAsset {
         CatalogAudioAsset(
             id: id,
@@ -630,6 +733,10 @@ private final nonisolated class TestAudioTransfer: CatalogAudioTransferring, Sen
     func downloadCount() async -> Int {
         await core.downloadCount()
     }
+}
+
+private actor TestMetadataIndex: CatalogAudioMetadataIndexing {
+    func save(asset _: CatalogAudioAsset) async throws {}
 }
 
 private nonisolated struct TestAudioCapacity: CatalogAudioStorageCapacityChecking {

@@ -228,12 +228,16 @@ final class CatalogAudioLibraryModel {
 
         setMetadata(for: asset, state: .downloadQueued, progress: 0, failureReason: nil)
         do {
-            _ = try await service.download(asset) { [weak self] value in
+            let localURL = try await service.download(asset) { [weak self] value in
                 await MainActor.run {
                     self?.apply(progress: value)
                 }
             }
             setMetadata(for: asset, state: .availableOffline, progress: 1, failureReason: nil)
+            audioPlayer.upgradeToLocalFile(url: localURL, assetID: asset.id)
+            if audioPlayer.currentAssetID == asset.id {
+                playbackState = audioPlayer.state
+            }
         } catch let error as CatalogAudioBoundaryError {
             setMetadata(
                 for: asset,
@@ -249,6 +253,10 @@ final class CatalogAudioLibraryModel {
     func removeDownload(_ asset: CatalogAudioAsset) async {
         guard asset.delivery == .downloadable else { return }
         do {
+            if audioPlayer.currentAssetID == asset.id, !audioPlayer.isStreamingCurrentItem {
+                audioPlayer.stop()
+                playbackState = .idle
+            }
             #if DEBUG
                 if uiTestScenario == nil {
                     try await service.deleteCachedAudio(asset)
@@ -1282,6 +1290,10 @@ private extension CatalogAudioAsset {
                 throw CatalogAudioBoundaryError.offline
             }
             return URL(fileURLWithPath: "/dev/null")
+        }
+
+        func fullPlaybackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL {
+            try await playbackURL(for: asset, networkAvailable: networkAvailable)
         }
 
         func download(

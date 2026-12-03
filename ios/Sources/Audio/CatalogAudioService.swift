@@ -38,12 +38,27 @@ actor CatalogAudioService {
     }
 
     func playbackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL {
+        try await resolvePlaybackURL(for: asset, networkAvailable: networkAvailable, fullTrack: false)
+    }
+
+    func fullPlaybackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL {
+        try await resolvePlaybackURL(for: asset, networkAvailable: networkAvailable, fullTrack: true)
+    }
+
+    private func resolvePlaybackURL(
+        for asset: CatalogAudioAsset,
+        networkAvailable: Bool,
+        fullTrack: Bool
+    ) async throws -> URL {
         await ensureBundledCatalogEntryIfNeeded(asset)
         if let localURL = try await cache.localPlaybackURL(for: asset) {
             return localURL
         }
         guard networkAvailable else {
             throw CatalogAudioBoundaryError.offline
+        }
+        if fullTrack {
+            return try await cache.beginFullStream(for: asset)
         }
         return try await cache.beginPreview(for: asset)
     }

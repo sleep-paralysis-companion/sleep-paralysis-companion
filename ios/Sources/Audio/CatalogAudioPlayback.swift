@@ -6,6 +6,11 @@ final class CatalogAudioPlayer: NSObject {
     private let cache: CatalogAudioCacheCoordinator?
     private var player: AVPlayer?
     private var activeAssetID: String?
+    private(set) var isStreamingCurrentItem = false
+    var currentAssetID: String? {
+        activeAssetID
+    }
+
     private var itemStatusObserver: NSKeyValueObservation?
     private var timeControlStatusObserver: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
@@ -119,7 +124,47 @@ final class CatalogAudioPlayer: NSObject {
         deactivateAudioSession()
     }
 
-    private func cleanCurrentPlayer() {
+    @MainActor
+    func upgradeToLocalFile(url: URL, assetID: String) {
+        guard activeAssetID == assetID,
+              isStreamingCurrentItem,
+              let player
+        else {
+            return
+        }
+
+        let preservedTime = currentTime
+        let shouldPlay = switch state {
+        case .playing(assetID), .streaming(assetID):
+            true
+        default:
+            false
+        }
+
+        detachObservers()
+
+        let newItem = AVPlayerItem(url: url)
+        isStreamingCurrentItem = false
+        player.replaceCurrentItem(with: newItem)
+        attachItemObservers(item: newItem, player: player, assetID: assetID)
+
+        if preservedTime > 0, preservedTime.isFinite {
+            let target = CMTime(seconds: preservedTime, preferredTimescale: 600)
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+
+        if shouldPlay {
+            try? AVAudioSession.sharedInstance().setActive(true)
+            player.volume = 1.0
+            player.play()
+            state = .playing(assetID)
+        } else {
+            player.pause()
+            state = .paused(assetID)
+        }
+    }
+
+    private func detachObservers() {
         itemStatusObserver?.invalidate()
         itemStatusObserver = nil
         timeControlStatusObserver?.invalidate()
@@ -132,10 +177,15 @@ final class CatalogAudioPlayer: NSObject {
             NotificationCenter.default.removeObserver(failureObserver)
             self.failureObserver = nil
         }
+    }
+
+    private func cleanCurrentPlayer() {
+        detachObservers()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
         activeAssetID = nil
+        isStreamingCurrentItem = false
     }
 
     private func start(url: URL, assetID: String, streaming: Bool) throws {
@@ -150,6 +200,7 @@ final class CatalogAudioPlayer: NSObject {
             nextPlayer.volume = 1.0
             player = nextPlayer
             activeAssetID = assetID
+            isStreamingCurrentItem = streaming
             state = streaming ? .streaming(assetID) : .playing(assetID)
             attachItemObservers(item: item, player: nextPlayer, assetID: assetID)
             nextPlayer.play()
@@ -197,7 +248,7 @@ final class CatalogAudioPlayer: NSObject {
                         self.state = .paused(activeAssetID)
                     }
                 case .waitingToPlayAtSpecifiedRate:
-                    if case .playing = self.state {
+                    if case .playing = self.state, self.isStreamingCurrentItem {
                         self.state = .streaming(activeAssetID)
                     }
                 @unknown default:

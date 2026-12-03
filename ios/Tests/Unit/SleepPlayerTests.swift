@@ -873,6 +873,96 @@ final class SleepPlayerTests: XCTestCase {
     }
 }
 
+extension SleepPlayerTests {
+    @MainActor
+    func testDownloadSleepTrackUpgradesActiveRemoteStreamToLocalFile() async throws {
+        let mockService = MockDownloadCatalogAudioService()
+        let localURL = try XCTUnwrap(
+            SystemAudioAssets.bundledURL(for: "spc_catalog_second-sleep_v1.m4a")
+        )
+        mockService.downloadedFileURL = localURL
+        let model = makeTestAppModel(catalogAudioService: mockService)
+        model.allowsRealCatalogPlaybackInTests = true
+        model.setLaunchDestinationForTesting(.home)
+        await model.refreshSleepPlayerCatalogState(networkAvailable: true)
+
+        guard let slowUnwind = model.sleepPlayerTracks.first(where: { $0.id == "slow-unwind" }) else {
+            XCTFail("Missing slow-unwind track")
+            return
+        }
+
+        model.playCatalogAsset(slowUnwind)
+        await model.waitForCatalogPlaybackTaskForTesting()
+
+        XCTAssertEqual(mockService.fullPlaybackURLCallCount, 1)
+        XCTAssertEqual(mockService.playbackURLCallCount, 0)
+        XCTAssertTrue(model.catalogAudioPlayer.isStreamingCurrentItem)
+        XCTAssertEqual(model.catalogAudioPlayer.currentAssetID, slowUnwind.id)
+        XCTAssertEqual(model.playbackState, .playing(slowUnwind.id))
+
+        await model.downloadSleepTrack(slowUnwind)
+
+        XCTAssertFalse(model.catalogAudioPlayer.isStreamingCurrentItem)
+        XCTAssertEqual(model.catalogAudioPlayer.currentAssetID, slowUnwind.id)
+        XCTAssertEqual(model.playbackState, .playing(slowUnwind.id))
+    }
+
+    @MainActor
+    func testPlayCatalogAssetRespectsOfflineNetworkStateWhenNotDownloaded() async {
+        let mockService = MockDownloadCatalogAudioService()
+        let model = makeTestAppModel(catalogAudioService: mockService)
+        model.allowsRealCatalogPlaybackInTests = true
+        model.setLaunchDestinationForTesting(.home)
+        await model.refreshSleepPlayerCatalogState(networkAvailable: false)
+
+        XCTAssertFalse(model.isCatalogNetworkAvailable)
+
+        guard let slowUnwind = model.sleepPlayerTracks.first(where: { $0.id == "slow-unwind" }) else {
+            XCTFail("Missing slow-unwind track")
+            return
+        }
+
+        model.playCatalogAsset(slowUnwind)
+        await model.waitForCatalogPlaybackTaskForTesting()
+
+        XCTAssertEqual(mockService.fullPlaybackURLCallCount, 1)
+        XCTAssertEqual(model.playbackState, .visualFallback)
+        XCTAssertEqual(
+            model.feedbackMessage,
+            "This audio is unavailable offline. Download it for offline listening."
+        )
+    }
+
+    @MainActor
+    func testRemoveSleepTrackDownloadStopsLocalPlaybackCleanly() async throws {
+        let mockService = MockDownloadCatalogAudioService()
+        let localURL = try XCTUnwrap(
+            SystemAudioAssets.bundledURL(for: "spc_catalog_second-sleep_v1.m4a")
+        )
+        mockService.downloadedFileURL = localURL
+        let model = makeTestAppModel(catalogAudioService: mockService)
+        model.allowsRealCatalogPlaybackInTests = true
+        model.setLaunchDestinationForTesting(.home)
+        await model.refreshSleepPlayerCatalogState(networkAvailable: true)
+
+        guard let slowUnwind = model.sleepPlayerTracks.first(where: { $0.id == "slow-unwind" }) else {
+            XCTFail("Missing slow-unwind track")
+            return
+        }
+
+        await model.downloadSleepTrack(slowUnwind)
+        model.playCatalogAsset(slowUnwind)
+        await model.waitForCatalogPlaybackTaskForTesting()
+
+        XCTAssertFalse(model.catalogAudioPlayer.isStreamingCurrentItem)
+        XCTAssertEqual(model.catalogAudioPlayer.currentAssetID, slowUnwind.id)
+
+        await model.removeSleepTrackDownload(slowUnwind)
+        XCTAssertNil(model.catalogAudioPlayer.currentAssetID)
+        XCTAssertEqual(model.playbackState, .idle)
+    }
+}
+
 // MARK: - Test Mock for Catalog Audio Download
 
 private final class MockDownloadCatalogAudioService: CatalogAudioLibraryServicing, @unchecked Sendable {
@@ -880,6 +970,9 @@ private final class MockDownloadCatalogAudioService: CatalogAudioLibraryServicin
     var manifest: CatalogAudioManifest = .bundled
     var downloadCallCount = 0
     var deleteCallCount = 0
+    var playbackURLCallCount = 0
+    var fullPlaybackURLCallCount = 0
+    var downloadedFileURL = URL(fileURLWithPath: "/dev/null")
     var shouldFailDownload = false
     var failureError: (any Error)?
     var downloadProgressSteps: [Double] = [0.25, 0.5, 0.75, 1.0]
@@ -915,13 +1008,30 @@ private final class MockDownloadCatalogAudioService: CatalogAudioLibraryServicin
     }
 
     func playbackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL {
-        if !networkAvailable {
-            let state = lock.withLock { currentStateByAssetID[asset.id] }
-            if state != .availableOffline, state != .verified {
-                throw CatalogAudioBoundaryError.offline
-            }
+        lock.withLock { playbackURLCallCount += 1 }
+        return try resolveMockURL(for: asset, networkAvailable: networkAvailable, pathPrefix: "playback")
+    }
+
+    func fullPlaybackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL {
+        lock.withLock { fullPlaybackURLCallCount += 1 }
+        return try resolveMockURL(for: asset, networkAvailable: networkAvailable, pathPrefix: "full")
+    }
+
+    private func resolveMockURL(
+        for asset: CatalogAudioAsset,
+        networkAvailable: Bool,
+        pathPrefix: String
+    ) throws -> URL {
+        let (state, localURL) = lock.withLock {
+            (currentStateByAssetID[asset.id], downloadedFileURL)
         }
-        guard let url = URL(string: "https://example.com/playback/\(asset.id).m4a") else {
+        if state == .availableOffline || state == .verified {
+            return localURL
+        }
+        if !networkAvailable {
+            throw CatalogAudioBoundaryError.offline
+        }
+        guard let url = URL(string: "https://example.com/\(pathPrefix)/\(asset.id).m4a") else {
             throw CatalogAudioBoundaryError.invalidRemoteURL
         }
         return url
@@ -948,10 +1058,10 @@ private final class MockDownloadCatalogAudioService: CatalogAudioLibraryServicin
         if shouldFail {
             throw err ?? CatalogAudioBoundaryError.interrupted
         }
-        lock.withLock {
+        return lock.withLock {
             currentStateByAssetID[asset.id] = .availableOffline
+            return downloadedFileURL
         }
-        return URL(fileURLWithPath: "/dev/null")
     }
 
     func deleteCachedAudio(_ asset: CatalogAudioAsset) async throws {
