@@ -1071,13 +1071,14 @@ private nonisolated struct TestAudioCapacity: CatalogAudioStorageCapacityCheckin
     }
 }
 
-private final nonisolated class StubCatalogURLProtocol: URLProtocol, Sendable {
+private final nonisolated class StubCatalogURLProtocol: URLProtocol {
     enum StubResult: Sendable {
         case success(response: HTTPURLResponse?, chunks: [Data], delayPerChunk: TimeInterval?)
     }
 
     private static let handlerStore = Mutex<(@Sendable (URLRequest) -> StubResult)?>(nil)
     private let cancelledFlag = Mutex(false)
+    private let delayedPayload = Mutex<(chunks: [Data], delayPerChunk: TimeInterval)?>(nil)
 
     static func setHandler(_ handler: @escaping @Sendable (URLRequest) -> StubResult) {
         handlerStore.withLock { $0 = handler }
@@ -1106,25 +1107,28 @@ private final nonisolated class StubCatalogURLProtocol: URLProtocol, Sendable {
                 client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             }
             if let delayPerChunk {
-                DispatchQueue.global().async { [weak self] in
-                    guard let self else { return }
-                    for chunk in chunks {
-                        Thread.sleep(forTimeInterval: delayPerChunk)
-                        if self.cancelledFlag.withLock({ $0 }) {
-                            return
-                        }
-                        self.client?.urlProtocol(self, didLoad: chunk)
-                    }
-                    if !self.cancelledFlag.withLock({ $0 }) {
-                        self.client?.urlProtocolDidFinishLoading(self)
-                    }
-                }
+                delayedPayload.withLock { $0 = (chunks, delayPerChunk) }
+                Thread.detachNewThreadSelector(#selector(deliverDelayedChunks), toTarget: self, with: nil)
             } else {
                 for chunk in chunks {
                     client?.urlProtocol(self, didLoad: chunk)
                 }
                 client?.urlProtocolDidFinishLoading(self)
             }
+        }
+    }
+
+    @objc private func deliverDelayedChunks() {
+        guard let payload = delayedPayload.withLock({ $0 }) else { return }
+        for chunk in payload.chunks {
+            Thread.sleep(forTimeInterval: payload.delayPerChunk)
+            if cancelledFlag.withLock({ $0 }) {
+                return
+            }
+            client?.urlProtocol(self, didLoad: chunk)
+        }
+        if !cancelledFlag.withLock({ $0 }) {
+            client?.urlProtocolDidFinishLoading(self)
         }
     }
 
