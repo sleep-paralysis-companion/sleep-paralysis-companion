@@ -18,11 +18,24 @@ final class CatalogAudioLibraryModel {
     private(set) var loadState: CatalogAudioLibraryLoadState = .ready
     private(set) var assets: [CatalogAudioAsset] = CatalogAudioManifest.bundled.assets
     private(set) var metadataByID: [String: AudioCacheMetadata] = [:]
-    private(set) var playbackState = CatalogAudioPlaybackState.idle
+    private var uiTestPlaybackState = CatalogAudioPlaybackState.idle
+    private var pendingFailureState: CatalogAudioPlaybackState?
     private(set) var selectedAlarmAssetID: String?
     private(set) var selectedNotificationAssetID: String?
     var selectedBedtimeAssetID: String = "quick-unwind"
     private(set) var actionMessage: String?
+
+    var playbackState: CatalogAudioPlaybackState {
+        #if DEBUG
+            if uiTestScenario != nil {
+                return uiTestPlaybackState
+            }
+        #endif
+        if audioPlayer.state == .idle, let pendingFailureState {
+            return pendingFailureState
+        }
+        return audioPlayer.state
+    }
 
     private(set) var networkAvailable: Bool
 
@@ -31,6 +44,7 @@ final class CatalogAudioLibraryModel {
     @ObservationIgnored private let audioPlayer: CatalogAudioPlayer
     @ObservationIgnored weak var appModel: AppModel?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var activeDownloadTasks: [String: Task<Void, Never>] = [:]
     private var hasAttemptedLoad = false
 
     init(
@@ -172,16 +186,25 @@ final class CatalogAudioLibraryModel {
 
     func togglePlayback(_ asset: CatalogAudioAsset) async {
         appModel?.selectCatalogAsset(asset)
+        pendingFailureState = nil
 
         if isPlaying(asset) {
             audioPlayer.pause()
-            playbackState = .paused(asset.id)
+            #if DEBUG
+                if uiTestScenario != nil {
+                    uiTestPlaybackState = .paused(asset.id)
+                }
+            #endif
             return
         }
 
         if isPaused(asset) {
             audioPlayer.resume()
-            playbackState = .playing(asset.id)
+            #if DEBUG
+                if uiTestScenario != nil {
+                    uiTestPlaybackState = .playing(asset.id)
+                }
+            #endif
             return
         }
 
@@ -194,7 +217,7 @@ final class CatalogAudioLibraryModel {
 
         #if DEBUG
             if uiTestScenario != nil {
-                playbackState = .playing(asset.id)
+                uiTestPlaybackState = .playing(asset.id)
                 appModel?.trackRecordingPlayed(source: "catalog", assetID: asset.id, category: asset.category.rawValue)
                 return
             }
@@ -204,20 +227,27 @@ final class CatalogAudioLibraryModel {
             let url = try await service.playbackURL(for: asset, networkAvailable: networkAvailable)
             let isStreaming = cacheState(for: asset) == .availableRemotely
             audioPlayer.play(url: url, assetID: asset.id, streaming: isStreaming)
-            playbackState = isStreaming ? .streaming(asset.id) : .playing(asset.id)
             appModel?.selectCatalogAsset(asset)
             appModel?.trackRecordingPlayed(source: "catalog", assetID: asset.id, category: asset.category.rawValue)
         } catch CatalogAudioBoundaryError.offline {
-            playbackState = .offlineFallback(asset.id)
+            pendingFailureState = .offlineFallback(asset.id)
             actionMessage = "This preview is unavailable offline because the audio has not been downloaded."
         } catch {
-            playbackState = .failed(asset.id, .playerItemFailed)
+            pendingFailureState = .failed(asset.id, .playerItemFailed)
             actionMessage = "This preview could not be played. The verified local file was not changed."
         }
     }
 
     func download(_ asset: CatalogAudioAsset) async {
         guard asset.delivery == .downloadable else { return }
+        if activeDownloadTasks[asset.id] != nil {
+            return
+        }
+        if let current = metadataByID[asset.id],
+           current.state == .downloadQueued || current.state == .downloading
+        {
+            return
+        }
 
         #if DEBUG
             if uiTestScenario != nil {
@@ -227,14 +257,35 @@ final class CatalogAudioLibraryModel {
         #endif
 
         setMetadata(for: asset, state: .downloadQueued, progress: 0, failureReason: nil)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeDownloadTasks[asset.id] = nil }
+            await self.performDownload(asset)
+        }
+        activeDownloadTasks[asset.id] = task
+        await task.value
+    }
+
+    private func performDownload(_ asset: CatalogAudioAsset) async {
         do {
-            _ = try await service.download(asset) { [weak self] value in
+            let localURL = try await service.download(asset) { [weak self] value in
                 await MainActor.run {
-                    self?.apply(progress: value)
+                    guard let self,
+                          !Task.isCancelled,
+                          self.activeDownloadTasks[asset.id] != nil
+                    else { return }
+                    self.apply(progress: value)
                 }
             }
+            guard !Task.isCancelled else { return }
             setMetadata(for: asset, state: .availableOffline, progress: 1, failureReason: nil)
+            audioPlayer.upgradeToLocalFile(url: localURL, assetID: asset.id)
+        } catch is CancellationError {
+            // Intentional cancellation handled by cancelDownload.
+        } catch CatalogAudioBoundaryError.interrupted where Task.isCancelled {
+            // Intentional cancellation handled by cancelDownload.
         } catch let error as CatalogAudioBoundaryError {
+            guard !Task.isCancelled else { return }
             setMetadata(
                 for: asset,
                 state: .downloadFailed,
@@ -242,13 +293,35 @@ final class CatalogAudioLibraryModel {
                 failureReason: error.accessibilityReason
             )
         } catch {
-            setMetadata(for: asset, state: .downloadFailed, progress: 0, failureReason: "Download failed")
+            guard !Task.isCancelled else { return }
+            setMetadata(
+                for: asset,
+                state: .downloadFailed,
+                progress: 0,
+                failureReason: "Download failed"
+            )
         }
+    }
+
+    func cancelDownload(_ asset: CatalogAudioAsset) {
+        guard asset.delivery == .downloadable else { return }
+        activeDownloadTasks.removeValue(forKey: asset.id)?.cancel()
+        setMetadata(
+            for: asset,
+            state: networkAvailable ? .availableRemotely : .notAvailable,
+            progress: 0,
+            failureReason: nil
+        )
     }
 
     func removeDownload(_ asset: CatalogAudioAsset) async {
         guard asset.delivery == .downloadable else { return }
+        activeDownloadTasks.removeValue(forKey: asset.id)?.cancel()
         do {
+            if audioPlayer.currentAssetID == asset.id, !audioPlayer.isStreamingCurrentItem {
+                audioPlayer.stop()
+                pendingFailureState = nil
+            }
             #if DEBUG
                 if uiTestScenario == nil {
                     try await service.deleteCachedAudio(asset)
@@ -376,12 +449,17 @@ final class CatalogAudioLibraryModel {
 
     private func stopPlayback() {
         audioPlayer.stop()
-        playbackState = .idle
+        pendingFailureState = nil
+        #if DEBUG
+            if uiTestScenario != nil {
+                uiTestPlaybackState = .idle
+            }
+        #endif
     }
 
     private func apply(progress: CatalogAudioDownloadProgress) {
         guard let current = metadataByID[progress.assetID] else { return }
-        metadataByID[progress.assetID] = AudioCacheMetadata(
+        let updated = AudioCacheMetadata(
             assetID: current.assetID,
             catalogVersion: current.catalogVersion,
             state: .downloading,
@@ -392,6 +470,8 @@ final class CatalogAudioLibraryModel {
             failureReason: nil,
             lastAccessedAt: current.lastAccessedAt
         )
+        metadataByID[progress.assetID] = updated
+        appModel?.syncSleepTrackMetadata(assetID: progress.assetID, metadata: updated)
     }
 
     private func setMetadata(
@@ -401,7 +481,7 @@ final class CatalogAudioLibraryModel {
         failureReason: String? = nil
     ) {
         let current = metadataByID[asset.id]
-        metadataByID[asset.id] = AudioCacheMetadata(
+        let updated = AudioCacheMetadata(
             assetID: asset.id,
             catalogVersion: asset.contentVersion,
             state: state,
@@ -412,6 +492,8 @@ final class CatalogAudioLibraryModel {
             failureReason: failureReason,
             lastAccessedAt: current?.lastAccessedAt
         )
+        metadataByID[asset.id] = updated
+        appModel?.syncSleepTrackMetadata(assetID: asset.id, metadata: updated)
     }
 
     private func metadata(
@@ -944,14 +1026,19 @@ private struct BedtimeAudioCard: View {
     @ViewBuilder
     private var downloadOrOfflineBadge: some View {
         if isDownloading {
-            ProgressView(value: model.progress(for: asset))
-                .progressViewStyle(.circular)
-                .tint(.white)
-                .frame(width: 44, height: 44)
-                .background(Color.white.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .accessibilityLabel("Downloading \(Int(model.progress(for: asset) * 100))%")
-                .accessibilityIdentifier("catalogAudio.progress.\(asset.category.rawValue)")
+            Button {
+                model.cancelDownload(asset)
+            } label: {
+                ProgressView(value: model.progress(for: asset))
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                    .frame(width: 44, height: 44)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Downloading \(Int(model.progress(for: asset) * 100))%")
+            .accessibilityIdentifier("catalogAudio.progress.\(asset.category.rawValue)")
         } else if isDownloaded {
             if asset.delivery == .downloadable {
                 Menu {
@@ -1284,6 +1371,10 @@ private extension CatalogAudioAsset {
             return URL(fileURLWithPath: "/dev/null")
         }
 
+        func fullPlaybackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL {
+            try await playbackURL(for: asset, networkAvailable: networkAvailable)
+        }
+
         func download(
             _: CatalogAudioAsset,
             progress _: @escaping @Sendable (CatalogAudioDownloadProgress) async -> Void
@@ -1297,6 +1388,8 @@ private extension CatalogAudioAsset {
             guard scenario == "selected-alarm" else { throw CatalogAudioBoundaryError.alarmAssetNotLocal }
             return URL(fileURLWithPath: "/dev/null")
         }
+
+        func invalidateCorruptLocalCache(for _: CatalogAudioAsset) async {}
     }
 
     private nonisolated enum CatalogAudioLibraryUITestFixture {

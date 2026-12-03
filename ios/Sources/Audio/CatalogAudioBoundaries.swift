@@ -251,6 +251,7 @@ actor CatalogAudioCacheCoordinator {
     private let transfer: any CatalogAudioTransferring
     private let capacity: any CatalogAudioStorageCapacityChecking
     private var activeDownloads = Set<String>()
+    private var lastSavedProgressByAssetID: [String: (progress: Double, savedAt: ContinuousClock.Instant)] = [:]
 
     init(
         remote: any CatalogAudioRemoteProviding,
@@ -340,6 +341,17 @@ actor CatalogAudioCacheCoordinator {
     }
 
     func beginPreview(for asset: CatalogAudioAsset) async throws -> URL {
+        try await beginStream(for: asset, purpose: .preview)
+    }
+
+    func beginFullStream(for asset: CatalogAudioAsset) async throws -> URL {
+        try await beginStream(for: asset, purpose: .fullDownload)
+    }
+
+    private func beginStream(
+        for asset: CatalogAudioAsset,
+        purpose: CatalogAudioURLPurpose
+    ) async throws -> URL {
         guard !asset.isRevokedOrRetired else {
             throw CatalogAudioBoundaryError.unsupportedAsset
         }
@@ -352,7 +364,7 @@ actor CatalogAudioCacheCoordinator {
             }
             url = bundledURL
         } else {
-            url = try await remote.authorizedURL(for: asset, purpose: .preview)
+            url = try await remote.authorizedURL(for: asset, purpose: purpose)
             try validateRemoteURL(url)
         }
         if asset.delivery == .bundled {
@@ -362,10 +374,16 @@ actor CatalogAudioCacheCoordinator {
                 try? await index.save(metadata(for: asset, state: .availableOffline, lastAccessedAt: Date()))
             }
         } else {
-            if let current = try await index.metadata(assetID: asset.id) {
-                try await index.save(replacing(current, state: .streaming))
-            } else {
-                try await index.save(metadata(for: asset, state: .streaming))
+            let current = try await index.metadata(assetID: asset.id)
+            let isDownloadInFlight = activeDownloads.contains(asset.id)
+                || current?.state == .downloadQueued
+                || current?.state == .downloading
+            if !isDownloadInFlight {
+                if let current {
+                    try await index.save(replacing(current, state: .streaming))
+                } else {
+                    try await index.save(metadata(for: asset, state: .streaming))
+                }
             }
         }
         return url
@@ -386,7 +404,10 @@ actor CatalogAudioCacheCoordinator {
             throw CatalogAudioBoundaryError.duplicateDownload
         }
         activeDownloads.insert(asset.id)
-        defer { activeDownloads.remove(asset.id) }
+        defer {
+            activeDownloads.remove(asset.id)
+            lastSavedProgressByAssetID[asset.id] = nil
+        }
 
         if let existing = try await index.metadata(assetID: asset.id),
            existing.catalogVersion == asset.contentVersion,
@@ -529,13 +550,59 @@ actor CatalogAudioCacheCoordinator {
               current.catalogVersion == asset.contentVersion,
               current.state == .availableOffline || current.state == .verified,
               let localURL = try await files.localURL(for: asset),
-              try await files.byteCount(at: localURL) == asset.byteCount,
-              try await files.sha256(at: localURL).lowercased() == asset.sha256.lowercased()
+              try await files.byteCount(at: localURL) == asset.byteCount
         else {
             return nil
         }
-        try await index.save(replacing(current, state: .availableOffline, lastAccessedAt: Date()))
+
+        let now = Date()
+        if current.verifiedAt == nil {
+            guard try await files.sha256(at: localURL).lowercased() == asset.sha256.lowercased() else {
+                return nil
+            }
+            try await index.save(
+                replacing(
+                    current,
+                    state: .availableOffline,
+                    verifiedAt: now,
+                    lastAccessedAt: now
+                )
+            )
+            return localURL
+        }
+
+        let shouldUpdateAccessTime = current.state != .availableOffline
+            || current.lastAccessedAt.map { now.timeIntervalSince($0) >= 60 } ?? true
+        if shouldUpdateAccessTime {
+            try await index.save(replacing(current, state: .availableOffline, lastAccessedAt: now))
+        }
         return localURL
+    }
+
+    func invalidateCorruptLocalCache(for asset: CatalogAudioAsset) async {
+        guard asset.delivery == .downloadable else { return }
+        let isValid: Bool
+        if let localURL = try? await files.localURL(for: asset) {
+            let actualBytes = await (try? files.byteCount(at: localURL)) ?? -1
+            let actualSHA = await (try? files.sha256(at: localURL))?.lowercased()
+            isValid = actualBytes == asset.byteCount && actualSHA == asset.sha256.lowercased()
+        } else {
+            isValid = false
+        }
+        guard !isValid else { return }
+
+        try? await files.remove(asset: asset)
+        let current = try? await index.metadata(assetID: asset.id)
+        let failed = replacing(
+            current ?? metadata(for: asset, state: .downloadFailed),
+            state: .downloadFailed,
+            byteCount: 0,
+            progress: 0,
+            failureReason: "checksum_failure",
+            clearRelativeFileName: true,
+            clearVerifiedAt: true
+        )
+        try? await index.save(failed)
     }
 
     func preflightAlarm(_ asset: CatalogAudioAsset) async throws -> URL {
@@ -600,10 +667,17 @@ actor CatalogAudioCacheCoordinator {
     }
 
     private func recordProgress(_ value: CatalogAudioDownloadProgress) async {
+        let progress = value.fractionCompleted
+        let now = ContinuousClock.now
+        if let last = lastSavedProgressByAssetID[value.assetID] {
+            let progressDelta = abs(progress - last.progress)
+            let elapsed = now - last.savedAt
+            guard progressDelta >= 0.05 || elapsed >= .milliseconds(500) else {
+                return
+            }
+        }
         guard let current = try? await index.metadata(assetID: value.assetID) else { return }
-        let progress = value.totalBytes.map { total in
-            total > 0 ? min(max(Double(value.bytesReceived) / Double(total), 0), 1) : 0
-        } ?? 0
+        lastSavedProgressByAssetID[value.assetID] = (progress: progress, savedAt: now)
         try? await index.save(replacing(current, progress: progress))
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 import SwiftUI
 import UIKit
@@ -42,6 +43,8 @@ final class AppModel {
     var selectedCatalogAsset: CatalogAudioAsset?
     private(set) var sleepTrackMetadataByID: [String: AudioCacheMetadata] = [:]
     private(set) var sleepPlayerDownloadError: String?
+    @ObservationIgnored private var activeSleepTrackDownloadTasks: [String: Task<Void, Never>] = [:]
+    private(set) var isCatalogNetworkAvailable = true
     private(set) var sleepPlayerTracks: [CatalogAudioAsset] = CatalogAudioManifest.bundled.assets.filter {
         $0.category == .quickUnwind || $0.category == .slowUnwind
     }
@@ -242,7 +245,11 @@ final class AppModel {
     @ObservationIgnored private var activationTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var catalogPlaybackTask: Task<Void, Never>?
+    @ObservationIgnored private var catalogNetworkMonitor: NWPathMonitor?
     @ObservationIgnored private var recordingLimitTask: Task<Void, Never>?
+    #if DEBUG
+        @ObservationIgnored var allowsRealCatalogPlaybackInTests = false
+    #endif
     @ObservationIgnored private var pendingRecordingClipID: UUID?
     @ObservationIgnored private var alarmSchedulingStates: [UUID: AlarmScheduleSchedulingState] = [:]
     @ObservationIgnored private var sleepSessionSourceTab: AppTab = .sleep
@@ -303,8 +310,23 @@ final class AppModel {
                 self.playbackState = .playing(id)
             case let .paused(id), let .interrupted(id):
                 self.playbackState = .paused(id)
-            case .failed:
+            case let .failed(assetID, _):
                 self.playbackState = .visualFallback
+                if !self.catalogAudioPlayer.isStreamingCurrentItem,
+                   let asset = self.catalogAsset(forID: assetID),
+                   asset.delivery == .downloadable
+                {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.catalogAudioService.invalidateCorruptLocalCache(for: asset)
+                        if let refreshed = try? await self.catalogAudioService.state(
+                            for: asset,
+                            networkAvailable: self.isCatalogNetworkAvailable
+                        ) {
+                            self.sleepTrackMetadataByID[asset.id] = refreshed
+                        }
+                    }
+                }
             case .idle, .offlineFallback:
                 if case .playing = self.playbackState {
                     self.playbackState = .idle
@@ -319,12 +341,39 @@ final class AppModel {
         }
         SystemAudioAssets.ensureDefaultSoundsInstalled()
         startForegroundAlarmMonitoring()
+        startCatalogNetworkMonitoring()
     }
 
     deinit {
+        catalogNetworkMonitor?.cancel()
         foregroundAlarmMonitorTask?.cancel()
         alarmSnoozeTask?.cancel()
         cancelPendingSnoozeBackupNotification()
+    }
+
+    private func startCatalogNetworkMonitoring() {
+        #if DEBUG
+            if ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] == "offline" {
+                isCatalogNetworkAvailable = false
+                return
+            }
+            if ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] != nil
+                || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+                || NSClassFromString("XCTestCase") != nil
+            {
+                return
+            }
+        #endif
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "app.sleepcompanion.catalog-network")
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                self?.isCatalogNetworkAvailable = satisfied
+            }
+        }
+        monitor.start(queue: queue)
+        catalogNetworkMonitor = monitor
     }
 
     func activate(restoredState: String = "") {
@@ -1276,9 +1325,10 @@ final class AppModel {
         }
 
         #if DEBUG
-            if ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] != nil
-                || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-                || NSClassFromString("XCTestCase") != nil
+            if !allowsRealCatalogPlaybackInTests,
+               ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] != nil
+               || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+               || NSClassFromString("XCTestCase") != nil
             {
                 playbackState = .playing(asset.id)
                 updateSleepSessionLiveActivityForPlayback()
@@ -1300,8 +1350,9 @@ final class AppModel {
             }
             updateSleepSessionLiveActivityForPlayback()
             let service = catalogAudioService
+            let networkAvailable = isCatalogNetworkAvailable
             catalogPlaybackTask = Task {
-                _ = try? await service.playbackURL(for: asset, networkAvailable: true)
+                _ = try? await service.fullPlaybackURL(for: asset, networkAvailable: networkAvailable)
             }
             return
         }
@@ -1309,8 +1360,11 @@ final class AppModel {
         catalogPlaybackTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let url = try await catalogAudioService.playbackURL(for: asset, networkAvailable: true)
-                guard !Task.isCancelled else { return }
+                let url = try await catalogAudioService.fullPlaybackURL(
+                    for: asset,
+                    networkAvailable: isCatalogNetworkAvailable
+                )
+                guard !Task.isCancelled, self.selectedCatalogAsset?.id == asset.id else { return }
                 let isStreaming = !url.isFileURL
                 catalogAudioPlayer.play(url: url, assetID: asset.id, streaming: isStreaming)
                 if case .failed = catalogAudioPlayer.state {
@@ -1321,7 +1375,7 @@ final class AppModel {
                 }
                 updateSleepSessionLiveActivityForPlayback()
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.selectedCatalogAsset?.id == asset.id else { return }
                 playbackState = .visualFallback
                 updateSleepSessionLiveActivityForPlayback()
                 handleCatalogPlaybackError(error)
@@ -1331,9 +1385,10 @@ final class AppModel {
 
     private func handleCatalogPlaybackError(_ error: any Error) {
         #if DEBUG
-            let isTesting = ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] != nil
-                || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-                || NSClassFromString("XCTestCase") != nil
+            let isTesting = !allowsRealCatalogPlaybackInTests
+                && (ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] != nil
+                    || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+                    || NSClassFromString("XCTestCase") != nil)
             guard !isTesting else { return }
         #endif
         if case CatalogAudioBoundaryError.offline = error {
@@ -1476,9 +1531,17 @@ final class AppModel {
             if playerDur > 0 {
                 return playerDur
             }
-            return Double(selectedCatalogAsset.durationMilliseconds) / 1000.0
+            return max(0, Double(selectedCatalogAsset.durationMilliseconds) / 1000.0)
         }
         return audioController.duration
+    }
+
+    var isPlaybackBuffering: Bool {
+        selectedCatalogAsset != nil ? catalogAudioPlayer.isBuffering : false
+    }
+
+    var playbackBufferedProgress: Double {
+        selectedCatalogAsset != nil ? catalogAudioPlayer.bufferedProgress : 1.0
     }
 
     func seekPlayback(to time: TimeInterval) {
@@ -1587,6 +1650,7 @@ final class AppModel {
     }
 
     func refreshSleepPlayerCatalogState(networkAvailable: Bool = true) async {
+        isCatalogNetworkAvailable = networkAvailable
         do {
             let manifest = try await catalogAudioService.loadCatalog()
             try CatalogAudioManifestValidator.validate(manifest)
@@ -1675,6 +1739,9 @@ final class AppModel {
 
     func downloadSleepTrack(_ asset: CatalogAudioAsset) async {
         guard asset.delivery == .downloadable else { return }
+        if activeSleepTrackDownloadTasks[asset.id] != nil {
+            return
+        }
         if let current = sleepTrackMetadataByID[asset.id],
            current.state == .downloadQueued || current.state == .downloading
         {
@@ -1692,56 +1759,101 @@ final class AppModel {
             failureReason: nil,
             lastAccessedAt: Date()
         )
-        do {
-            _ = try await catalogAudioService.download(asset) { [weak self] progress in
-                await MainActor.run {
-                    guard let self else { return }
-                    self.sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
-                        assetID: asset.id,
-                        catalogVersion: asset.contentVersion,
-                        state: .downloading,
-                        relativeFileName: nil,
-                        verifiedAt: nil,
-                        byteCount: progress.bytesReceived,
-                        progress: progress.fractionCompleted,
-                        failureReason: nil,
-                        lastAccessedAt: Date()
-                    )
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeSleepTrackDownloadTasks[asset.id] = nil }
+            do {
+                let localURL = try await self.catalogAudioService.download(asset) { [weak self] progress in
+                    await MainActor.run {
+                        guard let self,
+                              !Task.isCancelled,
+                              self.activeSleepTrackDownloadTasks[asset.id] != nil
+                        else { return }
+                        self.sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+                            assetID: asset.id,
+                            catalogVersion: asset.contentVersion,
+                            state: .downloading,
+                            relativeFileName: nil,
+                            verifiedAt: nil,
+                            byteCount: progress.bytesReceived,
+                            progress: progress.fractionCompleted,
+                            failureReason: nil,
+                            lastAccessedAt: Date()
+                        )
+                    }
                 }
+                guard !Task.isCancelled else { return }
+                self.sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+                    assetID: asset.id,
+                    catalogVersion: asset.contentVersion,
+                    state: .availableOffline,
+                    relativeFileName: nil,
+                    verifiedAt: Date(),
+                    byteCount: Int64(asset.byteCount),
+                    progress: 1,
+                    failureReason: nil,
+                    lastAccessedAt: Date()
+                )
+                self.sleepPlayerDownloadError = nil
+                self.catalogAudioPlayer.upgradeToLocalFile(url: localURL, assetID: asset.id)
+            } catch is CancellationError {
+                // Intentional cancellation is handled by cancelSleepTrackDownload without error UI.
+            } catch CatalogAudioBoundaryError.interrupted where Task.isCancelled {
+                // Transfer cancellation surfaces as .interrupted; keep cancel flow clean.
+            } catch {
+                guard !Task.isCancelled else { return }
+                let errorMessage = "Could not download \(asset.title) for offline listening."
+                self.sleepPlayerDownloadError = errorMessage
+                self.feedbackMessage = errorMessage
+                let failureReason = (error as? CatalogAudioBoundaryError)?.accessibilityReason
+                    ?? error.localizedDescription
+                self.sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+                    assetID: asset.id,
+                    catalogVersion: asset.contentVersion,
+                    state: .downloadFailed,
+                    relativeFileName: nil,
+                    verifiedAt: nil,
+                    byteCount: 0,
+                    progress: 0,
+                    failureReason: failureReason,
+                    lastAccessedAt: Date()
+                )
             }
-            sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
-                assetID: asset.id,
-                catalogVersion: asset.contentVersion,
-                state: .availableOffline,
-                relativeFileName: nil,
-                verifiedAt: Date(),
-                byteCount: Int64(asset.byteCount),
-                progress: 1,
-                failureReason: nil,
-                lastAccessedAt: Date()
-            )
-            sleepPlayerDownloadError = nil
-        } catch {
-            let errorMessage = "Could not download \(asset.title) for offline listening."
-            sleepPlayerDownloadError = errorMessage
-            feedbackMessage = errorMessage
-            let failureReason = (error as? CatalogAudioBoundaryError)?.accessibilityReason ?? error.localizedDescription
-            sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
-                assetID: asset.id,
-                catalogVersion: asset.contentVersion,
-                state: .downloadFailed,
-                relativeFileName: nil,
-                verifiedAt: nil,
-                byteCount: 0,
-                progress: 0,
-                failureReason: failureReason,
-                lastAccessedAt: Date()
-            )
         }
+        activeSleepTrackDownloadTasks[asset.id] = task
+        await task.value
+    }
+
+    func cancelSleepTrackDownload(_ asset: CatalogAudioAsset) {
+        guard asset.delivery == .downloadable else { return }
+        let task = activeSleepTrackDownloadTasks.removeValue(forKey: asset.id)
+        task?.cancel()
+        sleepPlayerDownloadError = nil
+        let fallbackState: AudioCacheState = isCatalogNetworkAvailable ? .availableRemotely : .notAvailable
+        sleepTrackMetadataByID[asset.id] = AudioCacheMetadata(
+            assetID: asset.id,
+            catalogVersion: asset.contentVersion,
+            state: fallbackState,
+            relativeFileName: nil,
+            verifiedAt: nil,
+            byteCount: 0,
+            progress: 0,
+            failureReason: nil,
+            lastAccessedAt: Date()
+        )
     }
 
     func removeSleepTrackDownload(_ asset: CatalogAudioAsset, networkAvailable: Bool = true) async {
         guard asset.delivery == .downloadable else { return }
+        activeSleepTrackDownloadTasks.removeValue(forKey: asset.id)?.cancel()
+        if catalogAudioPlayer.currentAssetID == asset.id, !catalogAudioPlayer.isStreamingCurrentItem {
+            // Stop local file playback before deleting so AVPlayer does not hold a deleted file descriptor.
+            catalogPlaybackTask?.cancel()
+            catalogPlaybackTask = nil
+            catalogAudioPlayer.stop()
+            playbackState = .idle
+            updateSleepSessionLiveActivityForPlayback()
+        }
         do {
             try await catalogAudioService.deleteCachedAudio(asset)
             if let refreshed = try? await catalogAudioService.state(for: asset, networkAvailable: networkAvailable) {
@@ -1764,7 +1876,26 @@ final class AppModel {
         }
     }
 
+    func syncSleepTrackMetadata(assetID: String, metadata: AudioCacheMetadata) {
+        sleepTrackMetadataByID[assetID] = metadata
+    }
+
+    func clearSleepPlayerFeedback() {
+        sleepPlayerDownloadError = nil
+        feedbackMessage = nil
+    }
+
+    private func catalogAsset(forID assetID: String) -> CatalogAudioAsset? {
+        sleepPlayerTracks.first(where: { $0.id == assetID })
+            ?? (selectedCatalogAsset?.id == assetID ? selectedCatalogAsset : nil)
+            ?? CatalogAudioManifest.bundled.assets.first(where: { $0.id == assetID })
+    }
+
     #if DEBUG
+        func waitForCatalogPlaybackTaskForTesting() async {
+            await catalogPlaybackTask?.value
+        }
+
         func setSleepTrackMetadataForTesting(assetID: String, metadata: AudioCacheMetadata) {
             sleepTrackMetadataByID[assetID] = metadata
         }
