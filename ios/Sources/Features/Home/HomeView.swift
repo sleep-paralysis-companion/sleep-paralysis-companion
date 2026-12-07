@@ -93,19 +93,27 @@ struct HomeView: View {
     }
 
     private var scheduleSummary: some View {
-        Button {
-            AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
-            model.openAlarmScheduleSummary()
-        } label: {
-            HomeScheduleSummary(
-                sleep: time(hour: model.sleepSchedule.sleepHour, minute: model.sleepSchedule.sleepMinute),
-                wake: time(hour: model.sleepSchedule.wakeHour, minute: model.sleepSchedule.wakeMinute)
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Sleep schedule summary")
-        .accessibilityHint("Opens alarm schedule editor")
-        .accessibilityIdentifier("home.scheduleSummary")
+        let tonight = model.tonightScheduleUIModel
+        let isWakeOnly = tonight.kind == .wakeOnly
+        return HomeScheduleSummary(
+            sleep: isWakeOnly
+                ? "Wake only"
+                : time(hour: tonight.bedtimeHour, minute: tonight.bedtimeMinute),
+            wake: time(hour: tonight.wakeHour, minute: tonight.wakeMinute),
+            isEnabled: tonight.isEnabled,
+            onOpenEditor: {
+                AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                model.openAlarmScheduleSummary()
+            },
+            onToggleAlarm: {
+                let newValue = !tonight.isEnabled
+                AppHaptics.toggleChanged(
+                    isOn: newValue,
+                    hapticsEnabled: model.settings?.hapticsEnabled != false
+                )
+                model.toggleTonightSchedule(enabled: newValue)
+            }
+        )
     }
 
     private var editScheduleLink: some View {
@@ -358,15 +366,121 @@ private struct HomeIconBadge: View {
 }
 
 private struct HomeScheduleSummary: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let sleep: String
     let wake: String
+    let isEnabled: Bool
+    let onOpenEditor: () -> Void
+    let onToggleAlarm: () -> Void
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            horizontalLayout
-            verticalLayout
+        VStack(spacing: 14) {
+            statusHeaderRow
+
+            Button(action: onOpenEditor) {
+                ViewThatFits(in: .horizontal) {
+                    horizontalLayout
+                    verticalLayout
+                }
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .contentShape(Rectangle())
+                .accessibilityIdentifier("home.sleepSchedule")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Sleep schedule summary")
+            .accessibilityHint("Opens alarm schedule editor")
+            .accessibilityIdentifier("home.scheduleSummary")
         }
-        .accessibilityIdentifier("home.sleepSchedule")
+        .padding(.horizontal, 24)
+        .padding(.vertical, 18)
+        .frame(maxWidth: .infinity)
+        .background(HomeScreenPalette.cardSecondary)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(
+                    HomeScreenPalette.blueBorder.opacity(isEnabled ? 0.75 : 0.40),
+                    lineWidth: 1.2
+                )
+        }
+    }
+
+    @ViewBuilder
+    private var statusHeaderRow: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 10) {
+                statusTitle
+                alarmToggleButton
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: 10) {
+                statusTitle
+                Spacer(minLength: 8)
+                alarmToggleButton
+            }
+        }
+    }
+
+    private var statusTitle: some View {
+        HStack(spacing: 8) {
+            Text("TONIGHT'S ALARM")
+                .font(AppFont.inter(size: 11, relativeTo: .caption, weight: .bold))
+                .tracking(1.2)
+                .foregroundStyle(HomeScreenPalette.textSecondary.opacity(0.85))
+
+            Text(isEnabled ? "ON" : "OFF")
+                .font(AppFont.inter(size: 10, relativeTo: .caption2, weight: .bold))
+                .tracking(0.8)
+                .foregroundStyle(isEnabled ? Color.white : HomeScreenPalette.textSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background {
+                    Capsule()
+                        .fill(
+                            isEnabled
+                                ? HomeScreenPalette.accent.opacity(0.35)
+                                : Color.white.opacity(0.08)
+                        )
+                }
+        }
+    }
+
+    private var alarmToggleButton: some View {
+        Button(action: onToggleAlarm) {
+            HStack(spacing: 6) {
+                Image(systemName: isEnabled ? "bell.fill" : "bell.slash.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                Text(isEnabled ? "On" : "Off")
+                    .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .semibold))
+            }
+            .foregroundStyle(isEnabled ? Color.white : HomeScreenPalette.textSecondary)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background {
+                Capsule()
+                    .fill(
+                        isEnabled
+                            ? HomeScreenPalette.accent.opacity(0.80)
+                            : Color.white.opacity(0.08)
+                    )
+            }
+            .overlay {
+                Capsule()
+                    .stroke(
+                        isEnabled
+                            ? HomeScreenPalette.accent.opacity(0.95)
+                            : HomeScreenPalette.blueBorder.opacity(0.65),
+                        lineWidth: 1
+                    )
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("home.alarmToggle")
+        .accessibilityLabel("Tonight's alarm")
+        .accessibilityValue(isEnabled ? "On" : "Off")
+        .accessibilityHint("Toggles tonight's alarm on or off")
     }
 
     private var horizontalLayout: some View {
@@ -381,14 +495,7 @@ private struct HomeScheduleSummary: View {
             timeColumn(label: "WAKE", value: wake, alignment: .trailing)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(.horizontal, 24)
-        .frame(maxWidth: .infinity, minHeight: 112)
-        .background(HomeScreenPalette.cardSecondary)
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(HomeScreenPalette.blueBorder.opacity(0.75), lineWidth: 1.2)
-        }
+        .frame(maxWidth: .infinity, minHeight: 74)
     }
 
     private var verticalLayout: some View {
@@ -398,14 +505,8 @@ private struct HomeScheduleSummary: View {
                 .foregroundStyle(HomeScreenPalette.accent)
             timeColumn(label: "WAKE", value: wake, alignment: .center)
         }
-        .padding(24)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity)
-        .background(HomeScreenPalette.cardSecondary)
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(HomeScreenPalette.blueBorder.opacity(0.75), lineWidth: 1.2)
-        }
     }
 
     private func timeColumn(
@@ -413,7 +514,7 @@ private struct HomeScheduleSummary: View {
         value: String,
         alignment: HorizontalAlignment
     ) -> some View {
-        VStack(alignment: alignment, spacing: 12) {
+        VStack(alignment: alignment, spacing: 10) {
             Text(label)
                 .font(AppFont.inter(size: 14, relativeTo: .footnote, weight: .semibold))
                 .tracking(1.7)

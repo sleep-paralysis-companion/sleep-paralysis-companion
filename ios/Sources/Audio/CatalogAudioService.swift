@@ -28,21 +28,44 @@ actor CatalogAudioService {
         for asset: CatalogAudioAsset,
         networkAvailable: Bool
     ) async throws -> AudioCacheMetadata {
-        try await cache.state(for: asset, networkAvailable: networkAvailable)
+        await ensureBundledCatalogEntryIfNeeded(asset)
+        return try await cache.state(for: asset, networkAvailable: networkAvailable)
     }
 
     func previewURL(for asset: CatalogAudioAsset) async throws -> URL {
-        try await cache.beginPreview(for: asset)
+        await ensureBundledCatalogEntryIfNeeded(asset)
+        return try await cache.beginPreview(for: asset)
     }
 
     func playbackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL {
+        try await resolvePlaybackURL(for: asset, networkAvailable: networkAvailable, fullTrack: false)
+    }
+
+    func fullPlaybackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL {
+        try await resolvePlaybackURL(for: asset, networkAvailable: networkAvailable, fullTrack: true)
+    }
+
+    private func resolvePlaybackURL(
+        for asset: CatalogAudioAsset,
+        networkAvailable: Bool,
+        fullTrack: Bool
+    ) async throws -> URL {
+        await ensureBundledCatalogEntryIfNeeded(asset)
         if let localURL = try await cache.localPlaybackURL(for: asset) {
             return localURL
         }
         guard networkAvailable else {
             throw CatalogAudioBoundaryError.offline
         }
+        if fullTrack {
+            return try await cache.beginFullStream(for: asset)
+        }
         return try await cache.beginPreview(for: asset)
+    }
+
+    private func ensureBundledCatalogEntryIfNeeded(_ asset: CatalogAudioAsset) async {
+        guard asset.delivery == .bundled else { return }
+        try? await catalogIndex.save(asset: asset)
     }
 
     func download(
@@ -58,5 +81,9 @@ actor CatalogAudioService {
 
     func preflightAlarm(_ asset: CatalogAudioAsset) async throws -> URL {
         try await cache.preflightAlarm(asset)
+    }
+
+    func invalidateCorruptLocalCache(for asset: CatalogAudioAsset) async {
+        await cache.invalidateCorruptLocalCache(for: asset)
     }
 }

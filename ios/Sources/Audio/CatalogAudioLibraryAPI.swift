@@ -62,12 +62,14 @@ nonisolated protocol CatalogAudioLibraryServicing: Sendable {
     func state(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> AudioCacheMetadata
     func previewURL(for asset: CatalogAudioAsset) async throws -> URL
     func playbackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL
+    func fullPlaybackURL(for asset: CatalogAudioAsset, networkAvailable: Bool) async throws -> URL
     func download(
         _ asset: CatalogAudioAsset,
         progress: @escaping @Sendable (CatalogAudioDownloadProgress) async -> Void
     ) async throws -> URL
     func deleteCachedAudio(_ asset: CatalogAudioAsset) async throws
     func preflightAlarm(_ asset: CatalogAudioAsset) async throws -> URL
+    func invalidateCorruptLocalCache(for asset: CatalogAudioAsset) async
 }
 
 extension CatalogAudioService: CatalogAudioLibraryServicing {}
@@ -92,16 +94,18 @@ nonisolated struct UnavailableCatalogAudioService: CatalogAudioLibraryServicing 
     }
 
     func previewURL(for asset: CatalogAudioAsset) async throws -> URL {
-        if asset.delivery == .bundled,
-           let resourceName = asset.bundledResourceName,
-           let url = SystemAudioAssets.bundledURL(for: resourceName)
-        {
-            return url
-        }
-        throw CatalogAudioBoundaryError.offline
+        try bundledOrOfflineURL(for: asset)
     }
 
     func playbackURL(for asset: CatalogAudioAsset, networkAvailable _: Bool) async throws -> URL {
+        try bundledOrOfflineURL(for: asset)
+    }
+
+    func fullPlaybackURL(for asset: CatalogAudioAsset, networkAvailable _: Bool) async throws -> URL {
+        try bundledOrOfflineURL(for: asset)
+    }
+
+    private func bundledOrOfflineURL(for asset: CatalogAudioAsset) throws -> URL {
         if asset.delivery == .bundled,
            let resourceName = asset.bundledResourceName,
            let url = SystemAudioAssets.bundledURL(for: resourceName)
@@ -129,4 +133,6 @@ nonisolated struct UnavailableCatalogAudioService: CatalogAudioLibraryServicing 
         }
         throw CatalogAudioBoundaryError.alarmAssetNotLocal
     }
+
+    func invalidateCorruptLocalCache(for _: CatalogAudioAsset) async {}
 }

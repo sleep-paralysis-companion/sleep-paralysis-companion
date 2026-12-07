@@ -62,6 +62,9 @@ struct AppRootView: View {
         .onChange(of: model.launchDestination) { _, _ in
             attemptManualEpisodeHandoff()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            attemptManualEpisodeHandoff()
+        }
         .safeAreaInset(edge: .top) {
             if let feedback = model.feedbackMessage,
                model.launchDestination != .authentication
@@ -159,8 +162,6 @@ private struct AppRouteDestinationView: View {
 
     var body: some View {
         switch route {
-        case .grounding:
-            GroundingView(model: model)
         case .audioLibrary:
             PersonalAudioSetupView(model: model)
         case .audioPlayer:

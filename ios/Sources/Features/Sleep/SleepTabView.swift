@@ -10,6 +10,7 @@ enum SleepTabMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct SleepTabView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Bindable var model: AppModel
     @State private var mode: SleepTabMode = .sleep
     @State private var draft: ScheduleUIModel = .newSleep
@@ -94,6 +95,8 @@ struct SleepTabView: View {
                 }
                 mode = draft.kind == .wakeOnly ? .wakeOnly : .sleep
                 isInitialized = true
+            } else {
+                draft.isEnabled = model.tonightScheduleUIModel.isEnabled
             }
         }
         .onChange(of: mode) { _, newMode in
@@ -142,26 +145,88 @@ struct SleepTabView: View {
                 mode = draft.kind == .wakeOnly ? .wakeOnly : .sleep
             }
         }
+        .onChange(of: model.tonightScheduleUIModel.isEnabled) { _, newValue in
+            if draft.isEnabled != newValue {
+                draft.isEnabled = newValue
+            }
+        }
     }
 
     // MARK: - Header
 
+    @ViewBuilder
     private var header: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Tonight's Alarm")
-                    .font(AppFont.inter(size: 11, relativeTo: .caption, weight: .bold))
-                    .tracking(1.2)
-                    .foregroundStyle(Color(red: 0.72, green: 0.58, blue: 1).opacity(0.85))
-                    .textCase(.uppercase)
-
-                Text("Sleep Setup")
-                    .font(AppFont.latoBold(size: 26, relativeTo: .title))
-                    .foregroundStyle(.white)
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 10) {
+                headerTitleBlock
+                alarmToggleButton
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(alignment: .center, spacing: 12) {
+                headerTitleBlock
+                Spacer()
+                alarmToggleButton
+            }
         }
+    }
+
+    private var headerTitleBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(draft.isEnabled ? "Tonight's Alarm" : "Tonight's Alarm · Off")
+                .font(AppFont.inter(size: 11, relativeTo: .caption, weight: .bold))
+                .tracking(1.2)
+                .foregroundStyle(
+                    draft.isEnabled
+                        ? Color(red: 0.72, green: 0.58, blue: 1).opacity(0.85)
+                        : Color.white.opacity(0.55)
+                )
+                .textCase(.uppercase)
+
+            Text("Sleep Setup")
+                .font(AppFont.latoBold(size: 26, relativeTo: .title))
+                .foregroundStyle(draft.isEnabled ? Color.white : Color.white.opacity(0.75))
+        }
+    }
+
+    private var alarmToggleButton: some View {
+        Button {
+            toggleAlarm()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: draft.isEnabled ? "bell.fill" : "bell.slash.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(draft.isEnabled ? "Alarm: On" : "Alarm: Off")
+                    .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(draft.isEnabled ? Color.white : Color.white.opacity(0.70))
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background {
+                Capsule()
+                    .fill(
+                        draft.isEnabled
+                            ? Color(red: 0.45, green: 0.25, blue: 0.90).opacity(0.85)
+                            : Color.white.opacity(0.08)
+                    )
+            }
+            .overlay {
+                Capsule()
+                    .stroke(
+                        draft.isEnabled
+                            ? Color(red: 0.72, green: 0.58, blue: 1).opacity(0.65)
+                            : Color.white.opacity(0.18),
+                        lineWidth: 1
+                    )
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("sleep.alarmToggle")
+        .accessibilityLabel("Tonight's alarm")
+        .accessibilityValue(draft.isEnabled ? "On" : "Off")
+        .accessibilityHint("Toggles tonight's alarm on or off")
     }
 
     // MARK: - Segmented Switcher
@@ -639,16 +704,28 @@ struct SleepTabView: View {
         }
     }
 
+    func toggleAlarm() {
+        let newValue = !model.tonightScheduleUIModel.isEnabled
+        AppHaptics.toggleChanged(
+            isOn: newValue,
+            hapticsEnabled: model.settings?.hapticsEnabled != false
+        )
+        draft.isEnabled = newValue
+        model.toggleTonightSchedule(enabled: newValue)
+    }
+
     func saveAlarm() {
-        draft.isEnabled = true
-        if draft.gentleWakeLeadMinutes == nil {
-            draft.gentleWakeLeadMinutes = 15
+        var enabledDraft = draft
+        enabledDraft.isEnabled = true
+        if enabledDraft.gentleWakeLeadMinutes == nil {
+            enabledDraft.gentleWakeLeadMinutes = 15
         }
-        if draft.isWakeOnly {
-            draft.updateWakeOnlyNextOccurrence()
+        if enabledDraft.isWakeOnly {
+            enabledDraft.updateWakeOnlyNextOccurrence()
         }
+        draft = enabledDraft
         AppHaptics.primaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
-        let saved = model.saveTonightScheduleDraft(draft, immediate: true, autoStartUnwind: true)
+        let saved = model.saveTonightScheduleDraft(enabledDraft, immediate: true, autoStartUnwind: true)
         guard saved else {
             AppHaptics.warning(hapticsEnabled: model.settings?.hapticsEnabled != false)
             return

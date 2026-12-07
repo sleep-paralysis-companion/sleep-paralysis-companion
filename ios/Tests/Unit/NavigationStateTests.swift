@@ -6,8 +6,6 @@ final class NavigationStateTests: XCTestCase {
     func testEverySupportedDeepLinkResolvesToAnExplicitLocalRoute() throws {
         let resolver = DeepLinkResolver()
         let routes: [(String, AppRoute)] = [
-            ("spc://grounding", .grounding),
-            ("spc://episode", .grounding),
             ("spc://audio", .audioLibrary),
             ("spc://player", .audioPlayer),
             ("spc://audio-player", .audioPlayer),
@@ -81,6 +79,24 @@ final class NavigationStateTests: XCTestCase {
         let json = Data("\"home\"".utf8)
         let tab = try JSONDecoder().decode(AppTab.self, from: json)
         XCTAssertEqual(tab, .home)
+    }
+
+    @MainActor
+    func testGroundingAndEpisodeDeepLinksStartSleepSessionAndRecoveryAudio() throws {
+        for rawURL in ["spc://grounding", "spc://episode"] {
+            let model = makeTestAppModel()
+            model.setLaunchDestinationForTesting(.home)
+            XCTAssertNil(model.sleepSessionStartedAt)
+            XCTAssertFalse(model.isSleepSessionPresented)
+
+            try model.openDeepLink(XCTUnwrap(URL(string: rawURL)))
+
+            XCTAssertNotNil(model.sleepSessionStartedAt)
+            XCTAssertTrue(model.isSleepSessionPresented)
+            XCTAssertEqual(model.selectedCatalogAsset?.id, "second-sleep")
+            XCTAssertEqual(model.sleepSessionAudioStatus, .playing)
+            model.endSleepSession()
+        }
     }
 
     @MainActor

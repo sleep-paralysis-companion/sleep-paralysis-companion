@@ -19,6 +19,7 @@ actor IntegratedPhase1Store {
     private let preferences: AccountBoundPreferencesStore
     private let remote: (any RemoteMutationGateway)?
     private var database: LocalDatabase?
+    private var pendingSyncTask: Task<Void, Never>?
 
     init(
         location: LocalStoreLocation,
@@ -41,8 +42,9 @@ actor IntegratedPhase1Store {
             now: Date()
         )
         try await enqueueInitialRemoteState(database: database, profile: profile)
-        await synchronizePending(profileID: profile.id, userID: session.userID)
-        return try await snapshot(profile: profile, userID: session.userID)
+        let snapshot = try await snapshot(profile: profile, userID: session.userID)
+        launchBackgroundSync(profileID: profile.id, userID: session.userID)
+        return snapshot
     }
 
     func saveDraft(_ draft: QuestionnaireDraft) async throws {
@@ -484,6 +486,18 @@ actor IntegratedPhase1Store {
             createdAt: date,
             updatedAt: date
         )
+    }
+
+    private func launchBackgroundSync(profileID: UUID, userID: UUID) {
+        guard pendingSyncTask == nil else { return }
+        pendingSyncTask = Task { [weak self] in
+            await self?.synchronizePending(profileID: profileID, userID: userID)
+            await self?.clearPendingSyncTask()
+        }
+    }
+
+    private func clearPendingSyncTask() {
+        pendingSyncTask = nil
     }
 
     private func synchronizePending(profileID: UUID, userID: UUID) async {

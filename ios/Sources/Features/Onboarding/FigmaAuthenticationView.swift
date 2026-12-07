@@ -397,7 +397,7 @@ private struct AuthenticationSkyBackdrop: View {
     }
 }
 
-private struct AuthenticationConstellation: Shape {
+private nonisolated struct AuthenticationConstellation: Shape {
     let mode: AuthenticationEntryMode
 
     func path(in rect: CGRect) -> Path {

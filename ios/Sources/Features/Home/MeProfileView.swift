@@ -4,26 +4,16 @@ import UIKit
 struct MeProfileView: View {
     @Bindable var model: AppModel
     @Environment(\.openURL) private var openURL
-    @State private var confirmCancellation = false
     @State private var confirmLogOut = false
 
     var body: some View {
         NightScreen {
             VStack(alignment: .leading, spacing: 28) {
                 header
-                planCard
                 founderCard
                 menu
             }
             .padding(.bottom, 24)
-        }
-        .confirmationDialog("Manage subscription?", isPresented: $confirmCancellation) {
-            Button("Open subscription settings") {
-                openURL(URL(string: "https://apps.apple.com/account/subscriptions")!)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Apple manages subscriptions and cancellation.")
         }
         .confirmationDialog("Log Out?", isPresented: $confirmLogOut) {
             Button("Log Out", role: .destructive) {
@@ -259,7 +249,6 @@ struct MeProfileView: View {
         formatter.timeStyle = .none
         return formatter.string(from: date)
     }
-
     private var founderCard: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
@@ -296,6 +285,7 @@ struct MeProfileView: View {
                     in: RoundedRectangle(cornerRadius: 26)
                 )
             }
+            .accessibilityLabel("Connect to the founder")
         }.padding(28).background(Color.indigo.opacity(0.24), in: RoundedRectangle(cornerRadius: 32))
             .overlay { RoundedRectangle(cornerRadius: 32).stroke(.cyan.opacity(0.45)) }
     }

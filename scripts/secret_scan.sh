@@ -16,6 +16,7 @@ if grep -R -I -n -E \
   --exclude-dir=.build-tools \
   --exclude-dir=.generated \
   --exclude-dir=.temp \
+  --exclude-dir=node_modules \
   --exclude='*.docx' \
   -- "$SECRET_PATTERN" . | grep -v -E "$KNOWN_FALSE_POSITIVE"; then
   echo "Potential secret found in the worktree." >&2

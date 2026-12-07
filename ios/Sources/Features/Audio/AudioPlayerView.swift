@@ -1,50 +1,32 @@
+import Network
 import SwiftUI
 
 struct AudioPlayerView: View {
     @Bindable var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    @State private var isSeeking = false
-    @State private var seekValue: Double = 0
     @State private var showSleepTimerPicker = false
     @State private var showGroundingTips = false
+    @State private var networkAvailable = true
 
     var body: some View {
         ZStack {
             playerBackground
 
-            VStack(spacing: 0) {
-                topNavigationBar
-                    .padding(.horizontal, 20)
-                    .padding(.top, 14)
-                    .padding(.bottom, 16)
-
-                trackSelectionSection
-                    .padding(.bottom, 20)
-
-                artworkSection
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 20)
-
-                Spacer(minLength: 0)
-
-                VStack(spacing: 0) {
-                    scrubberSection
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 20)
-
-                    mainPlaybackControls
-                        .padding(.bottom, 20)
-
-                    bottomUtilities
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 24)
+            if dynamicTypeSize.isAccessibilitySize {
+                ScrollView {
+                    playerContent(compactLayout: false)
                 }
+            } else {
+                playerContent(compactLayout: true)
             }
         }
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
         .toolbar(.hidden, for: .navigationBar)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("audioPlayer.screen")
         .sheet(isPresented: $showSleepTimerPicker) {
             sleepTimerSheet
@@ -58,6 +40,127 @@ struct AudioPlayerView: View {
         }
         .onAppear {
             ensureUnwindTrackSelected()
+        }
+        .task {
+            #if DEBUG
+                if ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] == "offline" {
+                    networkAvailable = false
+                }
+            #endif
+            await model.refreshSleepPlayerCatalogState(networkAvailable: networkAvailable)
+
+            let monitor = NWPathMonitor()
+            let queue = DispatchQueue(label: "app.sleepcompanion.audio-player-network")
+            monitor.pathUpdateHandler = { path in
+                Task { @MainActor in
+                    #if DEBUG
+                        if ProcessInfo.processInfo.environment["SPC_UI_TEST_CATALOG_SCENARIO"] == "offline" {
+                            networkAvailable = false
+                            return
+                        }
+                    #endif
+                    let satisfied = (path.status == .satisfied)
+                    if networkAvailable != satisfied {
+                        networkAvailable = satisfied
+                        await model.refreshSleepPlayerCatalogState(networkAvailable: satisfied)
+                    }
+                }
+            }
+            monitor.start(queue: queue)
+
+            do {
+                while !Task.isCancelled {
+                    try await Task.sleep(nanoseconds: 3_600_000_000_000)
+                }
+            } catch {}
+            monitor.cancel()
+        }
+    }
+
+    private func playerContent(compactLayout: Bool) -> some View {
+        VStack(spacing: 0) {
+            topNavigationBar
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+                .padding(.bottom, 14)
+
+            if let bannerMessage {
+                AudioPlayerStatusBanner(
+                    message: bannerMessage,
+                    canRetry: retryableFailedAsset != nil,
+                    onRetry: {
+                        guard let asset = retryableFailedAsset else { return }
+                        AppHaptics.selectionChanged(hapticsEnabled: hapticsEnabled)
+                        Task {
+                            await model.downloadSleepTrack(asset)
+                        }
+                    },
+                    onDismiss: {
+                        AppHaptics.selectionChanged(hapticsEnabled: hapticsEnabled)
+                        model.clearSleepPlayerFeedback()
+                    }
+                )
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+            }
+
+            trackSelectionSection
+                .padding(.bottom, 16)
+
+            artworkSection
+                .padding(.horizontal, 20)
+                .padding(.bottom, 14)
+
+            AudioPlayerNowPlayingStrip(
+                title: model.activeTrackTitle,
+                subtitle: model.activeTrackSubtitle,
+                isBuffering: model.isPlaybackBuffering,
+                isDownloaded: isActiveTrackDownloaded,
+                networkAvailable: networkAvailable
+            )
+            .padding(.horizontal, 24)
+            .padding(.bottom, 14)
+
+            if compactLayout {
+                Spacer(minLength: 4)
+            }
+
+            VStack(spacing: 0) {
+                AudioPlayerScrubber(
+                    currentTime: model.playbackCurrentTime,
+                    duration: model.playbackDuration,
+                    bufferedProgress: model.playbackBufferedProgress,
+                    hapticsEnabled: hapticsEnabled,
+                    onSeek: { targetTime in
+                        model.seekPlayback(to: targetTime)
+                    },
+                    onSkip: { seconds in
+                        model.skipPlayback(by: seconds)
+                    }
+                )
+                .padding(.horizontal, 24)
+                .padding(.bottom, 18)
+
+                AudioPlayerTransportControls(
+                    isPlaying: isPlaying,
+                    isBuffering: model.isPlaybackBuffering,
+                    hapticsEnabled: hapticsEnabled,
+                    onRewind: {
+                        model.skipPlayback(by: -15)
+                    },
+                    onPlayPause: {
+                        handleMainPlaybackToggle()
+                    },
+                    onFastForward: {
+                        model.skipPlayback(by: 15)
+                    }
+                )
+                .padding(.bottom, 18)
+
+                bottomUtilities
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 22)
+            }
         }
     }
 
@@ -98,6 +201,7 @@ struct AudioPlayerView: View {
                     .accessibilityHidden(true)
             }
         }
+        .accessibilityHidden(true)
     }
 
     private func pseudoCoord(_ seed: Int, max: CGFloat) -> CGFloat {
@@ -109,7 +213,7 @@ struct AudioPlayerView: View {
     private var topNavigationBar: some View {
         HStack {
             Button {
-                AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                AppHaptics.secondaryCTA(hapticsEnabled: hapticsEnabled)
                 if !model.path.isEmpty {
                     model.setPath(Array(model.path.dropLast()))
                 } else {
@@ -175,81 +279,42 @@ struct AudioPlayerView: View {
     private var trackSelectionSection: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
-                trackPill(
-                    id: "quick-unwind",
-                    title: "Quick Unwind",
-                    icon: "bolt.fill",
-                    iconColor: Color(red: 1.0, green: 0.78, blue: 0.22)
-                )
-
-                trackPill(
-                    id: "slow-unwind",
-                    title: "Slow Unwind",
-                    icon: "moon.fill",
-                    iconColor: Color(red: 0.95, green: 0.85, blue: 0.45)
-                )
+                ForEach(model.sleepPlayerTracks) { asset in
+                    AudioPlayerTrackPill(
+                        asset: asset,
+                        isActive: isCurrentTrack(id: asset.id),
+                        isPlaying: isTrackPlaying(id: asset.id),
+                        cacheState: model.sleepTrackCacheState(for: asset, networkAvailable: networkAvailable),
+                        downloadProgress: model.sleepTrackDownloadProgress(for: asset),
+                        hapticsEnabled: hapticsEnabled,
+                        onPlayTap: {
+                            if isCurrentTrack(id: asset.id) {
+                                AppHaptics.playbackToggle(hapticsEnabled: hapticsEnabled)
+                                model.togglePlayback()
+                            } else {
+                                AppHaptics.selectionChanged(hapticsEnabled: hapticsEnabled)
+                                model.playCatalogAsset(asset)
+                            }
+                        },
+                        onDownload: {
+                            Task {
+                                await model.downloadSleepTrack(asset)
+                            }
+                        },
+                        onCancelDownload: {
+                            model.cancelSleepTrackDownload(asset)
+                        },
+                        onRemoveDownload: {
+                            Task {
+                                await model.removeSleepTrackDownload(asset, networkAvailable: networkAvailable)
+                            }
+                        }
+                    )
+                }
             }
             .padding(.horizontal, 20)
         }
         .accessibilityIdentifier("audioPlayer.trackList")
-    }
-
-    private func trackPill(id: String, title: String, icon: String, iconColor: Color) -> some View {
-        let active = isCurrentTrack(id: id)
-        let playing = isTrackPlaying(id: id)
-
-        return Button {
-            if active {
-                AppHaptics.playbackToggle(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                model.togglePlayback()
-            } else {
-                AppHaptics.selectionChanged(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                if let asset = CatalogAudioManifest.bundled.assets.first(where: { $0.id == id }) {
-                    model.playCatalogAsset(asset)
-                }
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(iconColor)
-
-                Text(title)
-                    .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .semibold))
-                    .foregroundStyle(active ? .white : HomeScreenPalette.textSecondary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 16)
-            .frame(minWidth: 160, minHeight: 48)
-            .background {
-                if active {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(red: 0.16, green: 0.24, blue: 0.42).opacity(0.85))
-                } else {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(red: 0.10, green: 0.08, blue: 0.24).opacity(0.65))
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(
-                        active
-                            ? Color(red: 0.35, green: 0.58, blue: 0.95)
-                            : Color(red: 0.22, green: 0.16, blue: 0.42).opacity(0.7),
-                        lineWidth: active ? 1.5 : 1
-                    )
-            }
-            .shadow(
-                color: active ? Color(red: 0.35, green: 0.58, blue: 0.95).opacity(0.28) : .clear,
-                radius: 10,
-                y: 3
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("audioPlayer.track.\(id)")
-        .accessibilityLabel(title)
-        .accessibilityHint(playing ? "Pauses audio" : "Plays \(title)")
     }
 
     // MARK: - Artwork Section
@@ -258,159 +323,26 @@ struct AudioPlayerView: View {
         Image("SleepPlayerArtwork", bundle: .main)
             .resizable()
             .aspectRatio(805.0 / 638.0, contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: 280)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
-            }
-            .shadow(color: Color.black.opacity(0.45), radius: 18, y: 8)
-            .frame(maxWidth: .infinity)
-            .accessibilityLabel("Moonlit ocean nightscape artwork")
-    }
-
-    // MARK: - Scrubber
-
-    private var scrubberSection: some View {
-        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-            let duration = max(model.playbackDuration, 180)
-            let current = isSeeking ? seekValue : model.playbackCurrentTime
-            let progress = min(max(current / duration, 0), 1)
-
-            VStack(spacing: 8) {
-                GeometryReader { geometry in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color(red: 0.16, green: 0.15, blue: 0.30))
-                            .frame(height: 5)
-
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        Color(red: 0.45, green: 0.55, blue: 0.95),
-                                        Color(red: 0.65, green: 0.50, blue: 0.95),
-                                    ],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: geometry.size.width * CGFloat(progress), height: 5)
-                    }
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                isSeeking = true
-                                let percent = max(0, min(1, value.location.x / geometry.size.width))
-                                seekValue = Double(percent) * duration
-                            }
-                            .onEnded { value in
-                                let percent = max(0, min(1, value.location.x / geometry.size.width))
-                                let targetTime = Double(percent) * duration
-                                model.seekPlayback(to: targetTime)
-                                isSeeking = false
-                            }
+                    .stroke(
+                        isPlaying
+                            ? HomeScreenPalette.accent.opacity(0.38)
+                            : Color.white.opacity(0.08),
+                        lineWidth: isPlaying ? 1.5 : 1
                     )
-                }
-                .frame(height: 18)
-
-                HStack {
-                    Text(formatTime(current))
-                        .font(AppFont.inter(size: 13, relativeTo: .caption, weight: .medium))
-                        .foregroundStyle(HomeScreenPalette.textSecondary)
-
-                    Spacer()
-
-                    Text(formatTime(duration))
-                        .font(AppFont.inter(size: 13, relativeTo: .caption, weight: .medium))
-                        .foregroundStyle(HomeScreenPalette.textSecondary)
-                }
             }
-        }
-        .accessibilityIdentifier("audioPlayer.scrubber")
-    }
-
-    // MARK: - Playback Controls
-
-    private var mainPlaybackControls: some View {
-        HStack(spacing: 34) {
-            Button {
-                AppHaptics.stepAdjustment(
-                    direction: .decrease,
-                    hapticsEnabled: model.settings?.hapticsEnabled != false
-                )
-                model.skipPlayback(by: -15)
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(Color(red: 0.13, green: 0.13, blue: 0.30).opacity(0.75))
-                        .frame(width: 58, height: 58)
-                        .overlay {
-                            Circle().stroke(Color.white.opacity(0.12), lineWidth: 1)
-                        }
-
-                    Image(systemName: "backward.end.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Rewind 15 seconds")
-            .accessibilityIdentifier("audioPlayer.rewind")
-
-            Button {
-                AppHaptics.playbackToggle(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                handleMainPlaybackToggle()
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.58, green: 0.52, blue: 0.85),
-                                    Color(red: 0.38, green: 0.50, blue: 0.80),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 78, height: 78)
-                        .shadow(color: Color(red: 0.48, green: 0.45, blue: 0.85).opacity(0.55), radius: 18, y: 4)
-
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 30, weight: .bold))
-                        .foregroundStyle(.white)
-                        .offset(x: isPlaying ? 0 : 2)
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isPlaying ? "Pause audio" : "Play audio")
-            .accessibilityIdentifier("audioPlayer.playPause")
-
-            Button {
-                AppHaptics.stepAdjustment(
-                    direction: .increase,
-                    hapticsEnabled: model.settings?.hapticsEnabled != false
-                )
-                model.skipPlayback(by: 15)
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(Color(red: 0.13, green: 0.13, blue: 0.30).opacity(0.75))
-                        .frame(width: 58, height: 58)
-                        .overlay {
-                            Circle().stroke(Color.white.opacity(0.12), lineWidth: 1)
-                        }
-
-                    Image(systemName: "forward.end.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Fast forward 15 seconds")
-            .accessibilityIdentifier("audioPlayer.fastForward")
-        }
+            .shadow(
+                color: isPlaying
+                    ? HomeScreenPalette.accent.opacity(0.32)
+                    : Color.black.opacity(0.45),
+                radius: isPlaying ? 22 : 18,
+                y: 8
+            )
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: isPlaying)
+            .accessibilityLabel("Moonlit ocean nightscape artwork")
     }
 
     // MARK: - Bottom Utilities
@@ -418,14 +350,14 @@ struct AudioPlayerView: View {
     private var bottomUtilities: some View {
         HStack(spacing: 16) {
             Button {
-                AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                AppHaptics.secondaryCTA(hapticsEnabled: hapticsEnabled)
                 showSleepTimerPicker = true
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "timer")
                         .font(.system(size: 15, weight: .medium))
                     if let remaining = model.sleepTimerRemaining {
-                        Text(formatTimer(remaining))
+                        Text(AudioPlayerTimeFormatter.formatTimer(remaining))
                             .font(AppFont.inter(size: 14, relativeTo: .footnote, weight: .semibold))
                     } else {
                         Text("Fade Timer")
@@ -445,12 +377,12 @@ struct AudioPlayerView: View {
                     Capsule().stroke(HomeScreenPalette.cardBorder, lineWidth: 1)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(AudioPlayerPressButtonStyle())
             .accessibilityLabel("Set sleep timer")
             .accessibilityIdentifier("audioPlayer.sleepTimer")
 
             Button {
-                AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                AppHaptics.secondaryCTA(hapticsEnabled: hapticsEnabled)
                 showGroundingTips = true
             } label: {
                 HStack(spacing: 8) {
@@ -468,7 +400,7 @@ struct AudioPlayerView: View {
                     Capsule().stroke(HomeScreenPalette.cardBorder, lineWidth: 1)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(AudioPlayerPressButtonStyle())
             .accessibilityLabel("Grounding support")
             .accessibilityIdentifier("audioPlayer.groundingTips")
         }
@@ -501,7 +433,7 @@ struct AudioPlayerView: View {
                     }
 
                     Button {
-                        AppHaptics.selectionChanged(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                        AppHaptics.selectionChanged(hapticsEnabled: hapticsEnabled)
                         model.setSleepTimerToEndOfTrack()
                         showSleepTimerPicker = false
                     } label: {
@@ -527,7 +459,7 @@ struct AudioPlayerView: View {
 
                 if model.sleepTimerRemaining != nil {
                     Button("Turn Off Timer") {
-                        AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                        AppHaptics.secondaryCTA(hapticsEnabled: hapticsEnabled)
                         model.cancelSleepTimer()
                         showSleepTimerPicker = false
                     }
@@ -542,7 +474,7 @@ struct AudioPlayerView: View {
 
     private func timerButton(minutes: Int, label: String) -> some View {
         Button {
-            AppHaptics.selectionChanged(hapticsEnabled: model.settings?.hapticsEnabled != false)
+            AppHaptics.selectionChanged(hapticsEnabled: hapticsEnabled)
             model.setSleepTimer(minutes: minutes)
             showSleepTimerPicker = false
         } label: {
@@ -579,24 +511,6 @@ struct AudioPlayerView: View {
                             .foregroundStyle(HomeScreenPalette.textSecondary)
                     }
                 }
-
-                Button {
-                    AppHaptics.primaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                    showGroundingTips = false
-                    model.open(.grounding)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                        Text("Start Grounding Audio")
-                    }
-                    .font(AppFont.inter(size: 16, relativeTo: .headline, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(HomeScreenPalette.accent)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("audioPlayer.startGroundingFromTips")
 
                 Text("When feeling fear or disorientation, use the 5-4-3-2-1 technique:")
                     .font(AppFont.inter(size: 15, relativeTo: .body))
@@ -636,6 +550,37 @@ struct AudioPlayerView: View {
 
     // MARK: - Helpers
 
+    private var hapticsEnabled: Bool {
+        model.settings?.hapticsEnabled != false
+    }
+
+    private var bannerMessage: String? {
+        model.sleepPlayerDownloadError ?? model.feedbackMessage
+    }
+
+    private var retryableFailedAsset: CatalogAudioAsset? {
+        if let active = model.selectedCatalogAsset,
+           active.delivery == .downloadable,
+           model.sleepTrackCacheState(for: active, networkAvailable: networkAvailable) == .downloadFailed
+        {
+            return active
+        }
+        return model.sleepPlayerTracks.first { asset in
+            asset.delivery == .downloadable &&
+                model.sleepTrackCacheState(for: asset, networkAvailable: networkAvailable) == .downloadFailed
+        }
+    }
+
+    private var isActiveTrackDownloaded: Bool {
+        if let selected = model.selectedCatalogAsset {
+            return model.isSleepTrackDownloaded(selected)
+        }
+        if let defaultAsset = model.sleepPlayerTracks.first(where: { isCurrentTrack(id: $0.id) }) {
+            return model.isSleepTrackDownloaded(defaultAsset)
+        }
+        return true
+    }
+
     private var isPlaying: Bool {
         switch model.playbackState {
         case .playing("quick-unwind"), .playing("slow-unwind"):
@@ -670,7 +615,9 @@ struct AudioPlayerView: View {
                 model.settings?.defaultSleepSupport == .longSleepAid ? "slow-unwind" : "quick-unwind"
             }
 
-            if let asset = CatalogAudioManifest.bundled.assets.first(where: { $0.id == preferredTrackID }) {
+            if let asset = model.sleepPlayerTracks.first(where: { $0.id == preferredTrackID })
+                ?? CatalogAudioManifest.bundled.assets.first(where: { $0.id == preferredTrackID })
+            {
                 model.selectCatalogAsset(asset)
             }
         }
@@ -690,7 +637,9 @@ struct AudioPlayerView: View {
                 let preferredTrackID = model.settings?.defaultSleepSupport == .longSleepAid
                     ? "slow-unwind"
                     : "quick-unwind"
-                if let asset = CatalogAudioManifest.bundled.assets.first(where: { $0.id == preferredTrackID }) {
+                if let asset = model.sleepPlayerTracks.first(where: { $0.id == preferredTrackID })
+                    ?? CatalogAudioManifest.bundled.assets.first(where: { $0.id == preferredTrackID })
+                {
                     model.playCatalogAsset(asset)
                 }
             }
@@ -720,19 +669,5 @@ struct AudioPlayerView: View {
             }
         }
         return false
-    }
-
-    private func formatTime(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds)
-        let mins = total / 60
-        let secs = total % 60
-        return String(format: "%02d:%02d", mins, secs)
-    }
-
-    private func formatTimer(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds)
-        let mins = total / 60
-        let secs = total % 60
-        return String(format: "%d:%02d", mins, secs)
     }
 }

@@ -392,7 +392,7 @@ private struct FeatureIntroductionBackdrop: View {
     }
 }
 
-private struct FeatureIntroductionConstellation: Shape {
+private nonisolated struct FeatureIntroductionConstellation: Shape {
     func path(in rect: CGRect) -> Path {
         let xScale = rect.width / 430
         let yScale = rect.height / 932

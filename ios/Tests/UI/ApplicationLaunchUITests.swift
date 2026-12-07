@@ -292,7 +292,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         XCTAssertTrue(activeSleepSession.waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["sleepSession.episode"].exists)
         XCTAssertTrue(app.buttons["sleepSession.minimize"].exists)
-        XCTAssertTrue(app.buttons["sleepSession.end"].waitForExistence(timeout: 3))
+        ensureEndSessionButtonVisible(in: app, sleepSession: activeSleepSession)
         capture("15a-sleep-session", app: app)
         activeSleepSession.swipeDown()
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
@@ -302,7 +302,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
         app.buttons["sleepSession.start"].tap()
         XCTAssertTrue(activeSleepSession.waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons["sleepSession.end"].waitForExistence(timeout: 3))
+        ensureEndSessionButtonVisible(in: app, sleepSession: activeSleepSession)
         app.buttons["sleepSession.end"].tap()
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["home.manualEpisode"].exists)
@@ -314,7 +314,6 @@ final class ApplicationLaunchUITests: XCTestCase {
         XCTAssertTrue(meTab.waitForExistence(timeout: 8))
         makeHittable(meTab, in: app)
         meTab.tap()
-
         let isEntitled = ProcessInfo.processInfo.environment["SPC_UI_TEST_PREMIUM_ACTIVE"] == "1"
         if isEntitled {
             let manageButton = app.buttons["me.manageSubscription"]
@@ -351,11 +350,11 @@ final class ApplicationLaunchUITests: XCTestCase {
         app.terminate()
 
         captureRoute(
-            "grounding",
-            name: "13-grounding",
+            "audio-player",
+            name: "13-audio-player",
             namespace: namespace,
             userID: userID,
-            expected: { $0.navigationBars["Grounding"] }
+            expected: { $0.staticTexts["Sleep Player"] }
         )
 
         captureRoute(
@@ -605,6 +604,125 @@ final class ApplicationLaunchUITests: XCTestCase {
         XCTAssertFalse(app.buttons["paywall.dismiss"].exists)
 
         app.terminate()
+    }
+
+    @MainActor
+    func testSleepSessionEpisodeButtonStartsAndTogglesSecondSleepAudio() {
+        let app = authenticatedApplication()
+        app.launch()
+
+        let weekly = app.buttons["Weekly"]
+        XCTAssertTrue(weekly.waitForExistence(timeout: 8))
+        weekly.tap()
+        let scared = app.buttons["I lie awake scared for a while"]
+        XCTAssertTrue(scared.waitForExistence(timeout: 8))
+        scared.tap()
+        let alone = app.buttons["No – I go through this alone"]
+        XCTAssertTrue(alone.waitForExistence(timeout: 8))
+        alone.tap()
+
+        XCTAssertTrue(app.buttons["comfortVoice.skip"].waitForExistence(timeout: 8))
+        app.buttons["comfortVoice.skip"].tap()
+
+        let continueBtn = app.buttons["Continue to comfort audio"]
+        XCTAssertTrue(continueBtn.waitForExistence(timeout: 8))
+        continueBtn.tap()
+
+        let saveSchedule = app.buttons["schedule.save"]
+        XCTAssertTrue(saveSchedule.waitForExistence(timeout: 8))
+        makeHittable(saveSchedule, in: app)
+        saveSchedule.tap()
+        acceptNotificationPermissionIfNeeded()
+
+        XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 12))
+        app.buttons["sleepSession.start"].tap()
+
+        let episodeBtn = app.buttons["sleepSession.episode"]
+        XCTAssertTrue(episodeBtn.waitForExistence(timeout: 8))
+        XCTAssertEqual(episodeBtn.label, "I just had an episode")
+
+        episodeBtn.tap()
+        XCTAssertTrue(
+            app.buttons["Pause grounding audio"].waitForExistence(timeout: 5),
+            "Expected 'I just had an episode' to start Second Sleep audio"
+        )
+
+        episodeBtn.tap()
+        XCTAssertTrue(
+            app.buttons["Resume grounding audio"].waitForExistence(timeout: 5),
+            "Expected tapping pause to transition to 'Resume grounding audio'"
+        )
+
+        episodeBtn.tap()
+        XCTAssertTrue(
+            app.buttons["Pause grounding audio"].waitForExistence(timeout: 5),
+            "Expected tapping resume to transition back to 'Pause grounding audio'"
+        )
+    }
+
+    @MainActor
+    func testSleepPlayerRendersScrubberTransportTrackPillsAndTimer() {
+        let namespace = UUID().uuidString
+        let userID = UUID().uuidString
+        var app = authenticatedApplication(namespace: namespace, userID: userID)
+        app.launch()
+
+        let weekly = app.buttons["Weekly"]
+        XCTAssertTrue(weekly.waitForExistence(timeout: 8))
+        weekly.tap()
+        let scared = app.buttons["I lie awake scared for a while"]
+        XCTAssertTrue(scared.waitForExistence(timeout: 8))
+        scared.tap()
+        let alone = app.buttons["No – I go through this alone"]
+        XCTAssertTrue(alone.waitForExistence(timeout: 8))
+        alone.tap()
+
+        XCTAssertTrue(app.buttons["comfortVoice.skip"].waitForExistence(timeout: 8))
+        app.buttons["comfortVoice.skip"].tap()
+
+        let continueBtn = app.buttons["Continue to comfort audio"]
+        XCTAssertTrue(continueBtn.waitForExistence(timeout: 8))
+        continueBtn.tap()
+
+        let saveSchedule = app.buttons["schedule.save"]
+        XCTAssertTrue(saveSchedule.waitForExistence(timeout: 8))
+        makeHittable(saveSchedule, in: app)
+        saveSchedule.tap()
+        acceptNotificationPermissionIfNeeded()
+
+        XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 12))
+        app.terminate()
+
+        app = authenticatedApplication(
+            namespace: namespace,
+            userID: userID,
+            showcaseRoute: "audio-player"
+        )
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["Sleep Player"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["audioPlayer.track.quick-unwind"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["audioPlayer.track.slow-unwind"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["audioPlayer.scrubber"].exists, app.debugDescription)
+        XCTAssertTrue(app.buttons["audioPlayer.rewind"].exists)
+        XCTAssertTrue(app.buttons["audioPlayer.playPause"].exists)
+        XCTAssertTrue(app.buttons["audioPlayer.fastForward"].exists)
+        XCTAssertTrue(app.buttons["audioPlayer.sleepTimer"].exists)
+    }
+
+    @MainActor
+    private func ensureEndSessionButtonVisible(
+        in app: XCUIApplication,
+        sleepSession: XCUIElement
+    ) {
+        let endButton = app.buttons["sleepSession.end"]
+        // Always tap the background first so SleepSessionView resets its 6s auto-hide timer
+        // even if the button was about to fade out when checked.
+        sleepSession.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.15)).tap()
+        if !endButton.waitForExistence(timeout: 3) {
+            sleepSession.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.15)).tap()
+        }
+        XCTAssertTrue(endButton.waitForExistence(timeout: 5))
     }
 
     @MainActor

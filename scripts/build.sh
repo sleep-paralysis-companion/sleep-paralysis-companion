@@ -10,7 +10,6 @@ xcodebuild \
   -configuration Development \
   -destination "$SIMULATOR_DESTINATION" \
   -derivedDataPath "$REPOSITORY_ROOT/ios/.generated/DerivedData" \
-  CODE_SIGNING_ALLOWED=NO \
   GCC_TREAT_WARNINGS_AS_ERRORS=YES \
   clean build
 

@@ -9,10 +9,22 @@ final class OAuthSessionServiceMigrationTests: XCTestCase {
         uuid: (0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x42, 0x22, 0x82, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22)
     )
 
-    private func makeClient() -> SupabaseClient {
-        SupabaseClient(
+    private func makeClient(
+        storage: (any AuthLocalStorage)? = nil,
+        storageKey: String? = nil
+    ) -> SupabaseClient {
+        let authOptions = if let storage {
+            SupabaseClientOptions.AuthOptions(
+                storage: storage,
+                storageKey: storageKey
+            )
+        } else {
+            SupabaseClientOptions.AuthOptions()
+        }
+        return SupabaseClient(
             supabaseURL: URL(string: "https://example.supabase.co")!,
-            supabaseKey: "test-anon-key"
+            supabaseKey: "test-anon-key",
+            options: SupabaseClientOptions(auth: authOptions)
         )
     }
 
@@ -188,5 +200,118 @@ final class OAuthSessionServiceMigrationTests: XCTestCase {
         XCTAssertNil(try store.readLegacyMaterial())
         XCTAssertNil(try store.readIdentity())
         XCTAssertTrue(logger.events.contains(.restorePurgedOnRejection))
+    }
+
+    func testStaleIdentityUsesFreshSDKSessionWithoutNetworkRefreshAndUpdatesIdentity() async throws {
+        let store = KeychainSessionStore(keychain: LockedKeychain())
+        try store.writeIdentity(AuthenticationIdentityRecord(
+            userID: testUserID,
+            provider: .apple,
+            expiresAt: fixedNow.addingTimeInterval(-100)
+        ))
+
+        let sdkExpiry = fixedNow.addingTimeInterval(3600)
+        let freshSDKSession = try makeSyntheticSession(
+            userID: testUserID,
+            accessToken: "sdk-fresh-access",
+            refreshToken: "sdk-fresh-refresh",
+            expiresAt: sdkExpiry.timeIntervalSince1970
+        )
+        let storageKey = "test.sdk.session.\(UUID().uuidString)"
+        let authStorage = SupabaseKeychainLocalStorage(
+            keychain: LockedKeychain(),
+            service: "test.sdk.storage.\(UUID().uuidString)"
+        )
+        try authStorage.store(key: storageKey, value: JSONEncoder().encode(freshSDKSession))
+
+        let refresher = ScriptedSupabaseAuthRefresher(behavior: .failure(URLError(.notConnectedToInternet)))
+        let service = SupabaseOAuthSessionService(
+            client: makeClient(storage: authStorage, storageKey: storageKey),
+            sessionStore: store,
+            authRefresher: refresher,
+            clock: FixedClock(value: fixedNow)
+        )
+
+        let result = try await service.restore()
+        XCTAssertEqual(refresher.refreshCallCount, 0)
+        guard case let .fresh(material)? = result else {
+            return XCTFail("Expected .fresh result, got \(String(describing: result))")
+        }
+        XCTAssertEqual(material.userID, testUserID)
+        XCTAssertEqual(material.accessToken, "sdk-fresh-access")
+        XCTAssertEqual(material.refreshToken, "sdk-fresh-refresh")
+        XCTAssertEqual(
+            try store.readIdentity()?.expiresAt.timeIntervalSince1970,
+            Double(Int(sdkExpiry.timeIntervalSince1970))
+        )
+    }
+
+    func testConcurrentSDKRefreshRescuesDefinitiveRejectionWithoutPurgingKeychain() async throws {
+        let store = KeychainSessionStore(keychain: LockedKeychain())
+        try store.writeIdentity(AuthenticationIdentityRecord(
+            userID: testUserID,
+            provider: .google,
+            expiresAt: fixedNow.addingTimeInterval(-100)
+        ))
+
+        let staleSDKSession = try makeSyntheticSession(
+            userID: testUserID,
+            accessToken: "old-access",
+            refreshToken: "old-refresh",
+            expiresAt: fixedNow.addingTimeInterval(-100).timeIntervalSince1970
+        )
+        let concurrentExpiry = fixedNow.addingTimeInterval(3600)
+        let concurrentFreshSDKSession = try makeSyntheticSession(
+            userID: testUserID,
+            accessToken: "concurrent-access",
+            refreshToken: "concurrent-refresh",
+            expiresAt: concurrentExpiry.timeIntervalSince1970
+        )
+        let storageKey = "test.sdk.session.\(UUID().uuidString)"
+        let authStorage = SupabaseKeychainLocalStorage(
+            keychain: LockedKeychain(),
+            service: "test.sdk.storage.\(UUID().uuidString)"
+        )
+        try authStorage.store(key: storageKey, value: JSONEncoder().encode(staleSDKSession))
+
+        let refresher = ConcurrentStorageUpdatingRefresher {
+            try authStorage.store(key: storageKey, value: JSONEncoder().encode(concurrentFreshSDKSession))
+            throw NSError(
+                domain: "AuthError",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "invalid_grant: Refresh Token Not Found"]
+            )
+        }
+        let service = SupabaseOAuthSessionService(
+            client: makeClient(storage: authStorage, storageKey: storageKey),
+            sessionStore: store,
+            authRefresher: refresher,
+            clock: FixedClock(value: fixedNow)
+        )
+
+        let result = try await service.restore()
+        guard case let .refreshed(material)? = result else {
+            return XCTFail("Expected .refreshed result, got \(String(describing: result))")
+        }
+        XCTAssertEqual(material.userID, testUserID)
+        XCTAssertEqual(material.provider, .google)
+        XCTAssertEqual(material.accessToken, "concurrent-access")
+        XCTAssertEqual(material.refreshToken, "concurrent-refresh")
+        XCTAssertEqual(
+            try store.readIdentity()?.expiresAt.timeIntervalSince1970,
+            Double(Int(concurrentExpiry.timeIntervalSince1970))
+        )
+    }
+}
+
+private final class ConcurrentStorageUpdatingRefresher: SupabaseAuthRefreshing, @unchecked Sendable {
+    private let action: @Sendable () throws -> Session
+
+    init(action: @escaping @Sendable () throws -> Session) {
+        self.action = action
+    }
+
+    func refreshSession(refreshToken _: String?) async throws -> Session {
+        try action()
     }
 }

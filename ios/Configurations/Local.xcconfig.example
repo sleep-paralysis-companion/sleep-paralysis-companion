@@ -23,3 +23,7 @@ SPC_SUPABASE_PUBLISHABLE_KEY = sb_publishable_replace_with_project_key
 
 // Must exactly match an approved Supabase Auth redirect allow-list entry (spc:/$()/auth/callback).
 SPC_OAUTH_REDIRECT_URL = spc:/$()/auth/callback
+
+// PostHog Project Token (starts with phc_) and ingest host for product analytics. Leave SPC_POSTHOG_API_KEY empty to use NoOpUsageAnalyticsRecorder.
+SPC_POSTHOG_API_KEY =
+SPC_POSTHOG_HOST = https:/$()/us.i.posthog.com

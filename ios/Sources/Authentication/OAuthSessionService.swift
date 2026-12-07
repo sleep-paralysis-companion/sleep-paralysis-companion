@@ -1,6 +1,7 @@
 import AuthenticationServices
 import Foundation
 import Supabase
+import Synchronization
 
 /// # OAuth Session Service (Stack B — Production Web OAuth & Session Lifecycle)
 ///
@@ -177,6 +178,7 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
     private let oauthAuthenticator: any SupabaseOAuthAuthenticating
     private let logger: any PrivacySafeLogging
     private let clock: any Phase1BClock
+    private let authStateObservation = TaskCancellationBox()
 
     init(
         client: SupabaseClient,
@@ -196,6 +198,15 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
         )
         self.logger = logger ?? NoOpPrivacySafeLogger()
         self.clock = clock ?? SystemPhase1BClock()
+        authStateObservation.store(
+            Task { [weak self, client] in
+                for await (event, session) in client.auth.authStateChanges {
+                    guard !Task.isCancelled else { break }
+                    guard event == .tokenRefreshed, let session else { continue }
+                    await self?.syncRefreshedSessionExpiry(session)
+                }
+            }
+        )
     }
 
     func restore() async throws -> SessionRestoreResult? {
@@ -212,11 +223,10 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
         _ stored: AuthenticationIdentityRecord
     ) async throws -> SessionRestoreResult {
         let now = clock.now()
+        let sdkSession = currentSDKSession()
         if stored.expiresAt > now.addingTimeInterval(60) {
-            let sdkSession = await currentSDKSession()
             if let sdkSession, sdkSession.user.id == stored.userID {
-                let material = Self.material(from: sdkSession, provider: stored.provider)
-                return .fresh(material)
+                return .fresh(Self.material(from: sdkSession, provider: stored.provider))
             }
             let fallback = AuthenticationSessionMaterial(
                 userID: stored.userID,
@@ -228,32 +238,19 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
             return .fresh(fallback)
         }
 
-        let sdkSession = await currentSDKSession()
+        if let material = freshMaterialFromSDKSession(sdkSession, for: stored, now: now) {
+            return .fresh(material)
+        }
+
         let session: Session
         do {
             session = try await fetchRefreshedSession(refreshToken: sdkSession?.refreshToken)
         } catch {
-            let classification = Self.classifyRefreshError(error)
-            switch classification {
-            case .network, .unclassified:
-                if let sdkSession {
-                    let material = Self.material(from: sdkSession, provider: stored.provider)
-                    return .preservedOffline(material, classification: classification)
-                }
-                let fallback = AuthenticationSessionMaterial(
-                    userID: stored.userID,
-                    provider: stored.provider,
-                    accessToken: "",
-                    refreshToken: "",
-                    expiresAt: stored.expiresAt
-                )
-                return .preservedOffline(fallback, classification: classification)
-            case .definitiveRejection:
-                try? sessionStore.delete()
-                try? await client.auth.signOut()
-                logger.record(.restorePurgedOnRejection, category: .authentication)
-                throw AuthenticationError.expired
-            }
+            return try await handleStoredIdentityRefreshError(
+                error,
+                stored: stored,
+                previousSDKSession: sdkSession
+            )
         }
 
         guard session.user.id == stored.userID else {
@@ -274,6 +271,63 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
         } catch {
             let material = Self.material(from: session, provider: stored.provider)
             return .preservedOffline(material, classification: .unclassified)
+        }
+    }
+
+    private func freshMaterialFromSDKSession(
+        _ sdkSession: Session?,
+        for stored: AuthenticationIdentityRecord,
+        now: Date
+    ) -> AuthenticationSessionMaterial? {
+        guard let sdkSession, sdkSession.user.id == stored.userID else {
+            return nil
+        }
+        let sdkExpiry = Date(timeIntervalSince1970: TimeInterval(sdkSession.expiresAt))
+        guard sdkExpiry > now.addingTimeInterval(60) else {
+            return nil
+        }
+        let updatedIdentity = AuthenticationIdentityRecord(
+            userID: stored.userID,
+            provider: stored.provider,
+            expiresAt: sdkExpiry
+        )
+        try? sessionStore.writeIdentity(updatedIdentity)
+        return Self.material(from: sdkSession, provider: stored.provider)
+    }
+
+    private func handleStoredIdentityRefreshError(
+        _ error: any Error,
+        stored: AuthenticationIdentityRecord,
+        previousSDKSession: Session?
+    ) async throws -> SessionRestoreResult {
+        let classification = Self.classifyRefreshError(error)
+        switch classification {
+        case .network, .unclassified:
+            if let previousSDKSession, previousSDKSession.user.id == stored.userID {
+                return .preservedOffline(
+                    Self.material(from: previousSDKSession, provider: stored.provider),
+                    classification: classification
+                )
+            }
+            let fallback = AuthenticationSessionMaterial(
+                userID: stored.userID,
+                provider: stored.provider,
+                accessToken: "",
+                refreshToken: "",
+                expiresAt: stored.expiresAt
+            )
+            return .preservedOffline(fallback, classification: classification)
+        case .definitiveRejection:
+            if let latestSDKSession = currentSDKSession(),
+               latestSDKSession.refreshToken != previousSDKSession?.refreshToken,
+               let material = freshMaterialFromSDKSession(latestSDKSession, for: stored, now: clock.now())
+            {
+                return .refreshed(material)
+            }
+            try? sessionStore.delete()
+            try? await client.auth.signOut()
+            logger.record(.restorePurgedOnRejection, category: .authentication)
+            throw AuthenticationError.expired
         }
     }
 
@@ -589,8 +643,22 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
         }
     }
 
-    private func currentSDKSession() async -> Session? {
-        try? await client.auth.session
+    private nonisolated func currentSDKSession() -> Session? {
+        client.auth.currentSession
+    }
+
+    private func syncRefreshedSessionExpiry(_ session: Session) {
+        guard let stored = try? sessionStore.readIdentity(),
+              stored.userID == session.user.id
+        else {
+            return
+        }
+        let updated = AuthenticationIdentityRecord(
+            userID: stored.userID,
+            provider: stored.provider,
+            expiresAt: Date(timeIntervalSince1970: TimeInterval(session.expiresAt))
+        )
+        try? sessionStore.writeIdentity(updated)
     }
 
     private func authenticate(
@@ -611,5 +679,21 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
             refreshToken: session.refreshToken,
             expiresAt: Date(timeIntervalSince1970: TimeInterval(session.expiresAt))
         )
+    }
+}
+
+private final nonisolated class TaskCancellationBox: Sendable {
+    private let task = Mutex<Task<Void, Never>?>(nil)
+
+    func store(_ task: Task<Void, Never>) {
+        self.task.withLock {
+            $0 = task
+        }
+    }
+
+    deinit {
+        task.withLock {
+            $0?.cancel()
+        }
     }
 }

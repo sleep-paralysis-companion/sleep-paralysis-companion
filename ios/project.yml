@@ -45,7 +45,11 @@ settings:
     CLANG_WARN_UNREACHABLE_CODE: YES
     CLANG_WARN__DUPLICATE_METHOD_MATCH: YES
     CODE_SIGNING_ALLOWED: NO
+    "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
+    "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
     CODE_SIGNING_REQUIRED: NO
+    "CODE_SIGNING_REQUIRED[sdk=iphonesimulator*]": YES
+    "ENTITLEMENTS_REQUIRED[sdk=iphonesimulator*]": YES
     COPY_PHASE_STRIP: NO
     CURRENT_PROJECT_VERSION: 1
     DEAD_CODE_STRIPPING: YES
@@ -60,7 +64,7 @@ settings:
     GCC_WARN_UNUSED_FUNCTION: YES
     GCC_WARN_UNUSED_VARIABLE: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
-    MARKETING_VERSION: 1.0.0
+    MARKETING_VERSION: 1.0.1
     ONLY_ACTIVE_ARCH: YES
     SDKROOT: iphoneos
     STRING_CATALOG_GENERATE_SYMBOLS: YES
@@ -81,6 +85,9 @@ packages:
   Supabase:
     url: https://github.com/supabase/supabase-swift.git
     exactVersion: 2.53.0
+  PostHog:
+    url: https://github.com/PostHog/posthog-ios.git
+    exactVersion: 4.1.1
 
 targets:
   SleepParalysisCompanion:
@@ -92,12 +99,15 @@ targets:
         buildPhase: resources
         excludes:
           - Info.plist
+          - "Provided audio/**"
       - path: Configuration/Products.storekit
         buildPhase: resources
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: Resources/SleepParalysisCompanion.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": ""
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
         INFOPLIST_FILE: Resources/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: "$(SPC_BUNDLE_IDENTIFIER)"
         PRODUCT_MODULE_NAME: SleepParalysisCompanion
@@ -114,6 +124,8 @@ targets:
         product: GRDB
       - package: Supabase
         product: Supabase
+      - package: PostHog
+        product: PostHog
       - target: SPCWidgetExtension
     preBuildScripts: []
 
@@ -130,8 +142,12 @@ targets:
       base:
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_ENTITLEMENTS: Widget/SPCWidgetExtension.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": ""
         CODE_SIGNING_ALLOWED: NO
+        "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
         CODE_SIGNING_REQUIRED: NO
+        "CODE_SIGNING_REQUIRED[sdk=iphonesimulator*]": YES
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Widget/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: "$(SPC_BUNDLE_IDENTIFIER).widget"
