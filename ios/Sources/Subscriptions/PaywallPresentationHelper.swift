@@ -156,10 +156,9 @@ nonisolated enum PaywallPresentationHelper {
         entitlement: SubscriptionEntitlementStatus,
         loadState: PaywallProductLoadState,
         hasSelectedProduct: Bool,
-        isPurchasing: Bool,
-        isRestoring: Bool
+        isTransactionInProgress: Bool
     ) -> Bool {
-        if isPurchasing || isRestoring {
+        if isTransactionInProgress {
             return true
         }
         if loadState != .loaded || !hasSelectedProduct {
@@ -190,9 +189,12 @@ nonisolated enum PaywallPresentationHelper {
             let period = tier == .annual ? "year" : "month"
             let priceSegment = displayPrice.map { "\($0)/\(period)" } ?? "the selected plan price"
             if isEligibleForIntroOffer, !entitlement.isActive {
-                return "After the 3-day free trial, your Apple ID will be charged \(priceSegment). Subscriptions auto-renew unless canceled in Apple ID Settings at least 24 hours before the trial or current period ends."
+                return "After the 3-day free trial, your Apple ID will be charged \(priceSegment). " +
+                    "Subscriptions auto-renew unless canceled in Apple ID Settings at least 24 hours " +
+                    "before the trial or current period ends."
             }
-            return "Billed at \(priceSegment) to your Apple ID. Subscriptions auto-renew unless canceled in Apple ID Settings at least 24 hours before the current period ends."
+            return "Billed at \(priceSegment) to your Apple ID. Subscriptions auto-renew unless " +
+                "canceled in Apple ID Settings at least 24 hours before the current period ends."
         }
     }
 }

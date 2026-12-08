@@ -11,7 +11,8 @@ struct DataPrivacyView: View {
             List {
                 Section("Local protection") {
                     Label(
-                        "Questionnaire, history, schedule, and clip metadata use protected account-bound local storage.",
+                        "Questionnaire, history, schedule, and clip metadata use protected " +
+                            "account-bound local storage.",
                         systemImage: "lock.shield"
                     )
                     .foregroundStyle(.white)

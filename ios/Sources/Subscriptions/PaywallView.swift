@@ -443,13 +443,8 @@ struct PaywallView: View {
         VStack(spacing: 10) {
             if let pendingMessage = model.purchasePendingMessage {
                 statusBanner(
-                    symbol: "clock.badge.checkmark",
-                    symbolColor: HomeScreenPalette.iconTint,
                     text: pendingMessage,
-                    background: HomeScreenPalette.iconBackground,
-                    border: HomeScreenPalette.blueBorder,
-                    dismissLabel: "Dismiss pending status",
-                    identifier: "paywall.pendingMessage"
+                    style: .pending
                 ) {
                     model.purchasePendingMessage = nil
                 }
@@ -457,13 +452,8 @@ struct PaywallView: View {
 
             if let errorMessage = model.purchaseErrorMessage {
                 statusBanner(
-                    symbol: "exclamationmark.triangle.fill",
-                    symbolColor: .red,
                     text: errorMessage,
-                    background: Color.red.opacity(0.18),
-                    border: Color.red.opacity(0.45),
-                    dismissLabel: "Dismiss error",
-                    identifier: "paywall.errorMessage"
+                    style: .error
                 ) {
                     model.purchaseErrorMessage = nil
                 }
@@ -568,19 +558,41 @@ struct PaywallView: View {
         .accessibilityIdentifier("paywall.purchase")
     }
 
+    private struct StatusBannerStyle {
+        let symbol: String
+        let symbolColor: Color
+        let background: Color
+        let border: Color
+        let dismissLabel: String
+        let identifier: String
+
+        static let pending = Self(
+            symbol: "clock.badge.checkmark",
+            symbolColor: HomeScreenPalette.iconTint,
+            background: HomeScreenPalette.iconBackground,
+            border: HomeScreenPalette.blueBorder,
+            dismissLabel: "Dismiss pending status",
+            identifier: "paywall.pendingMessage"
+        )
+
+        static let error = Self(
+            symbol: "exclamationmark.triangle.fill",
+            symbolColor: .red,
+            background: Color.red.opacity(0.18),
+            border: Color.red.opacity(0.45),
+            dismissLabel: "Dismiss error",
+            identifier: "paywall.errorMessage"
+        )
+    }
+
     private func statusBanner(
-        symbol: String,
-        symbolColor: Color,
         text: String,
-        background: Color,
-        border: Color,
-        dismissLabel: String,
-        identifier: String,
+        style: StatusBannerStyle,
         onDismiss: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: symbol)
-                .foregroundStyle(symbolColor)
+            Image(systemName: style.symbol)
+                .foregroundStyle(style.symbolColor)
             Text(text)
                 .font(AppTypographyRole.footnote)
                 .foregroundStyle(.white)
@@ -591,16 +603,16 @@ struct PaywallView: View {
                     .foregroundStyle(HomeScreenPalette.textSecondary)
             }
             .frame(minWidth: 32, minHeight: 32)
-            .accessibilityLabel(dismissLabel)
+            .accessibilityLabel(style.dismissLabel)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(background, in: RoundedRectangle(cornerRadius: 12))
+        .background(style.background, in: RoundedRectangle(cornerRadius: 12))
         .overlay {
             RoundedRectangle(cornerRadius: 12)
-                .stroke(border, lineWidth: 1)
+                .stroke(style.border, lineWidth: 1)
         }
-        .accessibilityIdentifier(identifier)
+        .accessibilityIdentifier(style.identifier)
     }
 
     // MARK: - Computed Helpers
@@ -638,8 +650,7 @@ struct PaywallView: View {
             entitlement: model.subscriptionEntitlement,
             loadState: productLoadState,
             hasSelectedProduct: productsByTier[selectedTier] != nil,
-            isPurchasing: model.isPurchasing,
-            isRestoring: model.isRestoring
+            isTransactionInProgress: model.isPurchasing || model.isRestoring
         )
     }
 

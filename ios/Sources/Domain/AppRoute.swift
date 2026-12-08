@@ -127,19 +127,29 @@ nonisolated struct RouteRestorationCodec: Sendable {
 }
 
 nonisolated struct DeepLinkResolver: Sendable {
+    private static let hostRoutes: [String: AppRoute] = [
+        "audio": .audioLibrary,
+        "player": .audioPlayer,
+        "audio-player": .audioPlayer,
+        "catalog": .curatedAudioLibrary,
+        "curated-audio": .curatedAudioLibrary,
+        "schedule": .alarmHistory,
+        "schedules": .alarmHistory,
+        "alarm-history": .alarmHistory,
+        "checkin": .morningCheckIn,
+        "history": .checkInHistory,
+        "checkin-history": .checkInHistory,
+        "privacy": .dataPrivacy,
+        "help": .helpLegal,
+        "account": .account,
+    ]
+
     func route(for url: URL) -> AppRoute? {
-        guard url.scheme?.lowercased() == "spc" else { return nil }
-        return switch url.host?.lowercased() {
-        case "audio": .audioLibrary
-        case "player", "audio-player": .audioPlayer
-        case "catalog", "curated-audio": .curatedAudioLibrary
-        case "schedule", "schedules", "alarm-history": .alarmHistory
-        case "checkin": .morningCheckIn
-        case "history", "checkin-history": .checkInHistory
-        case "privacy": .dataPrivacy
-        case "help": .helpLegal
-        case "account": .account
-        default: nil
+        guard url.scheme?.lowercased() == "spc",
+              let host = url.host?.lowercased()
+        else {
+            return nil
         }
+        return Self.hostRoutes[host]
     }
 }

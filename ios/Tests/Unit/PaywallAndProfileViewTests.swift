@@ -365,8 +365,7 @@ final class PaywallAndProfileViewTests: XCTestCase {
                 entitlement: activeAnnual,
                 loadState: .loaded,
                 hasSelectedProduct: true,
-                isPurchasing: false,
-                isRestoring: false
+                isTransactionInProgress: false
             )
         )
         XCTAssertFalse(
@@ -375,8 +374,7 @@ final class PaywallAndProfileViewTests: XCTestCase {
                 entitlement: activeAnnual,
                 loadState: .loaded,
                 hasSelectedProduct: true,
-                isPurchasing: false,
-                isRestoring: false
+                isTransactionInProgress: false
             )
         )
 
@@ -395,8 +393,7 @@ final class PaywallAndProfileViewTests: XCTestCase {
                 entitlement: lifetimeEntitlement,
                 loadState: .loaded,
                 hasSelectedProduct: true,
-                isPurchasing: false,
-                isRestoring: false
+                isTransactionInProgress: false
             )
         )
 
@@ -406,8 +403,7 @@ final class PaywallAndProfileViewTests: XCTestCase {
                 entitlement: .inactive,
                 loadState: .loading,
                 hasSelectedProduct: false,
-                isPurchasing: false,
-                isRestoring: false
+                isTransactionInProgress: false
             )
         )
         XCTAssertTrue(
@@ -416,8 +412,7 @@ final class PaywallAndProfileViewTests: XCTestCase {
                 entitlement: .inactive,
                 loadState: .failed("Offline"),
                 hasSelectedProduct: false,
-                isPurchasing: false,
-                isRestoring: false
+                isTransactionInProgress: false
             )
         )
     }

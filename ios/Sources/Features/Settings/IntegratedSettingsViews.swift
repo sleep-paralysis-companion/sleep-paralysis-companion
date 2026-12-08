@@ -102,8 +102,9 @@ struct AccessibilitySettingsView: View {
 
                 Section {
                     Text(
-                        "Sleep Paralysis Companion follows iOS Dynamic Type, VoiceOver labels, Reduce Motion, contrast, " +
-                            "and safe-area behavior. Change these settings in the iOS Settings app."
+                        "Sleep Paralysis Companion follows iOS Dynamic Type, VoiceOver labels, " +
+                            "Reduce Motion, contrast, and safe-area behavior. Change these settings " +
+                            "in the iOS Settings app."
                     )
                     .foregroundStyle(HomeScreenPalette.textSecondary)
                 }
