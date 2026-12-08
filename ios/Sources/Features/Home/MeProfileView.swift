@@ -421,12 +421,6 @@ struct MeProfileView: View {
                         .font(AppTypographyRole.caption)
                         .foregroundStyle(HomeScreenPalette.textSecondary)
                 }
-
-                Spacer()
-
-                Text("FOUNDER")
-                    .font(AppTypographyRole.label)
-                    .foregroundStyle(HomeScreenPalette.accent)
             }
 
             Text(
