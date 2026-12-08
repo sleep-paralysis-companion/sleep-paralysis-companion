@@ -523,7 +523,7 @@ struct PaywallView: View {
         .padding(.bottom, 10)
         .frame(maxWidth: 680)
         .frame(maxWidth: .infinity)
-        .background(HomeScreenPalette.backgroundBottom.opacity(0.95))
+        .background(HomeScreenPalette.backgroundBottom.ignoresSafeArea(edges: .bottom))
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(HomeScreenPalette.cardBorder.opacity(0.7))

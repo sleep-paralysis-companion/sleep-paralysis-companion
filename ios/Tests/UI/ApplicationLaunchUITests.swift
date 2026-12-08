@@ -172,6 +172,7 @@ final class ApplicationLaunchUITests: XCTestCase {
     func testVisualShowcaseJourney() {
         let namespace = UUID().uuidString
         let userID = UUID().uuidString
+        let isEntitled = ProcessInfo.processInfo.environment["SPC_UI_TEST_PREMIUM_ACTIVE"] == "1"
         var app = freshApplication()
         app.launch()
 
@@ -232,7 +233,10 @@ final class ApplicationLaunchUITests: XCTestCase {
         makeHittable(saveSchedule, in: app)
         saveSchedule.tap()
         acceptNotificationPermissionIfNeeded()
-        dismissPaywallIfPresent(in: app)
+        if app.buttons["paywall.dismiss"].waitForExistence(timeout: 6) {
+            capture("11a-onboarding-paywall", app: app)
+            app.buttons["paywall.dismiss"].tap()
+        }
 
         XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 12))
         capture("12-home", app: app)
@@ -246,21 +250,26 @@ final class ApplicationLaunchUITests: XCTestCase {
 
         let checkInAction = app.buttons["home.morningCheckIn"]
         makeHittable(checkInAction, in: app)
-        checkInAction.tap()
-
-        XCTAssertTrue(
-            app.otherElements["morningCheckIn.flow"].waitForExistence(timeout: 8)
-        )
-        capture("14-morning-check-in", app: app)
-        app.buttons["No, I did not have an episode"].tap()
-        let noSleepHelp = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS %@", "Didn't use it")
-        ).firstMatch
-        XCTAssertTrue(noSleepHelp.waitForExistence(timeout: 8))
-        noSleepHelp.tap()
-        let returnHome = app.buttons["Return To Home"]
-        XCTAssertTrue(returnHome.waitForExistence(timeout: 8))
-        returnHome.tap()
+        capture("12b-home-gated-cards", app: app)
+        if isEntitled {
+            checkInAction.tap()
+            XCTAssertTrue(
+                app.otherElements["morningCheckIn.flow"].waitForExistence(timeout: 8)
+            )
+            capture("14-morning-check-in", app: app)
+            app.buttons["No, I did not have an episode"].tap()
+            let noSleepHelp = app.buttons.matching(
+                NSPredicate(format: "label CONTAINS %@", "Didn't use it")
+            ).firstMatch
+            XCTAssertTrue(noSleepHelp.waitForExistence(timeout: 8))
+            noSleepHelp.tap()
+            let returnHome = app.buttons["Return To Home"]
+            XCTAssertTrue(returnHome.waitForExistence(timeout: 8))
+            returnHome.tap()
+        } else {
+            checkInAction.tap()
+            dismissPaywallIfPresent(in: app)
+        }
 
         XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 8))
         let sleepTab = app.buttons["Sleep"]
@@ -315,7 +324,6 @@ final class ApplicationLaunchUITests: XCTestCase {
         XCTAssertTrue(meTab.waitForExistence(timeout: 8))
         makeHittable(meTab, in: app)
         meTab.tap()
-        let isEntitled = ProcessInfo.processInfo.environment["SPC_UI_TEST_PREMIUM_ACTIVE"] == "1"
         if isEntitled {
             let manageButton = app.buttons["me.manageSubscription"]
             let fallbackButton = app.buttons["Manage subscription"]
@@ -349,6 +357,45 @@ final class ApplicationLaunchUITests: XCTestCase {
             XCTAssertFalse(app.buttons["paywall.dismiss"].exists)
         }
         app.terminate()
+
+        if !isEntitled {
+            let entitledApp = authenticatedApplication(
+                namespace: namespace,
+                userID: userID,
+                showcaseRoute: "home",
+                premiumActive: true
+            )
+            entitledApp.launch()
+            XCTAssertTrue(entitledApp.buttons["home.manualEpisode"].waitForExistence(timeout: 12))
+            swipeUp(in: entitledApp)
+            let entitledCheckIn = entitledApp.buttons["home.morningCheckIn"]
+            makeHittable(entitledCheckIn, in: entitledApp)
+            entitledCheckIn.tap()
+            XCTAssertTrue(entitledApp.otherElements["morningCheckIn.flow"].waitForExistence(timeout: 8))
+            capture("14-morning-check-in", app: entitledApp)
+            entitledApp.buttons["No, I did not have an episode"].tap()
+            let noSleepHelp = entitledApp.buttons.matching(
+                NSPredicate(format: "label CONTAINS %@", "Didn't use it")
+            ).firstMatch
+            XCTAssertTrue(noSleepHelp.waitForExistence(timeout: 8))
+            noSleepHelp.tap()
+            let returnHome = entitledApp.buttons["Return To Home"]
+            XCTAssertTrue(returnHome.waitForExistence(timeout: 8))
+            returnHome.tap()
+
+            let entitledMeTab = entitledApp.buttons["Me"]
+            XCTAssertTrue(entitledMeTab.waitForExistence(timeout: 8))
+            makeHittable(entitledMeTab, in: entitledApp)
+            entitledMeTab.tap()
+            let manageButton = entitledApp.buttons["me.manageSubscription"]
+            let fallbackButton = entitledApp.buttons["Manage subscription"]
+            XCTAssertTrue(
+                manageButton.waitForExistence(timeout: 8)
+                    || fallbackButton.waitForExistence(timeout: 1)
+            )
+            capture("19a-me-settings-entitled", app: entitledApp)
+            entitledApp.terminate()
+        }
 
         captureRoute(
             "audio-player",
@@ -422,10 +469,19 @@ final class ApplicationLaunchUITests: XCTestCase {
             expected: { $0.staticTexts["Record a loved\none’s voice"] }
         )
         captureRoute(
+            "check-in-history",
+            name: "29a-check-in-history",
+            namespace: namespace,
+            userID: userID,
+            premiumActive: true,
+            expected: { $0.navigationBars["History"] }
+        )
+        captureRoute(
             "check-in-detail",
             name: "29-check-in-detail",
             namespace: namespace,
             userID: userID,
+            premiumActive: true,
             expected: { $0.navigationBars["History detail"] }
         )
 
@@ -541,11 +597,14 @@ final class ApplicationLaunchUITests: XCTestCase {
 
         let paywallAnnual = app.buttons["paywall.tier.annual"]
         XCTAssertTrue(paywallAnnual.waitForExistence(timeout: 8))
+        capture("paywall-annual-default", app: app)
 
         // Select Monthly tier -> verifies CTA says "Start 3-Day Free Trial"
         let monthlyTier = app.buttons["paywall.tier.monthly"]
         XCTAssertTrue(monthlyTier.waitForExistence(timeout: 4))
+        makeHittable(monthlyTier, in: app)
         monthlyTier.tap()
+        capture("paywall-monthly-selected", app: app)
         let purchaseButton = app.buttons["paywall.purchase"]
         XCTAssertTrue(purchaseButton.waitForExistence(timeout: 4))
         XCTAssertTrue(
@@ -558,6 +617,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         let lifetimeTier = app.buttons["paywall.tier.lifetime"]
         XCTAssertTrue(lifetimeTier.waitForExistence(timeout: 4))
         lifetimeTier.tap()
+        capture("paywall-lifetime-selected", app: app)
         XCTAssertTrue(
             purchaseButton.staticTexts["Unlock Lifetime Access"].exists
                 || purchaseButton.label.contains("Unlock Lifetime Access")
@@ -767,6 +827,7 @@ final class ApplicationLaunchUITests: XCTestCase {
 
         let paywallDismiss = app.buttons["paywall.dismiss"]
         XCTAssertTrue(paywallDismiss.waitForExistence(timeout: 8))
+        capture("onboarding-paywall", app: app)
         paywallDismiss.tap()
 
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
@@ -774,6 +835,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         swipeUp(in: app)
         let checkInAction = app.buttons["home.morningCheckIn"]
         makeHittable(checkInAction, in: app)
+        capture("home-gated-lock-badges", app: app)
         checkInAction.tap()
         XCTAssertTrue(paywallDismiss.waitForExistence(timeout: 8))
         paywallDismiss.tap()
@@ -798,6 +860,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         let upgradeButton = app.buttons["me.upgrade"]
         XCTAssertTrue(upgradeButton.waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["me.restorePurchases"].exists)
+        capture("me-profile-free", app: app)
 
         // Verify Account screen subscription notice & manage button
         let accountButton = app.buttons["me.row.account"]
@@ -806,6 +869,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Account"].waitForExistence(timeout: 8))
         let accountManage = app.buttons["account.manageSubscriptions"]
         XCTAssertTrue(accountManage.waitForExistence(timeout: 4))
+        capture("account-billing-clarity", app: app)
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         // Verify Privacy & Data screen
@@ -814,6 +878,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         privacyButton.tap()
         XCTAssertTrue(app.navigationBars["Data and privacy"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["Delete all local app data"].waitForExistence(timeout: 4))
+        capture("data-privacy-dark", app: app)
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         // Verify Help and Legal billing & refund links
@@ -827,6 +892,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         let refundLink = app.links["helpLegal.refundHelp"]
         let refundButton = app.buttons["helpLegal.refundHelp"]
         XCTAssertTrue(refundLink.waitForExistence(timeout: 4) || refundButton.waitForExistence(timeout: 1))
+        capture("help-legal-billing-clarity", app: app)
         app.swipeUp()
         XCTAssertTrue(
             app.links["helpLegal.privacy"].waitForExistence(timeout: 4)
@@ -835,12 +901,14 @@ final class ApplicationLaunchUITests: XCTestCase {
         XCTAssertTrue(app.links["helpLegal.terms"].exists || app.buttons["helpLegal.terms"].exists)
         XCTAssertTrue(app.links["helpLegal.support"].exists || app.buttons["helpLegal.support"].exists)
         XCTAssertTrue(app.links["helpLegal.deleteAccount"].exists || app.buttons["helpLegal.deleteAccount"].exists)
+        capture("help-legal-links-scrolled", app: app)
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         // Verify founder card is below menu (scroll down to reach it)
         let founderConnect = app.buttons["Connect to the founder"]
         makeHittable(founderConnect, in: app)
         XCTAssertTrue(founderConnect.exists)
+        capture("me-profile-founder", app: app)
 
         app.terminate()
     }
@@ -882,12 +950,14 @@ final class ApplicationLaunchUITests: XCTestCase {
         name: String,
         namespace: String,
         userID: String,
+        premiumActive: Bool = false,
         expected: (XCUIApplication) -> XCUIElement
     ) {
         let app = authenticatedApplication(
             namespace: namespace,
             userID: userID,
-            showcaseRoute: route
+            showcaseRoute: route,
+            premiumActive: premiumActive
         )
         app.launch()
         XCTAssertTrue(expected(app).waitForExistence(timeout: 8), app.debugDescription)
