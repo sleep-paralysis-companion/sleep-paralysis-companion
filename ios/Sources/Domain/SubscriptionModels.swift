@@ -24,22 +24,22 @@ nonisolated enum SubscriptionProductTier: String, CaseIterable, Identifiable, Se
     var displayName: String {
         switch self {
         case .monthly:
-            return "Monthly"
+            "Monthly"
         case .annual:
-            return "Annual"
+            "Annual"
         case .lifetime:
-            return "Lifetime Access"
+            "Lifetime Access"
         }
     }
 
     var referencePriceUSD: String {
         switch self {
         case .monthly:
-            return "$8.99"
+            "$8.99"
         case .annual:
-            return "$59.99"
+            "$59.99"
         case .lifetime:
-            return "$149.99"
+            "$149.99"
         }
     }
 
@@ -58,11 +58,11 @@ nonisolated enum SubscriptionProductTier: String, CaseIterable, Identifiable, Se
     var sortOrder: Int {
         switch self {
         case .monthly:
-            return 1
+            1
         case .annual:
-            return 2
+            2
         case .lifetime:
-            return 3
+            3
         }
     }
 
@@ -89,23 +89,23 @@ nonisolated enum SubscriptionError: Error, Equatable, Sendable, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .productNotFound:
-            return "The selected subscription option is currently unavailable. Please try again later."
+            "The selected subscription option is currently unavailable. Please try again later."
         case .unverifiedTransaction:
-            return "We could not verify this transaction with the App Store. Please try again."
-        case .purchaseFailed(let message):
-            return message.isEmpty
+            "We could not verify this transaction with the App Store. Please try again."
+        case let .purchaseFailed(message):
+            message.isEmpty
                 ? "The purchase could not be completed. Please try again."
                 : message
-        case .restoreFailed(let message):
-            return message.isEmpty
+        case let .restoreFailed(message):
+            message.isEmpty
                 ? "We were unable to restore your purchases. Please try again later."
                 : message
         case .networkError:
-            return "A connection error occurred. Please check your internet connection and try again."
+            "A connection error occurred. Please check your internet connection and try again."
         case .userCancelled:
-            return "The purchase was cancelled."
-        case .unknown(let message):
-            return message.isEmpty
+            "The purchase was cancelled."
+        case let .unknown(message):
+            message.isEmpty
                 ? "An unexpected error occurred. Please try again."
                 : message
         }
@@ -123,9 +123,9 @@ nonisolated enum PurchaseOutcome: Sendable {
     var isSuccess: Bool {
         switch self {
         case .success, .mockSuccess:
-            return true
+            true
         default:
-            return false
+            false
         }
     }
 
@@ -226,14 +226,14 @@ nonisolated struct SubscriptionEntitlementStatus: Equatable, Sendable {
     }
 
     var hasLifetimeAccess: Bool {
-        isActive && activeTier == .lifetime
+        isActive && !isRevoked && activeTier == .lifetime
     }
 
     var isSubscriptionActive: Bool {
-        isActive && (activeTier == .monthly || activeTier == .annual)
+        isActive && !isRevoked && (activeTier == .monthly || activeTier == .annual)
     }
 
     var premiumAccess: PremiumAccess {
-        isActive ? .active : .unavailable
+        (isActive && !isRevoked) ? .active : .unavailable
     }
 }

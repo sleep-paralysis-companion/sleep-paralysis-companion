@@ -23,7 +23,9 @@ final class AppModel {
     var isPurchasing: Bool = false
     var isRestoring: Bool = false
     var availableProducts: [SubscriptionProductTier] = []
+    private(set) var subscriptionGroupID: String?
     var purchaseErrorMessage: String?
+    var purchasePendingMessage: String?
     private(set) var authenticationState = AuthenticationPresentationState.ready
     private(set) var accountAccessState = AccountAccessState.signedOut
     private(set) var profileID: UUID?
@@ -393,28 +395,10 @@ final class AppModel {
         backgroundRefreshTask?.cancel()
         backgroundRefreshTask = nil
 
-        entitlementUpdatesTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            let stream = await self.subscriptionService.entitlementUpdates
-            for await update in stream {
-                guard !Task.isCancelled else { break }
-                self.subscriptionEntitlement = update
-            }
-        }
+        observeEntitlementUpdates()
 
         #if DEBUG
-            if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_AUDIO_LIBRARY"] == "1" {
-                launchDestination = .home
-                selectedTab = .me
-                path = [.curatedAudioLibrary]
-                trackColdOpenIfNeeded()
-                return
-            }
-            if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_ME"] == "1" {
-                launchDestination = .home
-                selectedTab = .me
-                path = []
-                availableProducts = SubscriptionProductTier.allCases
+            if applyUITestActivationOverrideIfRequested() {
                 return
             }
         #endif
@@ -422,60 +406,104 @@ final class AppModel {
         launchDestination = .loading
         activationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.trackColdOpenIfNeeded() }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                try? await self.store.cleanupStructuredExports(
-                    in: self.structuredExportDirectory,
-                    maximumEntries: 64
-                )
-            }
-            await configureCatalogAudioServiceIfAvailable()
-            reminderAuthorization = await reminders.authorizationState()
-            self.subscriptionEntitlement = await self.subscriptionService.refreshEntitlements()
-            do {
-                let products = try await self.subscriptionService.loadProducts()
-                let tiers = products.compactMap { SubscriptionProductTier(productID: $0.id) }
-                self.availableProducts = tiers.isEmpty ? SubscriptionProductTier.allCases : tiers
-            } catch {
-                self.availableProducts = SubscriptionProductTier.allCases
-            }
-            do {
-                guard let restoreResult = try await authentication.restore() else {
-                    launchDestination = .splash
-                    authenticationState = authentication.isConfigured ? .ready : .configurationRequired
-                    accountAccessState = .signedOut
-                    return
+            await self.performActivation(restoredState: restoredState)
+        }
+    }
+
+    private func observeEntitlementUpdates() {
+        entitlementUpdatesTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let stream = await self.subscriptionService.entitlementUpdates
+            for await update in stream {
+                guard !Task.isCancelled else { break }
+                self.subscriptionEntitlement = update
+                if update.isActive {
+                    self.purchasePendingMessage = nil
+                    self.purchaseErrorMessage = nil
                 }
-                try await resume(session: restoreResult.session, restoredState: restoredState)
-                #if DEBUG
-                    applyUITestShowcaseRouteIfRequested()
-                #endif
-            } catch AuthenticationError.expired {
-                session = nil
-                authenticationState = .sessionExpired
-                accountAccessState = .expired
-                launchDestination = .authentication
-            } catch AuthenticationError.keychainFailure {
-                feedbackMessage = "Your protected session is temporarily locked. Unlock your device and tap Try again."
-                launchDestination = .recoverableError
-            } catch AuthenticationError.wrongAccount {
-                session = nil
-                authenticationState = .failed
-                accountAccessState = .wrongAccount
-                feedbackMessage = "This account does not match the protected profile on this device."
-                launchDestination = .authentication
-            } catch is AuthenticationError {
-                session = nil
-                authenticationState = .failed
-                accountAccessState = .signedOut
-                feedbackMessage = "Authentication failed. Please sign in again."
-                launchDestination = .authentication
-            } catch {
-                feedbackMessage = "Your protected local data could not be opened. Nothing was replaced."
-                launchDestination = .recoverableError
             }
         }
+    }
+
+    #if DEBUG
+        private func applyUITestActivationOverrideIfRequested() -> Bool {
+            if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_AUDIO_LIBRARY"] == "1" {
+                launchDestination = .home
+                selectedTab = .me
+                path = [.curatedAudioLibrary]
+                trackColdOpenIfNeeded()
+                return true
+            }
+            if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_ME"] == "1" {
+                launchDestination = .home
+                selectedTab = .me
+                path = []
+                availableProducts = SubscriptionProductTier.allCases
+                return true
+            }
+            return false
+        }
+    #endif
+
+    private func performActivation(restoredState: String) async {
+        defer { trackColdOpenIfNeeded() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.store.cleanupStructuredExports(
+                in: self.structuredExportDirectory,
+                maximumEntries: 64
+            )
+        }
+        await configureCatalogAudioServiceIfAvailable()
+        reminderAuthorization = await reminders.authorizationState()
+        await loadSubscriptionsAndRefreshEntitlements()
+        do {
+            guard let restoreResult = try await authentication.restore() else {
+                launchDestination = .splash
+                authenticationState = authentication.isConfigured ? .ready : .configurationRequired
+                accountAccessState = .signedOut
+                return
+            }
+            try await resume(session: restoreResult.session, restoredState: restoredState)
+            #if DEBUG
+                applyUITestShowcaseRouteIfRequested()
+            #endif
+        } catch AuthenticationError.expired {
+            session = nil
+            authenticationState = .sessionExpired
+            accountAccessState = .expired
+            launchDestination = .authentication
+        } catch AuthenticationError.keychainFailure {
+            feedbackMessage = "Your protected session is temporarily locked. Unlock your device and tap Try again."
+            launchDestination = .recoverableError
+        } catch AuthenticationError.wrongAccount {
+            session = nil
+            authenticationState = .failed
+            accountAccessState = .wrongAccount
+            feedbackMessage = "This account does not match the protected profile on this device."
+            launchDestination = .authentication
+        } catch is AuthenticationError {
+            session = nil
+            authenticationState = .failed
+            accountAccessState = .signedOut
+            feedbackMessage = "Authentication failed. Please sign in again."
+            launchDestination = .authentication
+        } catch {
+            feedbackMessage = "Your protected local data could not be opened. Nothing was replaced."
+            launchDestination = .recoverableError
+        }
+    }
+
+    private func loadSubscriptionsAndRefreshEntitlements() async {
+        do {
+            let products = try await subscriptionService.loadProducts()
+            let tiers = products.compactMap { SubscriptionProductTier(productID: $0.id) }
+            availableProducts = tiers.isEmpty ? SubscriptionProductTier.allCases : tiers
+            subscriptionGroupID = await subscriptionService.subscriptionGroupID
+        } catch {
+            availableProducts = SubscriptionProductTier.allCases
+        }
+        subscriptionEntitlement = await subscriptionService.refreshEntitlements()
     }
 
     private func trackColdOpenIfNeeded() {
@@ -2942,6 +2970,36 @@ final class AppModel {
 
     func dismissPaywall() {
         isPaywallPresented = false
+        purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+    }
+
+    func refreshSubscriptionStatus() async {
+        subscriptionEntitlement = await subscriptionService.refreshEntitlements()
+    }
+
+    func resolveSubscriptionGroupID() async -> String? {
+        if let subscriptionGroupID, !subscriptionGroupID.isEmpty {
+            return subscriptionGroupID
+        }
+        if let existing = await subscriptionService.subscriptionGroupID, !existing.isEmpty {
+            subscriptionGroupID = existing
+            return existing
+        }
+        do {
+            let products = try await subscriptionService.loadProducts()
+            let tiers = products.compactMap { SubscriptionProductTier(productID: $0.id) }
+            if !tiers.isEmpty {
+                availableProducts = tiers
+            }
+            if let loadedGroupID = await subscriptionService.subscriptionGroupID, !loadedGroupID.isEmpty {
+                subscriptionGroupID = loadedGroupID
+                return loadedGroupID
+            }
+        } catch {
+            return nil
+        }
+        return nil
     }
 
     private func userFacingErrorMessage(for error: SubscriptionError) -> String {
@@ -2952,7 +3010,7 @@ final class AppModel {
             return "We could not verify this transaction with the App Store. Please try again."
         case .purchaseFailed:
             return "The purchase could not be completed. Please try again."
-        case .restoreFailed(let message):
+        case let .restoreFailed(message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.contains("0x") || trimmed.contains("eyJ") || trimmed.contains("Token") {
                 return "We were unable to restore your purchases. Please try again later."
@@ -2970,20 +3028,25 @@ final class AppModel {
     func purchase(tier: SubscriptionProductTier) async {
         isPurchasing = true
         purchaseErrorMessage = nil
+        purchasePendingMessage = nil
         defer { isPurchasing = false }
 
         do {
             let outcome = try await subscriptionService.purchase(tier: tier)
             if outcome.isSuccess {
+                subscriptionEntitlement = await subscriptionService.currentEntitlement
                 isPaywallPresented = false
                 purchaseErrorMessage = nil
+                purchasePendingMessage = nil
             } else {
                 switch outcome {
                 case .pending:
-                    purchaseErrorMessage = "Your purchase is pending approval."
+                    purchaseErrorMessage = nil
+                    purchasePendingMessage =
+                        "Your purchase is pending approval. Premium access will unlock automatically once approved."
                 case .userCancelled:
                     break
-                case .failed(let error):
+                case let .failed(error):
                     purchaseErrorMessage = userFacingErrorMessage(for: error)
                 case .success, .mockSuccess:
                     break
@@ -2999,22 +3062,58 @@ final class AppModel {
     func restorePurchases() async {
         isRestoring = true
         purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+        let wasPaywallPresented = isPaywallPresented
         defer { isRestoring = false }
 
         do {
             let status = try await subscriptionService.restorePurchases()
-            self.subscriptionEntitlement = status
+            subscriptionEntitlement = status
             if status.isActive {
                 isPaywallPresented = false
                 purchaseErrorMessage = nil
+                purchasePendingMessage = nil
+                if !wasPaywallPresented {
+                    feedbackMessage = "Your purchases were restored."
+                }
             } else {
-                purchaseErrorMessage = "No active subscription found to restore."
+                let message = "No active subscription found to restore."
+                if wasPaywallPresented {
+                    purchaseErrorMessage = message
+                } else {
+                    feedbackMessage = message
+                }
             }
         } catch let error as SubscriptionError {
-            purchaseErrorMessage = userFacingErrorMessage(for: error)
+            let message = userFacingErrorMessage(for: error)
+            if wasPaywallPresented {
+                purchaseErrorMessage = message
+            } else {
+                feedbackMessage = message
+            }
         } catch {
-            purchaseErrorMessage = "We were unable to restore your purchases. Please try again later."
+            let message = "We were unable to restore your purchases. Please try again later."
+            if wasPaywallPresented {
+                purchaseErrorMessage = message
+            } else {
+                feedbackMessage = message
+            }
         }
+    }
+
+    func accessDecision(
+        for capability: ProductCapability,
+        platform: PlatformCapabilities = .all,
+        release: ReleaseGates = .all,
+        external: ExternalAvailability = .all
+    ) -> AccessDecision {
+        accessPolicy.decision(
+            for: capability,
+            platform: platform,
+            release: release,
+            premium: subscriptionEntitlement.premiumAccess,
+            external: external
+        )
     }
 
     func checkAccess(
@@ -3023,11 +3122,10 @@ final class AppModel {
         release: ReleaseGates = .all,
         external: ExternalAvailability = .all
     ) -> Bool {
-        accessPolicy.decision(
+        accessDecision(
             for: capability,
             platform: platform,
             release: release,
-            premium: subscriptionEntitlement.premiumAccess,
             external: external
         ) == .allowed
     }
@@ -3039,11 +3137,25 @@ final class AppModel {
         ) == .allowed
     }
 
-    func executeGated(capability: ProductCapability, action: () -> Void) {
-        if checkAccess(for: capability) {
+    func executeGated(
+        capability: ProductCapability,
+        platform: PlatformCapabilities = .all,
+        release: ReleaseGates = .all,
+        external: ExternalAvailability = .all,
+        action: () -> Void
+    ) {
+        switch accessDecision(
+            for: capability,
+            platform: platform,
+            release: release,
+            external: external
+        ) {
+        case .allowed:
             action()
-        } else {
+        case .premiumRequired:
             presentPaywall()
+        case .unavailable:
+            feedbackMessage = "This feature is currently unavailable."
         }
     }
 }

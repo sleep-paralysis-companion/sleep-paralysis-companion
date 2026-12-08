@@ -289,14 +289,38 @@ struct PaywallView: View {
     private var ctaButtonTitle: String {
         switch selectedTier {
         case .annual, .monthly:
-            return "Start 3-Day Free Trial"
+            "Start 3-Day Free Trial"
         case .lifetime:
-            return "Unlock Lifetime Access"
+            "Unlock Lifetime Access"
         }
     }
 
     private var purchaseSection: some View {
         VStack(spacing: 12) {
+            if let pendingMessage = model.purchasePendingMessage {
+                HStack {
+                    Image(systemName: "clock.badge.checkmark")
+                        .foregroundStyle(.cyan)
+                    Text(pendingMessage)
+                        .font(AppTypographyRole.footnote)
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Button {
+                        model.purchasePendingMessage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                    .accessibilityLabel("Dismiss pending status")
+                }
+                .padding(12)
+                .background(Color.cyan.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12).stroke(Color.cyan.opacity(0.35))
+                }
+                .accessibilityIdentifier("paywall.pendingMessage")
+            }
+
             if let errorMessage = model.purchaseErrorMessage {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -358,11 +382,13 @@ struct PaywallView: View {
 
     private var complianceSection: some View {
         VStack(spacing: 14) {
-            Text("Recurring billing. Subscriptions auto-renew unless canceled in Apple ID Settings at least 24 hours before the trial or billing period ends. Payment is charged to your Apple ID.")
-                .font(AppFont.inter(size: 12, relativeTo: .caption))
-                .foregroundStyle(.white.opacity(0.55))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 8)
+            Text(
+                "Recurring billing. Subscriptions auto-renew unless canceled in Apple ID Settings at least 24 hours before the trial or billing period ends. Payment is charged to your Apple ID."
+            )
+            .font(AppFont.inter(size: 12, relativeTo: .caption))
+            .foregroundStyle(.white.opacity(0.55))
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 8)
 
             Button {
                 AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)

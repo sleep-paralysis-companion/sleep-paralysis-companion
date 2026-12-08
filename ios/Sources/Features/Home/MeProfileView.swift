@@ -5,15 +5,29 @@ struct MeProfileView: View {
     @Bindable var model: AppModel
     @Environment(\.openURL) private var openURL
     @State private var confirmLogOut = false
+    @State private var isManageSubscriptionsPresented = false
+    @State private var isResolvingManageSubscriptions = false
 
     var body: some View {
         NightScreen {
             VStack(alignment: .leading, spacing: 28) {
                 header
+                planCard
                 founderCard
                 menu
             }
             .padding(.bottom, 24)
+        }
+        .spcManageSubscriptionsSheet(
+            isPresented: $isManageSubscriptionsPresented,
+            subscriptionGroupID: model.subscriptionGroupID
+        )
+        .onChange(of: isManageSubscriptionsPresented) { wasPresented, isPresented in
+            if wasPresented, !isPresented {
+                Task {
+                    await model.refreshSubscriptionStatus()
+                }
+            }
         }
         .confirmationDialog("Log Out?", isPresented: $confirmLogOut) {
             Button("Log Out", role: .destructive) {
@@ -134,9 +148,12 @@ struct MeProfileView: View {
             }
 
             if entitlement.hasLifetimeAccess {
-                Text("Unlimited lifetime access to all soundscapes, personal comfort voice recordings, and sleep check-ins.")
-                    .font(AppTypographyRole.supporting)
-                    .foregroundStyle(.white.opacity(0.72))
+                Text(
+                    "Unlimited lifetime access to all soundscapes, personal comfort voice recordings, " +
+                        "and sleep check-ins."
+                )
+                .font(AppTypographyRole.supporting)
+                .foregroundStyle(.white.opacity(0.72))
             } else if let expiration = entitlement.expirationDate {
                 if entitlement.isInTrial {
                     Text("Free trial active until \(formattedDate(expiration)). Renews automatically.")
@@ -168,10 +185,25 @@ struct MeProfileView: View {
 
                 if !entitlement.hasLifetimeAccess {
                     Button("Manage subscription") {
-                        confirmCancellation = true
+                        AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                        if let groupID = model.subscriptionGroupID, !groupID.isEmpty {
+                            isManageSubscriptionsPresented = true
+                        } else {
+                            Task {
+                                isResolvingManageSubscriptions = true
+                                defer { isResolvingManageSubscriptions = false }
+                                if let groupID = await model.resolveSubscriptionGroupID(), !groupID.isEmpty {
+                                    await Task.yield()
+                                    isManageSubscriptionsPresented = true
+                                } else {
+                                    openURL(LegalSupport.manageSubscriptionsURL)
+                                }
+                            }
+                        }
                     }
                     .font(AppTypographyRole.control)
                     .foregroundStyle(Color.white.opacity(0.85))
+                    .disabled(isResolvingManageSubscriptions)
                     .accessibilityIdentifier("me.manageSubscription")
                 }
             }
@@ -195,9 +227,12 @@ struct MeProfileView: View {
                     .foregroundStyle(.white.opacity(0.58))
             }
 
-            Text("Upgrade to unlock unlimited curated soundscapes, personal comfort voice recordings, and sleep check-in history.")
-                .font(AppTypographyRole.supporting)
-                .foregroundStyle(.white.opacity(0.72))
+            Text(
+                "Upgrade to unlock unlimited curated soundscapes, personal comfort voice recordings, " +
+                    "and sleep check-in history."
+            )
+            .font(AppTypographyRole.supporting)
+            .foregroundStyle(.white.opacity(0.72))
 
             Button {
                 AppHaptics.primaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
@@ -249,6 +284,7 @@ struct MeProfileView: View {
         formatter.timeStyle = .none
         return formatter.string(from: date)
     }
+
     private var founderCard: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {

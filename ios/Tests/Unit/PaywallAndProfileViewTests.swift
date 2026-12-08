@@ -1,25 +1,31 @@
 import Foundation
+@testable import SleepParalysisCompanion
 import SwiftUI
 import XCTest
-@testable import SleepParalysisCompanion
 
 @MainActor
 final class PaywallAndProfileViewTests: XCTestCase {
-
     // MARK: - Paywall Presentation & Dismissal
 
-    func testPaywallViewCreationAndDismissal() {
-        let model = makeTestAppModel()
+    func testPaywallViewCreationAndDismissal() async {
+        let mockService = MockSubscriptionService()
+        let model = makeTestAppModel(subscriptionService: mockService)
 
         XCTAssertFalse(model.isPaywallPresented)
         model.presentPaywall()
         XCTAssertTrue(model.isPaywallPresented)
+
+        await mockService.setSimulatedOutcome(.pending)
+        await model.purchase(tier: .annual)
+        XCTAssertNotNil(model.purchasePendingMessage)
 
         let view = PaywallView(model: model)
         XCTAssertNotNil(view.body)
 
         model.dismissPaywall()
         XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertNil(model.purchaseErrorMessage)
+        XCTAssertNil(model.purchasePendingMessage)
     }
 
     // MARK: - Paywall Purchase Flow
@@ -121,7 +127,7 @@ final class PaywallAndProfileViewTests: XCTestCase {
         XCTAssertTrue(model.isPaywallPresented)
     }
 
-    func testMeProfileViewActiveTrialState() {
+    func testMeProfileViewActiveTrialState() async {
         let trialStatus = SubscriptionEntitlementStatus.active(
             tier: .annual,
             expirationDate: Date().addingTimeInterval(86400 * 3),
@@ -129,12 +135,33 @@ final class PaywallAndProfileViewTests: XCTestCase {
             isAutoRenewOn: true
         )
         let mockService = MockSubscriptionService(initialStatus: trialStatus)
+        await mockService.setSimulatedSubscriptionGroupID("21443422")
         let model = makeTestAppModel(subscriptionService: mockService)
         model.subscriptionEntitlement = trialStatus
+        _ = await model.resolveSubscriptionGroupID()
 
         XCTAssertTrue(model.subscriptionEntitlement.isActive)
         XCTAssertTrue(model.subscriptionEntitlement.isInTrial)
         XCTAssertEqual(model.subscriptionEntitlement.activeTier, .annual)
+        XCTAssertEqual(model.subscriptionGroupID, "21443422")
+
+        let profileView = MeProfileView(model: model)
+        XCTAssertNotNil(profileView.body)
+    }
+
+    func testMeProfileViewActiveNonRenewingStateWithoutGroupID() {
+        let nonRenewingStatus = SubscriptionEntitlementStatus.active(
+            tier: .monthly,
+            expirationDate: Date().addingTimeInterval(86400 * 30),
+            isInTrial: false,
+            isAutoRenewOn: false
+        )
+        let mockService = MockSubscriptionService(initialStatus: nonRenewingStatus)
+        let model = makeTestAppModel(subscriptionService: mockService)
+        model.subscriptionEntitlement = nonRenewingStatus
+
+        XCTAssertNil(model.subscriptionGroupID)
+        XCTAssertFalse(model.subscriptionEntitlement.isAutoRenewOn)
 
         let profileView = MeProfileView(model: model)
         XCTAssertNotNil(profileView.body)

@@ -1,5 +1,6 @@
 nonisolated enum AppUtility: Hashable, CaseIterable, Sendable {
     case alarm
+    case emergencyGrounding
     case privacy
     case legal
     case support
@@ -13,9 +14,9 @@ nonisolated enum AppUtility: Hashable, CaseIterable, Sendable {
 }
 
 nonisolated enum ProductCapability: Hashable, CaseIterable, Sendable {
-    case grounding
-    case preparation
-    case history
+    case curatedAudio
+    case personalAudio
+    case checkInHistory
 }
 
 nonisolated enum PremiumAccess: Equatable, Sendable {

@@ -1,14 +1,14 @@
 import Foundation
-import XCTest
 @testable import SleepParalysisCompanion
+import XCTest
 
 @MainActor
 final class AppModelAccessPolicyTests: XCTestCase {
-
     // MARK: - Entitlement Initialization and Reactive Streaming
 
     func testAppModelInitializesWithInactiveEntitlementAndUpdatesReactively() async {
         let mockService = MockSubscriptionService(initialStatus: .inactive)
+        await mockService.setSimulatedSubscriptionGroupID("21443422")
         let model = makeTestAppModel(subscriptionService: mockService)
 
         XCTAssertFalse(model.subscriptionEntitlement.isActive)
@@ -16,9 +16,9 @@ final class AppModelAccessPolicyTests: XCTestCase {
 
         model.activate()
 
-        // Wait for activate to complete refresh and subscribe
+        // Wait for activate to complete product loading and refresh
         await waitForAppModel {
-            !model.availableProducts.isEmpty
+            !model.availableProducts.isEmpty && model.subscriptionGroupID == "21443422"
         }
 
         // Publish active entitlement update from service
@@ -26,7 +26,7 @@ final class AppModelAccessPolicyTests: XCTestCase {
             tier: .annual,
             expirationDate: Date().addingTimeInterval(86400 * 365),
             isInTrial: false,
-            isAutoRenewOn: true,
+            isAutoRenewOn: true
         )
         await mockService.setEntitlement(activeStatus)
 
@@ -47,9 +47,9 @@ final class AppModelAccessPolicyTests: XCTestCase {
         let model = makeTestAppModel(subscriptionService: mockService)
 
         // When inactive: all premium capabilities must be gated (return false)
-        XCTAssertFalse(model.checkAccess(for: .grounding))
-        XCTAssertFalse(model.checkAccess(for: .preparation))
-        XCTAssertFalse(model.checkAccess(for: .history))
+        XCTAssertFalse(model.checkAccess(for: .curatedAudio))
+        XCTAssertFalse(model.checkAccess(for: .personalAudio))
+        XCTAssertFalse(model.checkAccess(for: .checkInHistory))
 
         // Activate entitlement
         await mockService.setEntitlement(.active)
@@ -60,9 +60,26 @@ final class AppModelAccessPolicyTests: XCTestCase {
         }
 
         // When active: all premium capabilities must be granted (return true)
-        XCTAssertTrue(model.checkAccess(for: .grounding))
-        XCTAssertTrue(model.checkAccess(for: .preparation))
-        XCTAssertTrue(model.checkAccess(for: .history))
+        XCTAssertTrue(model.checkAccess(for: .curatedAudio))
+        XCTAssertTrue(model.checkAccess(for: .personalAudio))
+        XCTAssertTrue(model.checkAccess(for: .checkInHistory))
+    }
+
+    func testRevokedEntitlementIsNeverGrantedPremiumAccess() async {
+        let mockService = MockSubscriptionService(initialStatus: .revoked)
+        let model = makeTestAppModel(subscriptionService: mockService)
+
+        model.activate()
+        await waitForAppModel {
+            model.subscriptionEntitlement.isRevoked
+        }
+
+        XCTAssertEqual(model.subscriptionEntitlement.premiumAccess, .unavailable)
+        XCTAssertFalse(model.checkAccess(for: .curatedAudio))
+        XCTAssertFalse(model.checkAccess(for: .personalAudio))
+        XCTAssertFalse(model.checkAccess(for: .checkInHistory))
+        XCTAssertTrue(model.checkAccess(for: .alarm))
+        XCTAssertTrue(model.checkAccess(for: .emergencyGrounding))
     }
 
     // MARK: - Gated Execution
@@ -75,7 +92,7 @@ final class AppModelAccessPolicyTests: XCTestCase {
         XCTAssertFalse(model.isPaywallPresented)
 
         // When unentitled: closure must not execute; paywall must be presented
-        model.executeGated(capability: .history) {
+        model.executeGated(capability: .checkInHistory) {
             closureExecuted = true
         }
 
@@ -86,8 +103,8 @@ final class AppModelAccessPolicyTests: XCTestCase {
         model.dismissPaywall()
         XCTAssertFalse(model.isPaywallPresented)
 
-        // Test with .preparation (personal audio) when unentitled
-        model.executeGated(capability: .preparation) {
+        // Test with .personalAudio when unentitled
+        model.executeGated(capability: .personalAudio) {
             closureExecuted = true
         }
         XCTAssertFalse(closureExecuted)
@@ -97,8 +114,8 @@ final class AppModelAccessPolicyTests: XCTestCase {
         model.dismissPaywall()
         XCTAssertFalse(model.isPaywallPresented)
 
-        // Test with .grounding when unentitled
-        model.executeGated(capability: .grounding) {
+        // Test with .curatedAudio when unentitled
+        model.executeGated(capability: .curatedAudio) {
             closureExecuted = true
         }
         XCTAssertFalse(closureExecuted)
@@ -116,7 +133,7 @@ final class AppModelAccessPolicyTests: XCTestCase {
         model.dismissPaywall()
         closureExecuted = false
 
-        model.executeGated(capability: .history) {
+        model.executeGated(capability: .checkInHistory) {
             closureExecuted = true
         }
 
@@ -124,21 +141,55 @@ final class AppModelAccessPolicyTests: XCTestCase {
         XCTAssertFalse(model.isPaywallPresented)
 
         closureExecuted = false
-        model.executeGated(capability: .grounding) {
+        model.executeGated(capability: .curatedAudio) {
             closureExecuted = true
         }
         XCTAssertTrue(closureExecuted)
         XCTAssertFalse(model.isPaywallPresented)
     }
 
+    func testExecuteGatedDoesNotOpenPaywallWhenCapabilityIsUnavailable() async {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+
+        var closureExecuted = false
+        model.executeGated(
+            capability: .curatedAudio,
+            release: ReleaseGates(enabled: [])
+        ) {
+            closureExecuted = true
+        }
+
+        XCTAssertFalse(closureExecuted)
+        XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertEqual(model.feedbackMessage, "This feature is currently unavailable.")
+
+        await mockService.setEntitlement(.active)
+        model.activate()
+        await waitForAppModel { model.subscriptionEntitlement.isActive }
+
+        model.feedbackMessage = nil
+        model.executeGated(
+            capability: .personalAudio,
+            external: ExternalAvailability(available: [])
+        ) {
+            closureExecuted = true
+        }
+
+        XCTAssertFalse(closureExecuted)
+        XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertEqual(model.feedbackMessage, "This feature is currently unavailable.")
+    }
+
     // MARK: - Always Free Utilities Contract
 
-    func testUtilitiesRemainAllowedRegardlessOfEntitlementStatus() async {
+    func testUtilitiesIncludingAlarmAndEmergencyGroundingRemainAllowedRegardlessOfEntitlementStatus() async {
         let mockService = MockSubscriptionService(initialStatus: .inactive)
         let model = makeTestAppModel(subscriptionService: mockService)
 
         let utilities: [AppUtility] = [
             .alarm,
+            .emergencyGrounding,
             .privacy,
             .legal,
             .support,
@@ -155,13 +206,13 @@ final class AppModelAccessPolicyTests: XCTestCase {
         for utility in utilities {
             XCTAssertTrue(
                 model.checkAccess(for: utility),
-                "Utility \(utility) must remain 100% accessible when unentitled.",
+                "Utility \(utility) must remain 100% accessible when unentitled."
             )
             let presentation = AccessPolicyPresenter(policy: model.accessPolicy).utility(utility)
             XCTAssertEqual(
                 presentation.decision,
                 .allowed,
-                "AccessDecision for \(utility) must always be .allowed.",
+                "AccessDecision for \(utility) must always be .allowed."
             )
         }
 
@@ -173,7 +224,7 @@ final class AppModelAccessPolicyTests: XCTestCase {
         for utility in utilities {
             XCTAssertTrue(
                 model.checkAccess(for: utility),
-                "Utility \(utility) must remain accessible when entitled.",
+                "Utility \(utility) must remain accessible when entitled."
             )
         }
 
@@ -185,7 +236,7 @@ final class AppModelAccessPolicyTests: XCTestCase {
         for utility in utilities {
             XCTAssertTrue(
                 model.checkAccess(for: utility),
-                "Utility \(utility) must remain accessible even when revoked.",
+                "Utility \(utility) must remain accessible even when revoked."
             )
         }
     }
@@ -220,6 +271,54 @@ final class AppModelAccessPolicyTests: XCTestCase {
         XCTAssertFalse(model.isPurchasing)
     }
 
+    func testPurchasePendingSetsInformationalMessageWithoutError() async {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+
+        await mockService.setSimulatedOutcome(.pending)
+        model.presentPaywall()
+
+        await model.purchase(tier: .annual)
+
+        XCTAssertNil(model.purchaseErrorMessage)
+        XCTAssertNotNil(model.purchasePendingMessage)
+        XCTAssertTrue(model.isPaywallPresented)
+        XCTAssertFalse(model.isPurchasing)
+        XCTAssertFalse(model.subscriptionEntitlement.isActive)
+
+        // When later approved through entitlement stream, pending state clears
+        model.activate()
+        await mockService.setEntitlement(.active)
+        await waitForAppModel {
+            model.subscriptionEntitlement.isActive && model.purchasePendingMessage == nil
+        }
+        XCTAssertNil(model.purchasePendingMessage)
+    }
+
+    func testDismissPaywallClearsStaleErrorAndPendingMessages() async {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+
+        await mockService.setSimulatedPurchaseError(SubscriptionError.networkError("offline"))
+        model.presentPaywall()
+        await model.purchase(tier: .monthly)
+        XCTAssertNotNil(model.purchaseErrorMessage)
+
+        model.dismissPaywall()
+        XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertNil(model.purchaseErrorMessage)
+
+        await mockService.setSimulatedPurchaseError(nil)
+        await mockService.setSimulatedOutcome(.pending)
+        model.presentPaywall()
+        await model.purchase(tier: .annual)
+        XCTAssertNotNil(model.purchasePendingMessage)
+
+        model.dismissPaywall()
+        XCTAssertNil(model.purchasePendingMessage)
+        XCTAssertNil(model.purchaseErrorMessage)
+    }
+
     func testPurchaseCancellationLeavesErrorNilAndPaywallPresented() async {
         let mockService = MockSubscriptionService(initialStatus: .inactive)
         let model = makeTestAppModel(subscriptionService: mockService)
@@ -231,6 +330,7 @@ final class AppModelAccessPolicyTests: XCTestCase {
 
         // Cancellation should not show an error banner
         XCTAssertNil(model.purchaseErrorMessage)
+        XCTAssertNil(model.purchasePendingMessage)
         XCTAssertTrue(model.isPaywallPresented)
         XCTAssertFalse(model.isPurchasing)
         XCTAssertFalse(model.subscriptionEntitlement.isActive)
@@ -248,6 +348,7 @@ final class AppModelAccessPolicyTests: XCTestCase {
 
         XCTAssertFalse(model.isPaywallPresented)
         XCTAssertNil(model.purchaseErrorMessage)
+        XCTAssertNil(model.purchasePendingMessage)
         XCTAssertFalse(model.isPurchasing)
         XCTAssertTrue(model.subscriptionEntitlement.isActive)
         XCTAssertEqual(model.subscriptionEntitlement.activeTier, .annual)
@@ -297,6 +398,45 @@ final class AppModelAccessPolicyTests: XCTestCase {
         XCTAssertEqual(model.purchaseErrorMessage, "Network timeout")
         XCTAssertFalse(model.isRestoring)
     }
+
+    func testRestorePurchasesFromMeProfileSurfacesEmptyAndErrorViaFeedbackMessage() async {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+
+        XCTAssertFalse(model.isPaywallPresented)
+        await model.restorePurchases()
+
+        XCTAssertEqual(model.feedbackMessage, "No active subscription found to restore.")
+        XCTAssertNil(model.purchaseErrorMessage)
+
+        model.feedbackMessage = nil
+        await mockService.setSimulatedRestoreError(SubscriptionError.restoreFailed("Store unavailable"))
+        await model.restorePurchases()
+
+        XCTAssertEqual(model.feedbackMessage, "Store unavailable")
+        XCTAssertNil(model.purchaseErrorMessage)
+
+        await mockService.setSimulatedRestoreError(nil)
+        await mockService.setEntitlement(.lifetime())
+        await model.restorePurchases()
+
+        XCTAssertTrue(model.subscriptionEntitlement.hasLifetimeAccess)
+        XCTAssertEqual(model.feedbackMessage, "Your purchases were restored.")
+        XCTAssertNil(model.purchaseErrorMessage)
+    }
+
+    func testResolveSubscriptionGroupIDReturnsGroupIDOrNilWhenUnavailable() async {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+
+        let missingGroupID = await model.resolveSubscriptionGroupID()
+        XCTAssertNil(missingGroupID)
+
+        await mockService.setSimulatedSubscriptionGroupID("group-from-product")
+        let resolvedGroupID = await model.resolveSubscriptionGroupID()
+        XCTAssertEqual(resolvedGroupID, "group-from-product")
+        XCTAssertEqual(model.subscriptionGroupID, "group-from-product")
+    }
 }
 
 // MARK: - MockSubscriptionService Test Helpers
@@ -312,5 +452,9 @@ extension MockSubscriptionService {
 
     func setSimulatedRestoreError(_ error: Error?) {
         self.simulatedRestoreError = error
+    }
+
+    func setSimulatedSubscriptionGroupID(_ groupID: String?) {
+        self.simulatedSubscriptionGroupID = groupID
     }
 }

@@ -17,7 +17,7 @@
       ],
       "productID" : "app.sleepcompanion.spc.premium.lifetime",
       "referenceName" : "Lifetime Access",
-      "type" : "Non-Consumable"
+      "type" : "NonConsumable"
     }
   ],
   "settings" : {
@@ -77,7 +77,8 @@
           "productID" : "app.sleepcompanion.spc.premium.monthly",
           "recurringSubscriptionPeriod" : "P1M",
           "referenceName" : "Monthly Subscription",
-          "type" : "Auto-Renewable"
+          "subscriptionGroupID" : "21443422",
+          "type" : "RecurringSubscription"
         },
         {
           "adHocOffers" : [
@@ -106,7 +107,8 @@
           "productID" : "app.sleepcompanion.spc.premium.annual",
           "recurringSubscriptionPeriod" : "P1Y",
           "referenceName" : "Annual Subscription",
-          "type" : "Auto-Renewable"
+          "subscriptionGroupID" : "21443422",
+          "type" : "RecurringSubscription"
         }
       ]
     }

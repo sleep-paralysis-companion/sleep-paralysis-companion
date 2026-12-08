@@ -8,6 +8,7 @@ nonisolated enum LegalSupport {
     static let termsURL = requiredURL("https://sleepparalysis.app/terms")
     static let supportURL = requiredURL("https://sleepparalysis.app/support")
     static let accountDeletionURL = requiredURL("https://sleepparalysis.app/delete-account")
+    static let manageSubscriptionsURL = requiredURL("https://apps.apple.com/account/subscriptions")
     static let supportEmailURL = requiredURL("mailto:\(supportEmail)")
 
     private static func requiredURL(_ value: String) -> URL {

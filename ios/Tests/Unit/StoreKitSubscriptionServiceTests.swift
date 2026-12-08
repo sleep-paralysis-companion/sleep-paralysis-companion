@@ -1,35 +1,45 @@
 import Foundation
+@testable import SleepParalysisCompanion
 import StoreKit
 import StoreKitTest
 import XCTest
-@testable import SleepParalysisCompanion
 
 final class StoreKitSubscriptionServiceTests: XCTestCase {
-    var session: SKTestSession!
-    var service: StoreKitSubscriptionService!
+    private var sessionStorage: SKTestSession?
+    private var serviceStorage: StoreKitSubscriptionService?
+
+    private func requireSession() throws -> SKTestSession {
+        try XCTUnwrap(sessionStorage)
+    }
+
+    private func requireService() throws -> StoreKitSubscriptionService {
+        try XCTUnwrap(serviceStorage)
+    }
 
     override func setUp() async throws {
         try await super.setUp()
         // Initialize SKTestSession using the offline Products.storekit configuration
-        session = try SKTestSession(configurationFileNamed: "Products")
-        session.disableDialogs = true
-        session.clearTransactions()
-        session.resetToDefaultState()
+        let testSession = try SKTestSession(configurationFileNamed: "Products")
+        testSession.resetToDefaultState()
+        testSession.clearTransactions()
+        testSession.disableDialogs = true
+        sessionStorage = testSession
 
-        service = StoreKitSubscriptionService(autoStartListener: false)
+        serviceStorage = StoreKitSubscriptionService(autoStartListener: false)
     }
 
     override func tearDown() async throws {
-        await service?.stopTransactionListener()
-        service = nil
-        session?.clearTransactions()
-        session = nil
+        await serviceStorage?.stopTransactionListener()
+        serviceStorage = nil
+        sessionStorage?.clearTransactions()
+        sessionStorage = nil
         try await super.tearDown()
     }
 
     // MARK: - Product Fetching
 
     func testProductFetching_returnsAllThreeProductsWithCorrectIdentifiers() async throws {
+        let service = try requireService()
         let products = try await service.loadProducts()
 
         XCTAssertEqual(products.count, 3, "Expected exactly 3 products configured in Products.storekit")
@@ -40,7 +50,9 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         XCTAssertTrue(productIDs.contains(SubscriptionProductTier.lifetime.productID))
 
         // Verify monthly tier
-        let monthlyProduct = try XCTUnwrap(products.first(where: { $0.id == SubscriptionProductTier.monthly.productID }))
+        let monthlyProduct = try XCTUnwrap(
+            products.first(where: { $0.id == SubscriptionProductTier.monthly.productID })
+        )
         XCTAssertEqual(monthlyProduct.type, .autoRenewable)
         let monthlySubscription = try XCTUnwrap(monthlyProduct.subscription)
         XCTAssertEqual(monthlySubscription.subscriptionPeriod.unit, .month)
@@ -62,19 +74,25 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         XCTAssertEqual(annualIntro.period.value, 3)
 
         // Verify lifetime tier
-        let lifetimeProduct = try XCTUnwrap(products.first(where: { $0.id == SubscriptionProductTier.lifetime.productID }))
+        let lifetimeProduct = try XCTUnwrap(
+            products.first(where: { $0.id == SubscriptionProductTier.lifetime.productID })
+        )
         XCTAssertEqual(lifetimeProduct.type, .nonConsumable)
         XCTAssertNil(lifetimeProduct.subscription)
+
+        let resolvedGroupID = await service.subscriptionGroupID
+        XCTAssertEqual(resolvedGroupID, annualSubscription.subscriptionGroupID)
     }
 
     // MARK: - Monthly Purchase & Trial
 
     func testPurchaseMonthlySubscription_activatesTrialAndEntitlement() async throws {
+        let service = try requireService()
         let initialStatus = await service.currentEntitlement
         XCTAssertFalse(initialStatus.isActive)
 
         let outcome = try await service.purchase(tier: .monthly)
-        guard case .success(let transaction) = outcome else {
+        guard case let .success(transaction) = outcome else {
             XCTFail("Expected purchase outcome to be .success, got: \(outcome)")
             return
         }
@@ -94,8 +112,9 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Annual Purchase & Trial
 
     func testPurchaseAnnualSubscription_activatesTrialAndEntitlement() async throws {
+        let service = try requireService()
         let outcome = try await service.purchase(tier: .annual)
-        guard case .success(let transaction) = outcome else {
+        guard case let .success(transaction) = outcome else {
             XCTFail("Expected purchase outcome to be .success, got: \(outcome)")
             return
         }
@@ -115,8 +134,9 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Lifetime Purchase
 
     func testPurchaseLifetime_activatesPermanentEntitlementWithoutTrial() async throws {
+        let service = try requireService()
         let outcome = try await service.purchase(tier: .lifetime)
-        guard case .success(let transaction) = outcome else {
+        guard case let .success(transaction) = outcome else {
             XCTFail("Expected purchase outcome to be .success, got: \(outcome)")
             return
         }
@@ -136,6 +156,8 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Subscription Expiration Revocation
 
     func testEntitlementRevocation_whenSubscriptionExpires() async throws {
+        let session = try requireSession()
+        let service = try requireService()
         let outcome = try await service.purchase(tier: .monthly)
         XCTAssertTrue(outcome.isSuccess)
 
@@ -145,18 +167,56 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         // Simulate subscription expiration in StoreKitTest session
         try session.expireSubscription(productIdentifier: SubscriptionProductTier.monthly.productID)
 
-        // Refresh entitlements after expiration
+        // Sync StoreKitTest state into StoreKit 2's local store before refreshing entitlements
+        try await AppStore.sync()
         let refreshedStatus = await service.refreshEntitlements()
         XCTAssertFalse(refreshedStatus.isActive, "Expired subscription must not grant active entitlement")
+        XCTAssertFalse(refreshedStatus.isRevoked, "Natural expiration must not set isRevoked")
         XCTAssertNil(refreshedStatus.activeTier)
         XCTAssertEqual(refreshedStatus.premiumAccess, .unavailable)
+    }
+
+    func testRefreshEntitlements_loadsProductsAndReflectsDisabledAutoRenewal() async throws {
+        let session = try requireSession()
+        let transaction = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
+        try session.disableAutoRenewForTransaction(identifier: UInt(transaction.id))
+
+        // Fresh service with empty availableProducts before refreshEntitlements()
+        let freshService = StoreKitSubscriptionService(autoStartListener: false)
+        let refreshedStatus = await freshService.refreshEntitlements()
+
+        XCTAssertTrue(refreshedStatus.isActive)
+        XCTAssertEqual(refreshedStatus.activeTier, .annual)
+        XCTAssertFalse(refreshedStatus.isAutoRenewOn, "Disabled auto-renewal must be reflected on cold refresh")
+        XCTAssertFalse(refreshedStatus.isRevoked)
+
+        let groupID = await freshService.subscriptionGroupID
+        XCTAssertNotNil(groupID)
+        XCTAssertFalse(groupID?.isEmpty ?? true)
+    }
+
+    func testRefreshEntitlements_ignoresExpiredTierStatusWhenHigherTierIsActive() async throws {
+        let session = try requireSession()
+        _ = try await session.buyProduct(identifier: SubscriptionProductTier.monthly.productID)
+        try session.expireSubscription(productIdentifier: SubscriptionProductTier.monthly.productID)
+        _ = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
+
+        let freshService = StoreKitSubscriptionService(autoStartListener: false)
+        let refreshedStatus = await freshService.refreshEntitlements()
+
+        XCTAssertTrue(refreshedStatus.isActive)
+        XCTAssertEqual(refreshedStatus.activeTier, .annual)
+        XCTAssertTrue(refreshedStatus.isAutoRenewOn)
+        XCTAssertFalse(refreshedStatus.isRevoked)
     }
 
     // MARK: - Refund Revocation
 
     func testEntitlementRevocation_whenPurchaseRefunded() async throws {
+        let session = try requireSession()
+        let service = try requireService()
         let outcome = try await service.purchase(tier: .lifetime)
-        guard case .success(let transaction) = outcome else {
+        guard case let .success(transaction) = outcome else {
             XCTFail("Expected purchase outcome to be .success")
             return
         }
@@ -165,11 +225,13 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         XCTAssertTrue(activeStatus.isActive)
 
         // Simulate refund in StoreKitTest session
-        try session.refundTransaction(identifier: Int(transaction.id))
+        try session.refundTransaction(identifier: UInt(transaction.id))
 
-        // Refresh entitlements after refund
+        // Sync StoreKitTest state into StoreKit 2's local store before refreshing entitlements
+        try await AppStore.sync()
         let refundedStatus = await service.refreshEntitlements()
         XCTAssertFalse(refundedStatus.isActive, "Refunded transaction must not grant active entitlement")
+        XCTAssertTrue(refundedStatus.isRevoked, "Refunded transaction must set isRevoked consistently")
         XCTAssertNil(refundedStatus.activeTier)
         XCTAssertEqual(refundedStatus.premiumAccess, .unavailable)
     }
@@ -177,6 +239,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Restore Purchases Flow
 
     func testRestorePurchases_restoresExistingEntitlements() async throws {
+        let session = try requireSession()
         // Simulate a purchase outside this service instance (e.g. on another device or prior install)
         _ = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
 
@@ -227,7 +290,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
             .restoreFailed(""),
             .networkError(""),
             .userCancelled,
-            .unknown("")
+            .unknown(""),
         ]
 
         for error in errors {
@@ -248,11 +311,16 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         XCTAssertFalse(initial.isActive)
 
         await mock.setEntitlement(.inactive)
+        await mock.setSimulatedOutcome(.userCancelled)
         let cancelOutcome = try await mock.purchase(tier: .monthly)
         guard case .userCancelled = cancelOutcome else {
-            XCTFail("Expected default mock outcome to be .userCancelled")
+            XCTFail("Expected simulated .userCancelled outcome")
             return
         }
+
+        await mock.setSimulatedOutcome(nil)
+        let successOutcome = try await mock.purchase(tier: .monthly)
+        XCTAssertTrue(successOutcome.isSuccess)
 
         // Simulate setting lifetime entitlement
         await mock.setEntitlement(.lifetime())
