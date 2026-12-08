@@ -437,4 +437,40 @@ final class PaywallAndProfileViewTests: XCTestCase {
         let products = try await mockService.loadProducts()
         XCTAssertTrue(products.isEmpty)
     }
+
+    // MARK: - Phase 4: MeProfile, Destinations & LegalSupport
+
+    func testMeProfileGreetingHandlesEmptyAndWhitespaceNames() {
+        XCTAssertEqual(MeProfilePresentationHelper.greetingText(displayName: nil), "Hi there")
+        XCTAssertEqual(MeProfilePresentationHelper.greetingText(displayName: ""), "Hi there")
+        XCTAssertEqual(MeProfilePresentationHelper.greetingText(displayName: "   \n\t "), "Hi there")
+        XCTAssertEqual(MeProfilePresentationHelper.greetingText(displayName: "Satyam"), "Hi, Satyam")
+        XCTAssertEqual(MeProfilePresentationHelper.greetingText(displayName: "  Satyam  "), "Hi, Satyam")
+    }
+
+    func testMeProfileFormattedDateProducesNonEmptyAbbreviatedString() {
+        let referenceDate = Date(timeIntervalSince1970: 1_787_616_000)
+        let formatted = MeProfilePresentationHelper.formattedDate(referenceDate)
+        XCTAssertFalse(formatted.isEmpty)
+        XCTAssertEqual(formatted, referenceDate.formatted(date: .abbreviated, time: .omitted))
+    }
+
+    func testLegalSupportBillingAndRefundURLsAndCopy() {
+        XCTAssertEqual(
+            LegalSupport.manageSubscriptionsURL.absoluteString,
+            "https://apps.apple.com/account/subscriptions"
+        )
+        XCTAssertEqual(LegalSupport.refundHelpURL.absoluteString, "https://reportaproblem.apple.com")
+        XCTAssertTrue(HelpLegalCopy.subscriptionOwnershipNotice.contains("Apple ID"))
+        XCTAssertTrue(HelpLegalCopy.billingAndRefundSummary.contains("Apple"))
+    }
+
+    func testDestinationViewsRenderBodies() {
+        let model = makeTestAppModel(subscriptionService: MockSubscriptionService())
+        XCTAssertNotNil(EditProfileView(model: model).body)
+        XCTAssertNotNil(DefaultSupportSettingsView(model: model).body)
+        XCTAssertNotNil(AccountView(model: model).body)
+        XCTAssertNotNil(DataPrivacyView(model: model).body)
+        XCTAssertNotNil(HelpLegalView().body)
+    }
 }

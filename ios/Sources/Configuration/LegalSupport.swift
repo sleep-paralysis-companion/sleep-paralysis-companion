@@ -9,6 +9,7 @@ nonisolated enum LegalSupport {
     static let supportURL = requiredURL("https://sleepparalysis.app/support")
     static let accountDeletionURL = requiredURL("https://sleepparalysis.app/delete-account")
     static let manageSubscriptionsURL = requiredURL("https://apps.apple.com/account/subscriptions")
+    static let refundHelpURL = requiredURL("https://reportaproblem.apple.com")
     static let supportEmailURL = requiredURL("mailto:\(supportEmail)")
 
     private static func requiredURL(_ value: String) -> URL {
@@ -36,4 +37,12 @@ nonisolated enum HelpLegalCopy {
     static let emergencyBoundary =
         "Use the emergency and support resources available in your location. " +
         "Sleep Paralysis Companion does not contact emergency services."
+
+    static let subscriptionOwnershipNotice =
+        "Subscriptions are managed by your Apple ID. Deleting your app account or local data " +
+        "does not automatically cancel an active App Store subscription."
+
+    static let billingAndRefundSummary =
+        "Subscriptions, free trials, and cancellations are managed through your Apple ID. " +
+        "Apple handles all App Store billing and refund requests."
 }

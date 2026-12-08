@@ -781,6 +781,71 @@ final class ApplicationLaunchUITests: XCTestCase {
     }
 
     @MainActor
+    func testMeProfileAndDestinationBillingClarity() {
+        let app = authenticatedApplication()
+        app.launchEnvironment["SPC_UI_TEST_OPEN_ME"] = "1"
+        app.launch()
+
+        let meTab = app.buttons["Me"]
+        if meTab.waitForExistence(timeout: 8) {
+            makeHittable(meTab, in: app)
+            meTab.tap()
+        }
+
+        let freeBadge = app.staticTexts["me.badge.free"]
+        XCTAssertTrue(freeBadge.waitForExistence(timeout: 8))
+
+        let upgradeButton = app.buttons["me.upgrade"]
+        XCTAssertTrue(upgradeButton.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["me.restorePurchases"].exists)
+
+        // Verify Account screen subscription notice & manage button
+        let accountButton = app.buttons["me.row.account"]
+        XCTAssertTrue(accountButton.waitForExistence(timeout: 6))
+        accountButton.tap()
+        XCTAssertTrue(app.navigationBars["Account"].waitForExistence(timeout: 8))
+        let accountManage = app.buttons["account.manageSubscriptions"]
+        XCTAssertTrue(accountManage.waitForExistence(timeout: 4))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        // Verify Privacy & Data screen
+        let privacyButton = app.buttons["me.row.privacyData"]
+        XCTAssertTrue(privacyButton.waitForExistence(timeout: 6))
+        privacyButton.tap()
+        XCTAssertTrue(app.navigationBars["Data and privacy"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["Delete all local app data"].waitForExistence(timeout: 4))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        // Verify Help and Legal billing & refund links
+        let helpButton = app.buttons["me.row.helpLegal"]
+        XCTAssertTrue(helpButton.waitForExistence(timeout: 6))
+        helpButton.tap()
+        XCTAssertTrue(app.navigationBars["Help and legal"].waitForExistence(timeout: 8))
+        let manageLink = app.links["helpLegal.manageSubscriptions"]
+        let manageButton = app.buttons["helpLegal.manageSubscriptions"]
+        XCTAssertTrue(manageLink.waitForExistence(timeout: 4) || manageButton.waitForExistence(timeout: 1))
+        let refundLink = app.links["helpLegal.refundHelp"]
+        let refundButton = app.buttons["helpLegal.refundHelp"]
+        XCTAssertTrue(refundLink.waitForExistence(timeout: 4) || refundButton.waitForExistence(timeout: 1))
+        app.swipeUp()
+        XCTAssertTrue(
+            app.links["helpLegal.privacy"].waitForExistence(timeout: 4)
+                || app.buttons["helpLegal.privacy"].waitForExistence(timeout: 1)
+        )
+        XCTAssertTrue(app.links["helpLegal.terms"].exists || app.buttons["helpLegal.terms"].exists)
+        XCTAssertTrue(app.links["helpLegal.support"].exists || app.buttons["helpLegal.support"].exists)
+        XCTAssertTrue(app.links["helpLegal.deleteAccount"].exists || app.buttons["helpLegal.deleteAccount"].exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        // Verify founder card is below menu (scroll down to reach it)
+        let founderConnect = app.buttons["Connect to the founder"]
+        makeHittable(founderConnect, in: app)
+        XCTAssertTrue(founderConnect.exists)
+
+        app.terminate()
+    }
+
+    @MainActor
     private func authenticatedApplication(
         namespace: String = UUID().uuidString,
         userID: String = UUID().uuidString,

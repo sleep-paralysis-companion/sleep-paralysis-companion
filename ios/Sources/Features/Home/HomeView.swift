@@ -299,7 +299,7 @@ struct HomeView: View {
     }
 }
 
-private struct HomeBackground: View {
+struct HomeBackground: View {
     var body: some View {
         LinearGradient(
             colors: [HomeScreenPalette.backgroundTop, HomeScreenPalette.backgroundBottom],
