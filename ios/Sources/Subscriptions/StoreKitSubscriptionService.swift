@@ -14,6 +14,7 @@ nonisolated protocol SubscriptionServiceProtocol: Sendable {
 
     func loadProducts() async throws -> [Product]
     func product(for tier: SubscriptionProductTier) async throws -> Product
+    func introOfferEligibility() async -> [SubscriptionProductTier: Bool]
     func purchase(_ product: Product) async throws -> PurchaseOutcome
     func purchase(tier: SubscriptionProductTier) async throws -> PurchaseOutcome
     func refreshEntitlements() async -> SubscriptionEntitlementStatus
@@ -129,6 +130,26 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
             return match
         }
         throw SubscriptionError.productNotFound(tier.productID)
+    }
+
+    func introOfferEligibility() async -> [SubscriptionProductTier: Bool] {
+        if availableProducts.isEmpty {
+            _ = try? await loadProducts()
+        }
+        var eligibility: [SubscriptionProductTier: Bool] = [:]
+        for product in availableProducts {
+            guard let tier = SubscriptionProductTier(productID: product.id) else {
+                continue
+            }
+            guard let subscription = product.subscription,
+                  subscription.introductoryOffer != nil
+            else {
+                eligibility[tier] = false
+                continue
+            }
+            eligibility[tier] = await subscription.isEligibleForIntroOffer
+        }
+        return eligibility
     }
 
     // MARK: - Transaction Listener
@@ -433,6 +454,11 @@ actor MockSubscriptionService: SubscriptionServiceProtocol {
     var simulatedLoadError: Error?
     var simulatedPurchaseError: Error?
     var simulatedRestoreError: Error?
+    var simulatedIntroOfferEligibility: [SubscriptionProductTier: Bool] = [
+        .monthly: true,
+        .annual: true,
+        .lifetime: false,
+    ]
 
     private var entitlementContinuations: [UUID: AsyncStream<SubscriptionEntitlementStatus>.Continuation] = [:]
 
@@ -470,6 +496,22 @@ actor MockSubscriptionService: SubscriptionServiceProtocol {
 
     func setAvailableProducts(_ products: [Product]) {
         self.availableProducts = products
+    }
+
+    func setSimulatedIntroOfferEligibility(_ eligibility: [SubscriptionProductTier: Bool]) {
+        self.simulatedIntroOfferEligibility = eligibility
+    }
+
+    func setSimulatedLoadError(_ error: Error?) {
+        self.simulatedLoadError = error
+    }
+
+    func introOfferEligibility() async -> [SubscriptionProductTier: Bool] {
+        var result: [SubscriptionProductTier: Bool] = [:]
+        for tier in SubscriptionProductTier.allCases {
+            result[tier] = tier.hasIntroductoryTrial && (simulatedIntroOfferEligibility[tier] ?? false)
+        }
+        return result
     }
 
     func loadProducts() async throws -> [Product] {

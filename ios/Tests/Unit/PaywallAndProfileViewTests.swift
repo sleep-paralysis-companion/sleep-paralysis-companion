@@ -222,4 +222,219 @@ final class PaywallAndProfileViewTests: XCTestCase {
         XCTAssertFalse(SubscriptionProductTier.lifetime.isSubscription)
         XCTAssertTrue(SubscriptionProductTier.lifetime.isLifetime)
     }
+
+    // MARK: - Paywall Pricing, Eligibility & Compliance Helpers
+
+    func testPaywallLocalizedMonthlyEquivalentAndSavingsMath() {
+        let usdStyle = Decimal.FormatStyle.Currency(code: "USD", locale: Locale(identifier: "en_US"))
+        let monthlyEq = PaywallPresentationHelper.annualMonthlyEquivalent(
+            annualPrice: Decimal(string: "59.99") ?? 59.99,
+            formatStyle: usdStyle
+        )
+        XCTAssertEqual(monthlyEq, "$5.00")
+
+        let eurStyle = Decimal.FormatStyle.Currency(code: "EUR", locale: Locale(identifier: "en_IE"))
+        let eurMonthlyEq = PaywallPresentationHelper.annualMonthlyEquivalent(
+            annualPrice: Decimal(string: "59.99") ?? 59.99,
+            formatStyle: eurStyle
+        )
+        XCTAssertTrue(eurMonthlyEq.contains("5.00"))
+        XCTAssertTrue(eurMonthlyEq.contains("€"))
+
+        let savings = PaywallPresentationHelper.annualSavingsPercentage(
+            annualPrice: Decimal(string: "59.99") ?? 59.99,
+            monthlyPrice: Decimal(string: "8.99") ?? 8.99
+        )
+        XCTAssertEqual(savings, 44)
+
+        XCTAssertNil(
+            PaywallPresentationHelper.annualSavingsPercentage(
+                annualPrice: Decimal(120),
+                monthlyPrice: Decimal(10)
+            )
+        )
+        XCTAssertNil(
+            PaywallPresentationHelper.annualSavingsPercentage(
+                annualPrice: Decimal(0),
+                monthlyPrice: Decimal(10)
+            )
+        )
+    }
+
+    func testPaywallIntroEligibilityCopy_eligibleVsIneligible() {
+        let eligibleAnnualBadges = PaywallPresentationHelper.badges(
+            for: .annual,
+            isEligibleForIntroOffer: true,
+            savingsPercentage: 44,
+            isCurrentPlan: false
+        )
+        XCTAssertTrue(eligibleAnnualBadges.contains { $0.title == "3-Day Free Trial" })
+        XCTAssertTrue(eligibleAnnualBadges.contains { $0.title == "Save 44%" })
+
+        let ineligibleAnnualBadges = PaywallPresentationHelper.badges(
+            for: .annual,
+            isEligibleForIntroOffer: false,
+            savingsPercentage: 44,
+            isCurrentPlan: false
+        )
+        XCTAssertFalse(ineligibleAnnualBadges.contains { $0.title == "3-Day Free Trial" })
+        XCTAssertTrue(ineligibleAnnualBadges.contains { $0.title == "Save 44%" })
+
+        XCTAssertEqual(
+            PaywallPresentationHelper.ctaTitle(
+                for: .annual,
+                isEligibleForIntroOffer: true,
+                entitlement: .inactive
+            ),
+            "Start 3-Day Free Trial"
+        )
+        XCTAssertEqual(
+            PaywallPresentationHelper.ctaTitle(
+                for: .annual,
+                isEligibleForIntroOffer: false,
+                entitlement: .inactive
+            ),
+            "Subscribe Now"
+        )
+        XCTAssertEqual(
+            PaywallPresentationHelper.subtitle(
+                for: .monthly,
+                displayPrice: "$8.99",
+                isEligibleForIntroOffer: true,
+                isCurrentPlan: false
+            ),
+            "3 days free, then $8.99/month. Cancel anytime."
+        )
+        XCTAssertEqual(
+            PaywallPresentationHelper.subtitle(
+                for: .monthly,
+                displayPrice: "$8.99",
+                isEligibleForIntroOffer: false,
+                isCurrentPlan: false
+            ),
+            "$8.99/month. Cancel anytime."
+        )
+
+        let eligibleDisclosure = PaywallPresentationHelper.billingDisclosure(
+            for: .annual,
+            displayPrice: "$59.99",
+            isEligibleForIntroOffer: true,
+            entitlement: .inactive
+        )
+        XCTAssertTrue(eligibleDisclosure.contains("3-day free trial"))
+
+        let ineligibleDisclosure = PaywallPresentationHelper.billingDisclosure(
+            for: .annual,
+            displayPrice: "$59.99",
+            isEligibleForIntroOffer: false,
+            entitlement: .inactive
+        )
+        XCTAssertFalse(ineligibleDisclosure.lowercased().contains("trial"))
+        XCTAssertTrue(ineligibleDisclosure.contains("$59.99/year"))
+    }
+
+    func testPaywallLifetimeDisclosureOwnedPlanAndLoadStates() {
+        let lifetimeDisclosure = PaywallPresentationHelper.billingDisclosure(
+            for: .lifetime,
+            displayPrice: "$149.99",
+            isEligibleForIntroOffer: false,
+            entitlement: .inactive
+        )
+        XCTAssertEqual(
+            lifetimeDisclosure,
+            "One-time non-consumable purchase charged to your Apple ID. No recurring charges or auto-renewal."
+        )
+
+        let activeAnnual = SubscriptionEntitlementStatus.active(
+            tier: .annual,
+            expirationDate: Date().addingTimeInterval(86400 * 365),
+            isInTrial: false,
+            isAutoRenewOn: true
+        )
+        XCTAssertEqual(
+            PaywallPresentationHelper.ctaTitle(
+                for: .annual,
+                isEligibleForIntroOffer: false,
+                entitlement: activeAnnual
+            ),
+            "Current Plan"
+        )
+        XCTAssertTrue(
+            PaywallPresentationHelper.isPurchaseDisabled(
+                selectedTier: .annual,
+                entitlement: activeAnnual,
+                loadState: .loaded,
+                hasSelectedProduct: true,
+                isPurchasing: false,
+                isRestoring: false
+            )
+        )
+        XCTAssertFalse(
+            PaywallPresentationHelper.isPurchaseDisabled(
+                selectedTier: .lifetime,
+                entitlement: activeAnnual,
+                loadState: .loaded,
+                hasSelectedProduct: true,
+                isPurchasing: false,
+                isRestoring: false
+            )
+        )
+
+        let lifetimeEntitlement = SubscriptionEntitlementStatus.lifetime()
+        XCTAssertEqual(
+            PaywallPresentationHelper.ctaTitle(
+                for: .annual,
+                isEligibleForIntroOffer: false,
+                entitlement: lifetimeEntitlement
+            ),
+            "Lifetime Access Active"
+        )
+        XCTAssertTrue(
+            PaywallPresentationHelper.isPurchaseDisabled(
+                selectedTier: .annual,
+                entitlement: lifetimeEntitlement,
+                loadState: .loaded,
+                hasSelectedProduct: true,
+                isPurchasing: false,
+                isRestoring: false
+            )
+        )
+
+        XCTAssertTrue(
+            PaywallPresentationHelper.isPurchaseDisabled(
+                selectedTier: .annual,
+                entitlement: .inactive,
+                loadState: .loading,
+                hasSelectedProduct: false,
+                isPurchasing: false,
+                isRestoring: false
+            )
+        )
+        XCTAssertTrue(
+            PaywallPresentationHelper.isPurchaseDisabled(
+                selectedTier: .annual,
+                entitlement: .inactive,
+                loadState: .failed("Offline"),
+                hasSelectedProduct: false,
+                isPurchasing: false,
+                isRestoring: false
+            )
+        )
+    }
+
+    func testPaywallProductLoadFailureAndRetryWithMockService() async throws {
+        let mockService = MockSubscriptionService()
+        await mockService.setSimulatedLoadError(SubscriptionError.networkError("Offline"))
+
+        do {
+            _ = try await mockService.loadProducts()
+            XCTFail("Expected loadProducts to fail when simulatedLoadError is set")
+        } catch {
+            // Expected
+        }
+
+        await mockService.setSimulatedLoadError(nil)
+        let products = try await mockService.loadProducts()
+        XCTAssertTrue(products.isEmpty)
+    }
 }

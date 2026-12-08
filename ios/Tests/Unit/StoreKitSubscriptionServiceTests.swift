@@ -341,4 +341,48 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         XCTAssertEqual(monthlyStatus.activeTier, .monthly)
         XCTAssertTrue(monthlyStatus.isInTrial)
     }
+
+    func testIntroOfferEligibility_liveStoreKitReflectsPreAndPostPurchaseState() async throws {
+        let service = try requireService()
+        _ = try await service.loadProducts()
+
+        let initialEligibility = await service.introOfferEligibility()
+        XCTAssertEqual(initialEligibility[.annual], true)
+        XCTAssertEqual(initialEligibility[.monthly], true)
+        XCTAssertEqual(initialEligibility[.lifetime], false)
+
+        let outcome = try await service.purchase(tier: .monthly)
+        XCTAssertTrue(outcome.isSuccess)
+
+        let postPurchaseEligibility = await service.introOfferEligibility()
+        XCTAssertEqual(postPurchaseEligibility[.monthly], false)
+        XCTAssertEqual(postPurchaseEligibility[.annual], false)
+        XCTAssertEqual(postPurchaseEligibility[.lifetime], false)
+    }
+
+    func testMockSubscriptionService_simulatesIntroEligibilityAndLoadError() async throws {
+        let mock = MockSubscriptionService()
+        let defaultEligibility = await mock.introOfferEligibility()
+        XCTAssertEqual(defaultEligibility[.annual], true)
+        XCTAssertEqual(defaultEligibility[.monthly], true)
+        XCTAssertEqual(defaultEligibility[.lifetime], false)
+
+        await mock.setSimulatedIntroOfferEligibility([
+            .annual: false,
+            .monthly: false,
+            .lifetime: true,
+        ])
+        let updatedEligibility = await mock.introOfferEligibility()
+        XCTAssertEqual(updatedEligibility[.annual], false)
+        XCTAssertEqual(updatedEligibility[.monthly], false)
+        XCTAssertEqual(updatedEligibility[.lifetime], false)
+
+        await mock.setSimulatedLoadError(SubscriptionError.networkError("Offline"))
+        do {
+            _ = try await mock.loadProducts()
+            XCTFail("Expected simulatedLoadError to throw")
+        } catch let error as SubscriptionError {
+            XCTAssertEqual(error, .networkError("Offline"))
+        }
+    }
 }
