@@ -44,6 +44,7 @@ nonisolated enum AppRoute: String, CaseIterable, Codable, Hashable, Sendable {
     case alarmHistory
     case alarmScheduleEditor
     case morningCheckIn
+    case checkInHistory
     case checkInDetail
     case editQuestionnaire
     case accessibility
@@ -134,6 +135,7 @@ nonisolated struct DeepLinkResolver: Sendable {
         case "catalog", "curated-audio": .curatedAudioLibrary
         case "schedule", "schedules", "alarm-history": .alarmHistory
         case "checkin": .morningCheckIn
+        case "history", "checkin-history": .checkInHistory
         case "privacy": .dataPrivacy
         case "help": .helpLegal
         case "account": .account

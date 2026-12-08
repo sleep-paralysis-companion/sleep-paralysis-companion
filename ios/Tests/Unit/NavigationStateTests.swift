@@ -12,6 +12,8 @@ final class NavigationStateTests: XCTestCase {
             ("spc://catalog", .curatedAudioLibrary),
             ("spc://schedule", .alarmHistory),
             ("spc://checkin", .morningCheckIn),
+            ("spc://history", .checkInHistory),
+            ("spc://checkin-history", .checkInHistory),
             ("spc://privacy", .dataPrivacy),
             ("spc://help", .helpLegal),
             ("spc://account", .account),

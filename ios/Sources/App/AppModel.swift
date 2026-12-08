@@ -20,6 +20,7 @@ final class AppModel {
     var feedbackMessage: String?
     var subscriptionEntitlement: SubscriptionEntitlementStatus = .inactive
     var isPaywallPresented: Bool = false
+    private(set) var hasPresentedOnboardingPaywall = false
     var isPurchasing: Bool = false
     var isRestoring: Bool = false
     var availableProducts: [SubscriptionProductTier] = []
@@ -559,6 +560,9 @@ final class AppModel {
             case "morning-check-in":
                 selectedTab = .sleep
                 isMorningCheckInPresented = true
+            case "check-in-history":
+                selectedTab = .sleep
+                path = [.checkInHistory]
             case "check-in-detail":
                 selectedTab = .sleep
                 selectedCheckInID = checkIns.first?.id
@@ -779,9 +783,17 @@ final class AppModel {
                     updatedAt: wakePreference.updatedAt
                 )
                 alarmSchedules = [namedSchedule]
+                let isCompletingOnboarding = launchDestination != .home
                 launchDestination = .home
                 resetNavigation()
                 selectedTab = .home
+                if isCompletingOnboarding,
+                   !subscriptionEntitlement.isActive,
+                   !hasShownOnboardingPaywall(for: profileID)
+                {
+                    markOnboardingPaywallShown(for: profileID)
+                    presentPaywall(source: "onboarding")
+                }
                 do {
                     try await refreshScheduleDeviceArtifacts(requestPermission: requestPermission)
                 } catch {
@@ -2303,9 +2315,10 @@ final class AppModel {
         cancelPendingSnoozeBackupNotification()
         audioController.stopPlayback()
         playbackState = .idle
+        let canPresentCheckIn = checkAccess(for: .checkInHistory)
         withAnimation(.easeInOut(duration: 0.35)) {
             isAlarmRinging = false
-            isMorningCheckInPresented = true
+            isMorningCheckInPresented = canPresentCheckIn
         }
         ringingAlarmSchedule = nil
         analytics.track(.alarmStopped, parameters: [:])
@@ -2313,8 +2326,10 @@ final class AppModel {
             endSleepSession()
         }
 
-        // Stopping alarm immediately presents the morning questionnaire
-        selectedTab = .sleep
+        if canPresentCheckIn {
+            // Stopping alarm immediately presents the morning questionnaire for entitled users
+            selectedTab = .sleep
+        }
     }
 
     func startForegroundAlarmMonitoring() {
@@ -2529,8 +2544,10 @@ final class AppModel {
     }
 
     func selectCheckIn(_ value: SubmittedCheckIn) {
-        selectedCheckInID = value.id
-        open(.checkInDetail)
+        executeGated(capability: .checkInHistory) {
+            selectedCheckInID = value.id
+            performOpen(.checkInDetail)
+        }
     }
 
     func deleteCheckIn(_ value: SubmittedCheckIn) {
@@ -2635,6 +2652,7 @@ final class AppModel {
                 try await audioFiles.deleteAll(profileID: profileID)
                 await cleanupAllStructuredExports()
                 try await store.deleteAllLocalData(userID: userID)
+                clearOnboardingPaywallShown(for: profileID)
                 try? await authentication.signOut()
                 clearSessionState()
                 launchDestination = .splash
@@ -2719,6 +2737,29 @@ final class AppModel {
 
     func open(_ route: AppRoute) {
         guard launchDestination == .home else { return }
+        if let capability = requiredCapability(for: route) {
+            executeGated(capability: capability) {
+                performOpen(route)
+            }
+            return
+        }
+        performOpen(route)
+    }
+
+    private func requiredCapability(for route: AppRoute) -> ProductCapability? {
+        switch route {
+        case .curatedAudioLibrary:
+            .curatedAudio
+        case .audioLibrary:
+            .personalAudio
+        case .morningCheckIn, .checkInHistory, .checkInDetail:
+            .checkInHistory
+        default:
+            nil
+        }
+    }
+
+    private func performOpen(_ route: AppRoute) {
         if route == .morningCheckIn {
             isMorningCheckInPresented = true
             selectedTab = .sleep
@@ -2750,8 +2791,6 @@ final class AppModel {
                 return
             }
             if host == "checkin" {
-                selectedTab = .sleep
-                isMorningCheckInPresented = true
                 open(.morningCheckIn)
                 return
             }
@@ -2964,8 +3003,28 @@ final class AppModel {
 
     // MARK: - Subscriptions & Access Gating
 
-    func presentPaywall() {
+    private static func onboardingPaywallKey(for profileID: UUID) -> String {
+        "spc.onboardingPaywallPresented.\(profileID.uuidString)"
+    }
+
+    private func hasShownOnboardingPaywall(for profileID: UUID) -> Bool {
+        hasPresentedOnboardingPaywall
+            || UserDefaults.standard.bool(forKey: Self.onboardingPaywallKey(for: profileID))
+    }
+
+    private func markOnboardingPaywallShown(for profileID: UUID) {
+        hasPresentedOnboardingPaywall = true
+        UserDefaults.standard.set(true, forKey: Self.onboardingPaywallKey(for: profileID))
+    }
+
+    private func clearOnboardingPaywallShown(for profileID: UUID) {
+        hasPresentedOnboardingPaywall = false
+        UserDefaults.standard.removeObject(forKey: Self.onboardingPaywallKey(for: profileID))
+    }
+
+    func presentPaywall(source: String = "manual") {
         isPaywallPresented = true
+        analytics.track(.paywallViewed, parameters: ["source": source])
     }
 
     func dismissPaywall() {
@@ -3029,6 +3088,7 @@ final class AppModel {
         isPurchasing = true
         purchaseErrorMessage = nil
         purchasePendingMessage = nil
+        analytics.track(.purchaseStarted, parameters: ["tier": tier.rawValue])
         defer { isPurchasing = false }
 
         do {
@@ -3038,6 +3098,7 @@ final class AppModel {
                 isPaywallPresented = false
                 purchaseErrorMessage = nil
                 purchasePendingMessage = nil
+                analytics.track(.purchaseSucceeded, parameters: ["tier": tier.rawValue])
             } else {
                 switch outcome {
                 case .pending:
@@ -3048,14 +3109,26 @@ final class AppModel {
                     break
                 case let .failed(error):
                     purchaseErrorMessage = userFacingErrorMessage(for: error)
+                    analytics.track(
+                        .purchaseFailed,
+                        parameters: ["tier": tier.rawValue, "reason": error.analyticsReason]
+                    )
                 case .success, .mockSuccess:
                     break
                 }
             }
         } catch let error as SubscriptionError {
             purchaseErrorMessage = userFacingErrorMessage(for: error)
+            analytics.track(
+                .purchaseFailed,
+                parameters: ["tier": tier.rawValue, "reason": error.analyticsReason]
+            )
         } catch {
             purchaseErrorMessage = "The purchase could not be completed. Please try again."
+            analytics.track(
+                .purchaseFailed,
+                parameters: ["tier": tier.rawValue, "reason": "unknown"]
+            )
         }
     }
 
@@ -3064,6 +3137,7 @@ final class AppModel {
         purchaseErrorMessage = nil
         purchasePendingMessage = nil
         let wasPaywallPresented = isPaywallPresented
+        analytics.track(.restoreTapped, parameters: ["source": wasPaywallPresented ? "paywall" : "settings"])
         defer { isRestoring = false }
 
         do {
@@ -3153,9 +3227,43 @@ final class AppModel {
         case .allowed:
             action()
         case .premiumRequired:
-            presentPaywall()
+            presentPaywall(source: "gate_\(capability.analyticsName)")
         case .unavailable:
             feedbackMessage = "This feature is currently unavailable."
+        }
+    }
+}
+
+private extension ProductCapability {
+    var analyticsName: String {
+        switch self {
+        case .curatedAudio:
+            "curated_audio"
+        case .personalAudio:
+            "personal_audio"
+        case .checkInHistory:
+            "checkin_history"
+        }
+    }
+}
+
+private extension SubscriptionError {
+    var analyticsReason: String {
+        switch self {
+        case .productNotFound:
+            "product_not_found"
+        case .unverifiedTransaction:
+            "unverified_transaction"
+        case .purchaseFailed:
+            "purchase_failed"
+        case .restoreFailed:
+            "restore_failed"
+        case .networkError:
+            "network_error"
+        case .userCancelled:
+            "user_cancelled"
+        case .unknown:
+            "unknown"
         }
     }
 }

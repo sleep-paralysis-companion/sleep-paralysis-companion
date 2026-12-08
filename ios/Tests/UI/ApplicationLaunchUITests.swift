@@ -121,7 +121,7 @@ final class ApplicationLaunchUITests: XCTestCase {
 
     @MainActor
     func testAuthenticatedQ1ThroughQ3AudioScheduleHomeGroundingAndCheckInJourney() {
-        let app = authenticatedApplication()
+        let app = authenticatedApplication(premiumActive: true)
         app.launch()
 
         XCTAssertTrue(
@@ -232,6 +232,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         makeHittable(saveSchedule, in: app)
         saveSchedule.tap()
         acceptNotificationPermissionIfNeeded()
+        dismissPaywallIfPresent(in: app)
 
         XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 12))
         capture("12-home", app: app)
@@ -633,6 +634,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         makeHittable(saveSchedule, in: app)
         saveSchedule.tap()
         acceptNotificationPermissionIfNeeded()
+        dismissPaywallIfPresent(in: app)
 
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 12))
         app.buttons["sleepSession.start"].tap()
@@ -689,6 +691,7 @@ final class ApplicationLaunchUITests: XCTestCase {
         makeHittable(saveSchedule, in: app)
         saveSchedule.tap()
         acceptNotificationPermissionIfNeeded()
+        dismissPaywallIfPresent(in: app)
 
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 12))
         app.terminate()
@@ -735,11 +738,55 @@ final class ApplicationLaunchUITests: XCTestCase {
     }
 
     @MainActor
+    func testOnboardingCompletionPresentsPaywallOnceAndGatesMorningCheckIn() {
+        let app = authenticatedApplication()
+        app.launch()
+
+        let weekly = app.buttons["Weekly"]
+        XCTAssertTrue(weekly.waitForExistence(timeout: 8))
+        weekly.tap()
+        let scared = app.buttons["I lie awake scared for a while"]
+        XCTAssertTrue(scared.waitForExistence(timeout: 8))
+        scared.tap()
+        let alone = app.buttons["No – I go through this alone"]
+        XCTAssertTrue(alone.waitForExistence(timeout: 8))
+        alone.tap()
+
+        XCTAssertTrue(app.buttons["comfortVoice.skip"].waitForExistence(timeout: 8))
+        app.buttons["comfortVoice.skip"].tap()
+
+        let continueBtn = app.buttons["Continue to comfort audio"]
+        XCTAssertTrue(continueBtn.waitForExistence(timeout: 8))
+        continueBtn.tap()
+
+        let saveSchedule = app.buttons["schedule.save"]
+        XCTAssertTrue(saveSchedule.waitForExistence(timeout: 8))
+        makeHittable(saveSchedule, in: app)
+        saveSchedule.tap()
+        acceptNotificationPermissionIfNeeded()
+
+        let paywallDismiss = app.buttons["paywall.dismiss"]
+        XCTAssertTrue(paywallDismiss.waitForExistence(timeout: 8))
+        paywallDismiss.tap()
+
+        XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
+
+        swipeUp(in: app)
+        let checkInAction = app.buttons["home.morningCheckIn"]
+        makeHittable(checkInAction, in: app)
+        checkInAction.tap()
+        XCTAssertTrue(paywallDismiss.waitForExistence(timeout: 8))
+        paywallDismiss.tap()
+        XCTAssertTrue(app.buttons["home.morningCheckIn"].waitForExistence(timeout: 8))
+    }
+
+    @MainActor
     private func authenticatedApplication(
         namespace: String = UUID().uuidString,
         userID: String = UUID().uuidString,
         showcaseRoute: String? = nil,
-        catalogScenario: String? = nil
+        catalogScenario: String? = nil,
+        premiumActive: Bool = false
     ) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["SPC_LOCAL_STORE_NAMESPACE"] = namespace
@@ -750,7 +797,18 @@ final class ApplicationLaunchUITests: XCTestCase {
         if let catalogScenario {
             app.launchEnvironment["SPC_UI_TEST_CATALOG_SCENARIO"] = catalogScenario
         }
+        if premiumActive {
+            app.launchEnvironment["SPC_UI_TEST_PREMIUM_ACTIVE"] = "1"
+        }
         return app
+    }
+
+    @MainActor
+    private func dismissPaywallIfPresent(in app: XCUIApplication) {
+        let dismissButton = app.buttons["paywall.dismiss"]
+        if dismissButton.waitForExistence(timeout: 3) {
+            dismissButton.tap()
+        }
     }
 
     @MainActor

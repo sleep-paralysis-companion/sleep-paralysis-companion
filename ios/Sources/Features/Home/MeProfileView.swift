@@ -176,7 +176,7 @@ struct MeProfileView: View {
 
             HStack {
                 Button("View all plans") {
-                    model.presentPaywall()
+                    model.presentPaywall(source: "me_profile")
                 }
                 .font(AppTypographyRole.footnote)
                 .foregroundStyle(Color(red: 0.72, green: 0.61, blue: 1.0))
@@ -236,7 +236,7 @@ struct MeProfileView: View {
 
             Button {
                 AppHaptics.primaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                model.presentPaywall()
+                model.presentPaywall(source: "me_profile")
             } label: {
                 Text("Upgrade to Premium")
                     .font(AppTypographyRole.control)
@@ -341,8 +341,15 @@ struct MeProfileView: View {
                 .foregroundStyle(.white.opacity(0.5))
                 .padding(.top, 26)
                 .padding(.bottom, 10)
-            row("🎧", "Audio library") { model.open(.curatedAudioLibrary) }
-            row("🎙️", "Personal audio") { model.open(.audioLibrary) }
+            row("🎧", "Audio library", isLocked: !model.checkAccess(for: .curatedAudio)) {
+                model.open(.curatedAudioLibrary)
+            }
+            row("🎙️", "Personal audio", isLocked: !model.checkAccess(for: .personalAudio)) {
+                model.open(.audioLibrary)
+            }
+            row("🕒", "Check-in history", isLocked: !model.checkAccess(for: .checkInHistory)) {
+                model.open(.checkInHistory)
+            }
             row("⚙️", "Default Settings") { model.open(.defaultSettings) }
             logoutRow { confirmLogOut = true }
         }
@@ -375,6 +382,7 @@ struct MeProfileView: View {
         _ icon: String,
         _ title: String,
         detail: String? = nil,
+        isLocked: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button {
@@ -392,7 +400,14 @@ struct MeProfileView: View {
                 Text(title)
                     .font(AppFont.inter(size: 20, relativeTo: .title3, weight: .medium))
                 Spacer()
-                if let detail {
+                if isLocked {
+                    Label("Premium", systemImage: "lock.fill")
+                        .font(AppTypographyRole.caption)
+                        .foregroundStyle(Color(red: 0.72, green: 0.61, blue: 1.0))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.purple.opacity(0.2), in: Capsule())
+                } else if let detail {
                     Text(detail).foregroundStyle(.white.opacity(0.6))
                 }
                 Image(systemName: "chevron.right")

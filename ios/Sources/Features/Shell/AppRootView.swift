@@ -227,6 +227,8 @@ private struct AppRouteDestinationView: View {
             .navigationBarBackButtonHidden(true)
         case .morningCheckIn:
             MorningCheckInView(model: model)
+        case .checkInHistory:
+            HistoryView(model: model)
         case .checkInDetail:
             CheckInDetailView(model: model)
         case .editQuestionnaire:

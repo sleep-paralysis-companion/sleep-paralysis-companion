@@ -437,6 +437,195 @@ final class AppModelAccessPolicyTests: XCTestCase {
         XCTAssertEqual(resolvedGroupID, "group-from-product")
         XCTAssertEqual(model.subscriptionGroupID, "group-from-product")
     }
+
+    // MARK: - Phase 2: Route, Deep-Link, Alarm & Onboarding Paywall Gating
+
+    func testFreeEmergencySleepSessionAlarmsAndUtilitiesRemainAccessibleWhenUnentitled() throws {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+        model.setSessionForTesting(profileID: UUID(), userID: UUID())
+        model.setLaunchDestinationForTesting(.home)
+
+        // Emergency sleep session & recovery audio
+        model.startSleepSession()
+        XCTAssertTrue(model.isSleepSessionPresented)
+        XCTAssertFalse(model.isPaywallPresented)
+        model.endSleepSession()
+
+        try model.openDeepLink(XCTUnwrap(URL(string: "spc://sleep-session")))
+        XCTAssertFalse(model.isPaywallPresented)
+
+        try model.openDeepLink(XCTUnwrap(URL(string: "spc://grounding")))
+        XCTAssertTrue(model.isSleepSessionPresented)
+        XCTAssertFalse(model.isPaywallPresented)
+        model.endSleepSession()
+
+        // Alarms and utility routes
+        for route in [
+            AppRoute.sleepSchedule,
+            .alarmHistory,
+            .alarmScheduleEditor,
+            .dataPrivacy,
+            .helpLegal,
+            .account,
+        ] {
+            model.setPath([])
+            model.open(route)
+            XCTAssertEqual(model.path, [route], "Route \(route) must remain free")
+            XCTAssertFalse(model.isPaywallPresented)
+        }
+    }
+
+    func testPremiumRoutesAndDeepLinksAreGatedWhenUnentitledAndOpenWhenEntitled() async throws {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+        model.setSessionForTesting(profileID: UUID(), userID: UUID())
+        model.setLaunchDestinationForTesting(.home)
+
+        let gatedCases: [(AppRoute, String)] = [
+            (.curatedAudioLibrary, "spc://catalog"),
+            (.audioLibrary, "spc://audio"),
+            (.checkInHistory, "spc://history"),
+            (.morningCheckIn, "spc://checkin"),
+        ]
+
+        for (route, deepLink) in gatedCases {
+            model.setPath([])
+            model.dismissPaywall()
+            model.open(route)
+            XCTAssertTrue(model.path.isEmpty, "Unentitled open(\(route)) must not navigate")
+            XCTAssertTrue(model.isPaywallPresented, "Unentitled open(\(route)) must present paywall")
+            XCTAssertFalse(model.isMorningCheckInPresented)
+
+            model.dismissPaywall()
+            try model.openDeepLink(XCTUnwrap(URL(string: deepLink)))
+            XCTAssertTrue(model.path.isEmpty, "Unentitled deep link \(deepLink) must not navigate")
+            XCTAssertTrue(model.isPaywallPresented, "Unentitled deep link \(deepLink) must present paywall")
+            XCTAssertFalse(model.isMorningCheckInPresented, "spc://checkin must not present check-in before approval")
+        }
+
+        // selectCheckIn must also gate .checkInDetail
+        let sampleCheckIn = try SubmittedCheckIn(
+            id: UUID(),
+            profileID: XCTUnwrap(model.profileID),
+            reportedForLocalDate: "2026-12-08",
+            reportedTimezoneID: "UTC",
+            occurrence: .no,
+            perceivedIntensity: nil,
+            presentState: nil,
+            spcOutcome: nil,
+            postEpisodeSupport: nil,
+            sleepHelpOutcome: .didNotUseIt,
+            note: nil,
+            createdAt: Date(),
+            updatedAt: Date(),
+            revision: 1,
+            deletedAt: nil
+        )
+        model.dismissPaywall()
+        model.selectCheckIn(sampleCheckIn)
+        XCTAssertNil(model.selectedCheckInID)
+        XCTAssertTrue(model.isPaywallPresented)
+        XCTAssertTrue(model.path.isEmpty)
+
+        // Activate entitlement and verify all gated routes open cleanly
+        await mockService.setEntitlement(.active)
+        model.activate()
+        await waitForAppModel { model.subscriptionEntitlement.isActive }
+        model.setLaunchDestinationForTesting(.home)
+        model.dismissPaywall()
+
+        for (route, _) in gatedCases {
+            model.setPath([])
+            model.open(route)
+            XCTAssertEqual(model.path, [route])
+            XCTAssertFalse(model.isPaywallPresented)
+            if route == .morningCheckIn {
+                XCTAssertTrue(model.isMorningCheckInPresented)
+                model.completeMorningCheckIn()
+            }
+        }
+    }
+
+    func testStopAlarmDoesNotBypassCheckInGatingOrPopPaywallForFreeUsers() async {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+        model.setSessionForTesting(profileID: UUID(), userID: UUID())
+        model.setLaunchDestinationForTesting(.home)
+        model.isAlarmRinging = true
+
+        model.stopAlarm()
+
+        XCTAssertFalse(model.isAlarmRinging)
+        XCTAssertFalse(model.isMorningCheckInPresented, "Free user stopping alarm must not bypass check-in gate")
+        XCTAssertFalse(model.isPaywallPresented, "Stopping alarm must not abruptly pop up paywall")
+
+        // Entitled user still gets morning check-in on stopAlarm
+        await mockService.setEntitlement(.active)
+        model.activate()
+        await waitForAppModel { model.subscriptionEntitlement.isActive }
+        model.setLaunchDestinationForTesting(.home)
+        model.isAlarmRinging = true
+
+        model.stopAlarm()
+
+        XCTAssertFalse(model.isAlarmRinging)
+        XCTAssertTrue(model.isMorningCheckInPresented)
+        XCTAssertFalse(model.isPaywallPresented)
+    }
+
+    func testEndOfOnboardingPaywallTriggersOnceForFreeUserAndNeverOnLaterScheduleEdits() async {
+        let session = Phase1BFixture.session(userID: UUID())
+        let store = makeTestPhase1Store(namespace: "test-paywall-free-\(UUID().uuidString)")
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(
+            authService: ScriptedOAuthSessionService(restoreResult: .fresh(session)),
+            store: store,
+            subscriptionService: mockService
+        )
+        model.activate()
+        await waitForAppModel { model.profileID != nil }
+        model.setLaunchDestinationForTesting(.sleepSchedule)
+
+        // Completing onboarding transitions to .home and presents paywall once
+        model.saveSleepSchedule(SleepSchedule.defaultValue, requestPermission: false)
+        await waitForAppModel { model.launchDestination == .home }
+
+        XCTAssertTrue(model.isPaywallPresented)
+        XCTAssertTrue(model.hasPresentedOnboardingPaywall)
+
+        model.dismissPaywall()
+        XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertEqual(model.launchDestination, .home)
+
+        // Later schedule edits from .home must NOT re-trigger the onboarding paywall
+        var editedSchedule = SleepSchedule.defaultValue
+        editedSchedule.wakeHour = 8
+        model.saveSleepSchedule(editedSchedule, requestPermission: false)
+        await waitForAppModel { model.sleepSchedule.wakeHour == 8 }
+
+        XCTAssertFalse(model.isPaywallPresented)
+    }
+
+    func testEndOfOnboardingPaywallIsSkippedWhenAlreadyEntitled() async {
+        let session = Phase1BFixture.session(userID: UUID())
+        let store = makeTestPhase1Store(namespace: "test-paywall-entitled-\(UUID().uuidString)")
+        let mockService = MockSubscriptionService(initialStatus: .active)
+        let model = makeTestAppModel(
+            authService: ScriptedOAuthSessionService(restoreResult: .fresh(session)),
+            store: store,
+            subscriptionService: mockService
+        )
+        model.activate()
+        await waitForAppModel { model.subscriptionEntitlement.isActive && model.profileID != nil }
+
+        model.setLaunchDestinationForTesting(.sleepSchedule)
+
+        model.saveSleepSchedule(SleepSchedule.defaultValue, requestPermission: false)
+        await waitForAppModel { model.launchDestination == .home }
+
+        XCTAssertFalse(model.isPaywallPresented)
+    }
 }
 
 // MARK: - MockSubscriptionService Test Helpers

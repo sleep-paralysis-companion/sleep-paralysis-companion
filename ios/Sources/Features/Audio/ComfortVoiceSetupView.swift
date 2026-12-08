@@ -59,6 +59,10 @@ struct PersonalAudioSetupView: View {
             allowedContentTypes: [.audio],
             allowsMultipleSelection: false
         ) { result in
+            guard isOnboarding || model.checkAccess(for: .personalAudio) else {
+                model.executeGated(capability: .personalAudio) {}
+                return
+            }
             if case let .success(urls) = result, let url = urls.first {
                 model.importAudio(from: url)
             }
@@ -247,7 +251,9 @@ struct PersonalAudioSetupView: View {
                 .padding(.top, 12)
             } else {
                 Button {
-                    isImporting = true
+                    performGatedAction {
+                        isImporting = true
+                    }
                 } label: {
                     Label(
                         latestClip == nil ? "Upload Recording" : "Replace with Audio File",
@@ -435,11 +441,13 @@ struct PersonalAudioSetupView: View {
 
     private func saveAndContinueButton(_ clip: PersonalAudioClipMetadata) -> some View {
         Button {
-            model.selectPersonalClip(clip)
-            if isOnboarding {
-                model.continueFromAudioSetup()
-            } else if !model.path.isEmpty {
-                model.setPath(Array(model.path.dropLast()))
+            performGatedAction {
+                model.selectPersonalClip(clip)
+                if isOnboarding {
+                    model.continueFromAudioSetup()
+                } else if !model.path.isEmpty {
+                    model.setPath(Array(model.path.dropLast()))
+                }
             }
         } label: {
             HStack(spacing: 12) {
@@ -476,20 +484,32 @@ struct PersonalAudioSetupView: View {
         return "Tap to record"
     }
 
+    private func performGatedAction(_ action: () -> Void) {
+        if isOnboarding {
+            action()
+        } else {
+            model.executeGated(capability: .personalAudio, action: action)
+        }
+    }
+
     private func toggleRecording() {
         if model.isRecording {
             model.stopAndSaveRecording()
         } else {
-            recordingStartedAt = .now
-            model.startRecording()
+            performGatedAction {
+                recordingStartedAt = .now
+                model.startRecording()
+            }
         }
     }
 
     private func togglePlayback(_ clip: PersonalAudioClipMetadata) {
-        if isPlaying(clip) {
-            model.togglePlayback()
-        } else {
-            model.play(clip)
+        performGatedAction {
+            if isPlaying(clip) {
+                model.togglePlayback()
+            } else {
+                model.play(clip)
+            }
         }
     }
 

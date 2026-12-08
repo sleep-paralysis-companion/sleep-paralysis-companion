@@ -445,6 +445,7 @@ final class AlarmAndLockScreenCompanionFlowTests: XCTestCase {
     @MainActor
     func testTriggerAlarmRingingSetsStateAndStopNavigatesToCheckIn() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         XCTAssertFalse(model.isAlarmRinging)
@@ -473,6 +474,7 @@ final class AlarmAndLockScreenCompanionFlowTests: XCTestCase {
     @MainActor
     func testAlarmDeepLinksRouteCorrectly() throws {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         let ringingURL = try XCTUnwrap(URL(string: "spc://alarm-ringing"))
@@ -537,6 +539,7 @@ final class AlarmAndLockScreenCompanionFlowTests: XCTestCase {
     @MainActor
     func testAlarmRingingViewHierarchyAndStopNavigation() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         let view = AlarmRingingView(model: model)
@@ -554,6 +557,7 @@ final class AlarmAndLockScreenCompanionFlowTests: XCTestCase {
     @MainActor
     func testStopAlarmDoubleTriggerSafetyAndIdempotency() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         model.triggerAlarmRinging()

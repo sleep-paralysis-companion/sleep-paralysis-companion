@@ -57,6 +57,7 @@ struct HomeView: View {
                         scheduleSummary
                         editScheduleLink
                         quickActions
+                        checkInHistoryLink
                     }
                     .padding(.horizontal, 24)
                     .padding(.top, 8)
@@ -147,8 +148,48 @@ struct HomeView: View {
         .accessibilityIdentifier("home.editSchedule")
     }
 
+    private var checkInHistoryLink: some View {
+        let isLocked = !model.checkAccess(for: .checkInHistory)
+        return Button {
+            AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
+            model.open(.checkInHistory)
+        } label: {
+            HStack(spacing: 16) {
+                HomeIconBadge(systemImage: "clock")
+
+                Text("Check-in history")
+                    .font(AppFont.inter(size: 18, relativeTo: .callout))
+
+                Spacer(minLength: 8)
+
+                if isLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(HomeScreenPalette.accent)
+                        .accessibilityLabel("Premium")
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 21, weight: .medium))
+                    .foregroundStyle(HomeScreenPalette.textSecondary)
+            }
+            .padding(.horizontal, 20)
+            .frame(maxWidth: .infinity, minHeight: 68)
+            .background(HomeScreenPalette.cardSecondary)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(HomeScreenPalette.blueBorder, lineWidth: 1.2)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isLocked ? "Check-in history, Premium" : "Check-in history")
+        .accessibilityIdentifier("home.checkInHistory")
+    }
+
     @ViewBuilder
     private var quickActions: some View {
+        let checkInLocked = !model.checkAccess(for: .checkInHistory)
         if dynamicTypeSize.isAccessibilitySize {
             VStack(spacing: 16) {
                 quickAction(
@@ -163,6 +204,7 @@ struct HomeView: View {
                     detail: "Start your day mindfully",
                     icon: "sunrise",
                     identifier: "home.morningCheckIn",
+                    isLocked: checkInLocked,
                     action: { model.open(.morningCheckIn) }
                 )
             }
@@ -180,6 +222,7 @@ struct HomeView: View {
                     detail: "Start your day\nmindfully",
                     icon: "sunrise",
                     identifier: "home.morningCheckIn",
+                    isLocked: checkInLocked,
                     action: { model.open(.morningCheckIn) }
                 )
             }
@@ -191,6 +234,7 @@ struct HomeView: View {
         detail: String,
         icon: String,
         identifier: String? = nil,
+        isLocked: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button {
@@ -198,8 +242,18 @@ struct HomeView: View {
             action()
         } label: {
             VStack(alignment: .leading, spacing: 0) {
-                HomeIconBadge(systemImage: icon)
-                    .padding(.bottom, 20)
+                HStack(alignment: .top) {
+                    HomeIconBadge(systemImage: icon)
+                    Spacer(minLength: 8)
+                    if isLocked {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(HomeScreenPalette.accent)
+                            .padding(8)
+                            .background(HomeScreenPalette.accent.opacity(0.14), in: Circle())
+                    }
+                }
+                .padding(.bottom, 20)
 
                 Text(title)
                     .font(AppFont.inter(size: 17, relativeTo: .headline, weight: .semibold))
