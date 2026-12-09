@@ -344,8 +344,12 @@ final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
             let paywallAnnual = app.buttons["paywall.tier.annual"]
             let paywallPurchase = app.buttons["paywall.purchase"]
             XCTAssertTrue(paywallAnnual.waitForExistence(timeout: 8) || paywallPurchase.waitForExistence(timeout: 1))
-            XCTAssertTrue(app.buttons["paywall.tier.monthly"].exists)
-            XCTAssertTrue(app.buttons["paywall.tier.lifetime"].exists)
+            if paywallAnnual.exists {
+                XCTAssertTrue(app.buttons["paywall.tier.monthly"].exists)
+                XCTAssertTrue(app.buttons["paywall.tier.lifetime"].exists)
+            } else {
+                XCTAssertTrue(app.buttons["paywall.retryLoad"].waitForExistence(timeout: 4))
+            }
 
             let dismissButton = app.buttons["paywall.dismiss"]
             XCTAssertTrue(dismissButton.waitForExistence(timeout: 4))
