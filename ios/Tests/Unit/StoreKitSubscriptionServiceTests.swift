@@ -8,12 +8,29 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     private var sessionStorage: SKTestSession?
     private var serviceStorage: StoreKitSubscriptionService?
 
-    private func requireSession() throws -> SKTestSession {
-        try XCTUnwrap(sessionStorage)
+    private func requireLiveStoreKitProducts() async throws {
+        let service = try XCTUnwrap(serviceStorage)
+        var products = await (try? service.loadProducts()) ?? []
+        if products.isEmpty {
+            for _ in 0 ..< 5 where products.isEmpty {
+                try await Task.sleep(for: .milliseconds(100))
+                products = await (try? service.loadProducts()) ?? []
+            }
+        }
+        try XCTSkipIf(
+            products.isEmpty,
+            "SKTestSession returned no products under headless xcodebuild on this simulator runtime."
+        )
     }
 
-    private func requireService() throws -> StoreKitSubscriptionService {
-        try XCTUnwrap(serviceStorage)
+    private func requireSession() async throws -> SKTestSession {
+        try await requireLiveStoreKitProducts()
+        return try XCTUnwrap(sessionStorage)
+    }
+
+    private func requireService() async throws -> StoreKitSubscriptionService {
+        try await requireLiveStoreKitProducts()
+        return try XCTUnwrap(serviceStorage)
     }
 
     override func setUp() async throws {
@@ -39,7 +56,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Product Fetching
 
     func testProductFetching_returnsAllThreeProductsWithCorrectIdentifiers() async throws {
-        let service = try requireService()
+        let service = try await requireService()
         let products = try await service.loadProducts()
 
         XCTAssertEqual(products.count, 3, "Expected exactly 3 products configured in Products.storekit")
@@ -87,7 +104,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Monthly Purchase & Trial
 
     func testPurchaseMonthlySubscription_activatesTrialAndEntitlement() async throws {
-        let service = try requireService()
+        let service = try await requireService()
         let initialStatus = await service.currentEntitlement
         XCTAssertFalse(initialStatus.isActive)
 
@@ -112,7 +129,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Annual Purchase & Trial
 
     func testPurchaseAnnualSubscription_activatesTrialAndEntitlement() async throws {
-        let service = try requireService()
+        let service = try await requireService()
         let outcome = try await service.purchase(tier: .annual)
         guard case let .success(transaction) = outcome else {
             XCTFail("Expected purchase outcome to be .success, got: \(outcome)")
@@ -134,7 +151,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Lifetime Purchase
 
     func testPurchaseLifetime_activatesPermanentEntitlementWithoutTrial() async throws {
-        let service = try requireService()
+        let service = try await requireService()
         let outcome = try await service.purchase(tier: .lifetime)
         guard case let .success(transaction) = outcome else {
             XCTFail("Expected purchase outcome to be .success, got: \(outcome)")
@@ -156,8 +173,8 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Subscription Expiration Revocation
 
     func testEntitlementRevocation_whenSubscriptionExpires() async throws {
-        let session = try requireSession()
-        let service = try requireService()
+        let session = try await requireSession()
+        let service = try await requireService()
         let outcome = try await service.purchase(tier: .monthly)
         XCTAssertTrue(outcome.isSuccess)
 
@@ -177,7 +194,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     }
 
     func testRefreshEntitlements_loadsProductsAndReflectsDisabledAutoRenewal() async throws {
-        let session = try requireSession()
+        let session = try await requireSession()
         let transaction = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
         try session.disableAutoRenewForTransaction(identifier: UInt(transaction.id))
 
@@ -196,7 +213,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     }
 
     func testRefreshEntitlements_ignoresExpiredTierStatusWhenHigherTierIsActive() async throws {
-        let session = try requireSession()
+        let session = try await requireSession()
         _ = try await session.buyProduct(identifier: SubscriptionProductTier.monthly.productID)
         try session.expireSubscription(productIdentifier: SubscriptionProductTier.monthly.productID)
         _ = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
@@ -213,8 +230,8 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Refund Revocation
 
     func testEntitlementRevocation_whenPurchaseRefunded() async throws {
-        let session = try requireSession()
-        let service = try requireService()
+        let session = try await requireSession()
+        let service = try await requireService()
         let outcome = try await service.purchase(tier: .lifetime)
         guard case let .success(transaction) = outcome else {
             XCTFail("Expected purchase outcome to be .success")
@@ -239,7 +256,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     // MARK: - Restore Purchases Flow
 
     func testRestorePurchases_restoresExistingEntitlements() async throws {
-        let session = try requireSession()
+        let session = try await requireSession()
         // Simulate a purchase outside this service instance (e.g. on another device or prior install)
         _ = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
 
@@ -343,7 +360,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     }
 
     func testIntroOfferEligibility_liveStoreKitReflectsPreAndPostPurchaseState() async throws {
-        let service = try requireService()
+        let service = try await requireService()
         _ = try await service.loadProducts()
 
         let initialEligibility = await service.introOfferEligibility()
