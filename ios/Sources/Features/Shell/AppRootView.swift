@@ -38,7 +38,7 @@ struct AppRootView: View {
         ) {
             MorningAlarmFlowContainerView(model: model)
         }
-        .sheet(
+        .fullScreenCover(
             isPresented: Binding(
                 get: { model.isPaywallPresented },
                 set: {
@@ -48,7 +48,8 @@ struct AppRootView: View {
                 }
             )
         ) {
-            PaywallView(model: model)
+            PaywallView(model: model, presentation: .inApp, sessionID: model.paywallSessionID)
+                .id(model.paywallSessionID)
         }
         .task {
             model.activate(restoredState: restoredNavigation)
@@ -140,6 +141,12 @@ struct AppRootView: View {
             PersonalAudioSetupView(model: model, isOnboarding: true)
         case .sleepSchedule:
             SleepScheduleView(model: model, isOnboarding: true)
+        case .chooseYourPlan:
+            PaywallView(model: model, presentation: .onboarding) {
+                model.skipOnboardingPlan()
+            }
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationBarBackButtonHidden(true)
         case .home:
             AppTabShellView(model: model)
         case .recoverableError:

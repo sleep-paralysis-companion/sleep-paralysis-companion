@@ -20,7 +20,13 @@ final class AppModel {
     var feedbackMessage: String?
     var subscriptionEntitlement: SubscriptionEntitlementStatus = .inactive
     var isPaywallPresented: Bool = false
-    private(set) var hasPresentedOnboardingPaywall = false
+    private(set) var paywallSessionID: UUID?
+    private(set) var paywallSource = "manual"
+    var hasPresentedOnboardingPaywall: Bool {
+        guard let profileID else { return false }
+        return UserDefaults.standard.bool(forKey: Self.onboardingPaywallKey(for: profileID))
+    }
+
     var isPurchasing: Bool = false
     var isRestoring: Bool = false
     var availableProducts: [SubscriptionProductTier] = []
@@ -417,17 +423,23 @@ final class AppModel {
             let stream = await self.subscriptionService.entitlementUpdates
             for await update in stream {
                 guard !Task.isCancelled else { break }
-                self.subscriptionEntitlement = update
-                if update.isActive {
-                    self.purchasePendingMessage = nil
-                    self.purchaseErrorMessage = nil
-                }
+                self.applySubscriptionEntitlement(update)
             }
         }
     }
 
     #if DEBUG
         private func applyUITestActivationOverrideIfRequested() -> Bool {
+            let environment = ProcessInfo.processInfo.environment
+            if environment["SPC_UI_TEST_SUBSCRIPTION_FIXTURE"] != nil,
+               environment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] != nil
+            {
+                launchDestination = .home
+                selectedTab = .me
+                path = []
+                availableProducts = SubscriptionProductTier.allCases
+                return true
+            }
             if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_AUDIO_LIBRARY"] == "1" {
                 launchDestination = .home
                 selectedTab = .me
@@ -504,7 +516,7 @@ final class AppModel {
         } catch {
             availableProducts = SubscriptionProductTier.allCases
         }
-        subscriptionEntitlement = await subscriptionService.refreshEntitlements()
+        await refreshSubscriptionStatus()
     }
 
     private func trackColdOpenIfNeeded() {
@@ -766,6 +778,7 @@ final class AppModel {
             feedbackMessage = "Choose a valid sleep and wake time."
             return
         }
+        let isCompletingOnboarding = launchDestination == .sleepSchedule
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -783,16 +796,22 @@ final class AppModel {
                     updatedAt: wakePreference.updatedAt
                 )
                 alarmSchedules = [namedSchedule]
-                let isCompletingOnboarding = launchDestination != .home
-                launchDestination = .home
-                resetNavigation()
-                selectedTab = .home
-                if isCompletingOnboarding,
-                   !subscriptionEntitlement.isActive,
-                   !hasShownOnboardingPaywall(for: profileID)
-                {
-                    markOnboardingPaywallShown(for: profileID)
-                    presentPaywall(source: "onboarding")
+                if isCompletingOnboarding, launchDestination == .sleepSchedule {
+                    resetNavigation()
+                    selectedTab = .home
+                    if subscriptionEntitlement.isActive {
+                        launchDestination = .home
+                    } else if !hasShownOnboardingPaywall(for: profileID) {
+                        markOnboardingPaywallShown(for: profileID)
+                        launchDestination = .chooseYourPlan
+                        trackPaywallImpression(source: "onboarding")
+                    } else {
+                        launchDestination = .home
+                    }
+                } else if !isCompletingOnboarding {
+                    launchDestination = .home
+                    resetNavigation()
+                    selectedTab = .home
                 }
                 do {
                     try await refreshScheduleDeviceArtifacts(requestPermission: requestPermission)
@@ -1235,6 +1254,9 @@ final class AppModel {
         if hasEnteredBackgroundSinceLaunch {
             hasEnteredBackgroundSinceLaunch = false
             analytics.track(.appOpened, parameters: ["open_type": "foreground"])
+        }
+        if launchDestination != .loading {
+            Task { await refreshSubscriptionStatus() }
         }
         startForegroundAlarmMonitoring()
         checkForegroundAlarmTriggers()
@@ -3008,33 +3030,69 @@ final class AppModel {
     }
 
     private func hasShownOnboardingPaywall(for profileID: UUID) -> Bool {
-        hasPresentedOnboardingPaywall
-            || UserDefaults.standard.bool(forKey: Self.onboardingPaywallKey(for: profileID))
+        UserDefaults.standard.bool(forKey: Self.onboardingPaywallKey(for: profileID))
     }
 
     private func markOnboardingPaywallShown(for profileID: UUID) {
-        hasPresentedOnboardingPaywall = true
         UserDefaults.standard.set(true, forKey: Self.onboardingPaywallKey(for: profileID))
     }
 
     private func clearOnboardingPaywallShown(for profileID: UUID) {
-        hasPresentedOnboardingPaywall = false
         UserDefaults.standard.removeObject(forKey: Self.onboardingPaywallKey(for: profileID))
     }
 
     func presentPaywall(source: String = "manual") {
+        guard !isPaywallPresented else { return }
+        purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+        paywallSessionID = UUID()
+        paywallSource = source
         isPaywallPresented = true
+        trackPaywallImpression(source: source)
+    }
+
+    private func trackPaywallImpression(source: String) {
         analytics.track(.paywallViewed, parameters: ["source": source])
     }
 
+    func skipOnboardingPlan() {
+        guard launchDestination == .chooseYourPlan else { return }
+        launchDestination = .home
+        resetNavigation()
+        selectedTab = .home
+        purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+    }
+
+    private func finishOnboardingPlanIfPresented() {
+        guard launchDestination == .chooseYourPlan else { return }
+        launchDestination = .home
+        resetNavigation()
+        selectedTab = .home
+    }
+
     func dismissPaywall() {
+        guard isPaywallPresented else { return }
         isPaywallPresented = false
+        paywallSessionID = nil
         purchaseErrorMessage = nil
         purchasePendingMessage = nil
     }
 
     func refreshSubscriptionStatus() async {
-        subscriptionEntitlement = await subscriptionService.refreshEntitlements()
+        await applySubscriptionEntitlement(subscriptionService.refreshEntitlements())
+    }
+
+    private func applySubscriptionEntitlement(_ status: SubscriptionEntitlementStatus) {
+        let previous = subscriptionEntitlement
+        subscriptionEntitlement = status
+        if status.isActive {
+            if status.activeTier != previous.activeTier {
+                purchasePendingMessage = nil
+                purchaseErrorMessage = nil
+            }
+            finishOnboardingPlanIfPresented()
+        }
     }
 
     func resolveSubscriptionGroupID() async -> String? {
@@ -3085,93 +3143,242 @@ final class AppModel {
     }
 
     func purchase(tier: SubscriptionProductTier) async {
+        await performPurchase(tier: tier, reviewedProduct: nil, requiresOnboarding: false)
+    }
+
+    func purchaseOnboarding(tier: SubscriptionProductTier, reviewedProduct: ReviewedSubscriptionProduct) async {
+        guard launchDestination == .chooseYourPlan,
+              !subscriptionEntitlement.isActive,
+              reviewedProduct.tier == tier,
+              reviewedProduct.productID == tier.productID
+        else {
+            return
+        }
+        await performPurchase(tier: tier, reviewedProduct: reviewedProduct, requiresOnboarding: true)
+    }
+
+    func purchaseCheckout(
+        tier: SubscriptionProductTier,
+        reviewedProduct: ReviewedSubscriptionProduct,
+        sessionID: UUID
+    ) async {
+        guard isPaywallPresented,
+              paywallSessionID == sessionID,
+              reviewedProduct.tier == tier,
+              reviewedProduct.productID == tier.productID,
+              !subscriptionEntitlement.hasLifetimeAccess,
+              !(subscriptionEntitlement.isActive && subscriptionEntitlement.activeTier == tier)
+        else { return }
+        await performPurchase(
+            tier: tier,
+            reviewedProduct: reviewedProduct,
+            requiresOnboarding: false,
+            requiredPaywallSessionID: sessionID
+        )
+    }
+
+    private func performPurchase(
+        tier: SubscriptionProductTier,
+        reviewedProduct: ReviewedSubscriptionProduct?,
+        requiresOnboarding: Bool,
+        requiredPaywallSessionID: UUID? = nil
+    ) async {
+        guard !isPurchasing, !isRestoring, !subscriptionEntitlement.hasLifetimeAccess,
+              reviewedProduct == nil || (reviewedProduct?.tier == tier && reviewedProduct?.productID == tier.productID),
+              !requiresOnboarding || (launchDestination == .chooseYourPlan && !subscriptionEntitlement.isActive),
+              requiredPaywallSessionID == nil || (
+                  isPaywallPresented
+                      && paywallSessionID == requiredPaywallSessionID
+                      && !subscriptionEntitlement.hasLifetimeAccess
+                      && !(subscriptionEntitlement.isActive && subscriptionEntitlement.activeTier == tier)
+              )
+        else {
+            return
+        }
         isPurchasing = true
         purchaseErrorMessage = nil
         purchasePendingMessage = nil
-        analytics.track(.purchaseStarted, parameters: ["tier": tier.rawValue])
+        let isOnboardingPlan = launchDestination == .chooseYourPlan
+        let checkoutSession = paywallSessionID
+        let checkoutIsCurrent = {
+            self.paywallSessionID == checkoutSession &&
+                (isOnboardingPlan || self.launchDestination != .chooseYourPlan)
+        }
+        let showFeedback = { (message: String, isPending: Bool) in
+            self.setPurchaseFeedback(message, isPending: isPending, checkoutIsCurrent: checkoutIsCurrent())
+        }
+        let analyticsSource = isOnboardingPlan ? "onboarding" : (requiredPaywallSessionID == nil ? nil : paywallSource)
+        let purchaseParameters = purchaseAnalyticsParameters(tier: tier, source: analyticsSource)
+        analytics.track(.purchaseStarted, parameters: purchaseParameters)
         defer { isPurchasing = false }
 
         do {
-            let outcome = try await subscriptionService.purchase(tier: tier)
+            let outcome = try await submitPurchase(tier: tier, reviewedProduct: reviewedProduct)
             if outcome.isSuccess {
-                subscriptionEntitlement = await subscriptionService.currentEntitlement
-                isPaywallPresented = false
-                purchaseErrorMessage = nil
-                purchasePendingMessage = nil
-                analytics.track(.purchaseSucceeded, parameters: ["tier": tier.rawValue])
+                await refreshSubscriptionStatus()
+                if subscriptionEntitlement.isActive {
+                    if checkoutIsCurrent() {
+                        dismissPaywall()
+                    }
+                    analytics.track(.purchaseSucceeded, parameters: purchaseParameters)
+                } else {
+                    showFeedback("We couldn't confirm Premium access yet. Try restoring your purchases.", false)
+                    analytics.track(
+                        .purchaseFailed,
+                        parameters: purchaseParameters.merging(["reason": "entitlement_unavailable"]) { _, new in new }
+                    )
+                }
             } else {
                 switch outcome {
                 case .pending:
-                    purchaseErrorMessage = nil
-                    purchasePendingMessage =
-                        "Your purchase is pending approval. Premium access will unlock automatically once approved."
+                    showFeedback(
+                        "Your purchase is pending approval. Premium access will unlock automatically once approved.",
+                        true
+                    )
                 case .userCancelled:
                     break
                 case let .failed(error):
-                    purchaseErrorMessage = userFacingErrorMessage(for: error)
+                    showFeedback(userFacingErrorMessage(for: error), false)
                     analytics.track(
                         .purchaseFailed,
-                        parameters: ["tier": tier.rawValue, "reason": error.analyticsReason]
+                        parameters: purchaseParameters.merging(["reason": error.analyticsReason]) { _, new in new }
                     )
                 case .success, .mockSuccess:
                     break
                 }
             }
         } catch let error as SubscriptionError {
-            purchaseErrorMessage = userFacingErrorMessage(for: error)
+            showFeedback(userFacingErrorMessage(for: error), false)
             analytics.track(
                 .purchaseFailed,
-                parameters: ["tier": tier.rawValue, "reason": error.analyticsReason]
+                parameters: purchaseParameters.merging(["reason": error.analyticsReason]) { _, new in new }
             )
         } catch {
-            purchaseErrorMessage = "The purchase could not be completed. Please try again."
+            showFeedback("The purchase could not be completed. Please try again.", false)
             analytics.track(
                 .purchaseFailed,
-                parameters: ["tier": tier.rawValue, "reason": "unknown"]
+                parameters: purchaseParameters.merging(["reason": "unknown"]) { _, new in new }
             )
         }
     }
 
+    private func setPurchaseFeedback(_ message: String, isPending: Bool, checkoutIsCurrent: Bool) {
+        guard checkoutIsCurrent else { return }
+        if isPending {
+            guard !subscriptionEntitlement.hasLifetimeAccess else { return }
+            purchaseErrorMessage = nil
+            purchasePendingMessage = message
+        } else {
+            purchaseErrorMessage = message
+        }
+    }
+
+    private func submitPurchase(
+        tier: SubscriptionProductTier,
+        reviewedProduct: ReviewedSubscriptionProduct?
+    ) async throws -> PurchaseOutcome {
+        if let reviewedProduct {
+            return try await subscriptionService.purchase(reviewedProduct)
+        }
+        return try await subscriptionService.purchase(tier: tier)
+    }
+
+    private func purchaseAnalyticsParameters(tier: SubscriptionProductTier, source: String?) -> [String: String] {
+        var parameters = ["tier": tier.rawValue]
+        if let source {
+            parameters["source"] = source
+        }
+        return parameters
+    }
+
     func restorePurchases() async {
+        guard !isPurchasing, !isRestoring else { return }
         isRestoring = true
         purchaseErrorMessage = nil
         purchasePendingMessage = nil
         let wasPaywallPresented = isPaywallPresented
-        analytics.track(.restoreTapped, parameters: ["source": wasPaywallPresented ? "paywall" : "settings"])
+        let checkoutSessionID = paywallSessionID
+        let isOnboardingPlanPresented = launchDestination == .chooseYourPlan
+        let wasCheckoutPresented = wasPaywallPresented || isOnboardingPlanPresented
+        let source = isOnboardingPlanPresented ? "onboarding" : (wasPaywallPresented ? "paywall" : "settings")
+        analytics.track(.restoreTapped, parameters: ["source": source])
         defer { isRestoring = false }
 
         do {
             let status = try await subscriptionService.restorePurchases()
-            subscriptionEntitlement = status
+            applySubscriptionEntitlement(status)
             if status.isActive {
-                isPaywallPresented = false
-                purchaseErrorMessage = nil
-                purchasePendingMessage = nil
-                if !wasPaywallPresented {
+                let checkoutIsCurrent = isRestoreContextCurrent(
+                    wasPaywallPresented: wasPaywallPresented,
+                    sessionID: checkoutSessionID,
+                    wasOnboardingPresented: isOnboardingPlanPresented
+                )
+                if wasPaywallPresented, checkoutIsCurrent {
+                    dismissPaywall()
+                }
+                if checkoutIsCurrent {
+                    purchaseErrorMessage = nil
+                    purchasePendingMessage = nil
+                    finishOnboardingPlanIfPresented()
+                }
+                if !wasPaywallPresented, !isOnboardingPlanPresented {
                     feedbackMessage = "Your purchases were restored."
                 }
             } else {
-                let message = "No active subscription found to restore."
-                if wasPaywallPresented {
-                    purchaseErrorMessage = message
-                } else {
-                    feedbackMessage = message
-                }
+                presentRestoreFeedback(
+                    "No active subscription found to restore.",
+                    wasCheckoutPresented: wasCheckoutPresented,
+                    wasPaywallPresented: wasPaywallPresented,
+                    sessionID: checkoutSessionID,
+                    wasOnboardingPresented: isOnboardingPlanPresented
+                )
             }
         } catch let error as SubscriptionError {
-            let message = userFacingErrorMessage(for: error)
-            if wasPaywallPresented {
-                purchaseErrorMessage = message
-            } else {
-                feedbackMessage = message
-            }
+            presentRestoreFeedback(
+                userFacingErrorMessage(for: error),
+                wasCheckoutPresented: wasCheckoutPresented,
+                wasPaywallPresented: wasPaywallPresented,
+                sessionID: checkoutSessionID,
+                wasOnboardingPresented: isOnboardingPlanPresented
+            )
         } catch {
-            let message = "We were unable to restore your purchases. Please try again later."
-            if wasPaywallPresented {
-                purchaseErrorMessage = message
-            } else {
-                feedbackMessage = message
-            }
+            presentRestoreFeedback(
+                "We were unable to restore your purchases. Please try again later.",
+                wasCheckoutPresented: wasCheckoutPresented,
+                wasPaywallPresented: wasPaywallPresented,
+                sessionID: checkoutSessionID,
+                wasOnboardingPresented: isOnboardingPlanPresented
+            )
+        }
+    }
+
+    private func isRestoreContextCurrent(
+        wasPaywallPresented: Bool,
+        sessionID: UUID?,
+        wasOnboardingPresented: Bool
+    ) -> Bool {
+        if wasPaywallPresented {
+            return isPaywallPresented && paywallSessionID == sessionID
+        }
+        return wasOnboardingPresented && launchDestination == .chooseYourPlan
+    }
+
+    private func presentRestoreFeedback(
+        _ message: String,
+        wasCheckoutPresented: Bool,
+        wasPaywallPresented: Bool,
+        sessionID: UUID?,
+        wasOnboardingPresented: Bool
+    ) {
+        let isCurrent = isRestoreContextCurrent(
+            wasPaywallPresented: wasPaywallPresented,
+            sessionID: sessionID,
+            wasOnboardingPresented: wasOnboardingPresented
+        )
+        if wasCheckoutPresented, isCurrent {
+            purchaseErrorMessage = message
+        } else if !wasCheckoutPresented {
+            feedbackMessage = message
         }
     }
 

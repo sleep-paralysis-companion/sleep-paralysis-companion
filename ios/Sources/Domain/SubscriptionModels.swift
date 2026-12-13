@@ -73,6 +73,21 @@ nonisolated enum SubscriptionProductTier: String, CaseIterable, Identifiable, Se
     }
 }
 
+nonisolated struct ReviewedSubscriptionProduct: Sendable {
+    let tier: SubscriptionProductTier
+    let product: Product
+
+    var productID: String {
+        product.id
+    }
+
+    init?(tier: SubscriptionProductTier, product: Product) {
+        guard product.id == tier.productID else { return nil }
+        self.tier = tier
+        self.product = product
+    }
+}
+
 /// Strongly typed errors for subscription and in-app purchase operations.
 ///
 /// User-facing messages are kept clear and calm, avoiding technical jargon
@@ -146,30 +161,51 @@ nonisolated enum PurchaseOutcome: Sendable {
 
 typealias Product = StoreKit.Product
 
-/// Current entitlement and premium status of the user.
-///
-/// Encapsulates whether premium access is active, which tier is active,
-/// expiration date, free trial status, auto-renewal state, and revocation flag.
-nonisolated struct SubscriptionEntitlementStatus: Equatable, Sendable {
-    let isActive: Bool
-    let activeTier: SubscriptionProductTier?
-    let expirationDate: Date?
-    let isInTrial: Bool
-    let isAutoRenewOn: Bool
-    let isRevoked: Bool
-    let originalPurchaseDate: Date?
-    let latestTransactionID: UInt64?
+nonisolated struct LifetimeOwnership: Equatable, Sendable {
+    let purchaseDate: Date
+    let transactionID: UInt64?
+}
 
-    static let inactive = SubscriptionEntitlementStatus(
-        isActive: false,
-        activeTier: nil,
-        expirationDate: nil,
-        isInTrial: false,
-        isAutoRenewOn: false,
-        isRevoked: false,
-        originalPurchaseDate: nil,
-        latestTransactionID: nil
-    )
+nonisolated struct RecurringOwnership: Equatable, Sendable {
+    enum Period: Equatable, Sendable {
+        case subscribed
+        case grace
+        case unknown
+    }
+
+    let tier: SubscriptionProductTier
+    let period: Period
+    let paidPeriodExpiration: Date?
+    let gracePeriodExpiration: Date?
+    let nextRenewalDate: Date?
+    /// A nil value means Apple renewal information is unavailable.
+    let willAutoRenew: Bool?
+    let isInTrial: Bool
+    let originalPurchaseDate: Date?
+    let transactionID: UInt64?
+
+    var accessExpiration: Date? {
+        switch period {
+        case .subscribed: paidPeriodExpiration
+        case .grace: gracePeriodExpiration
+        case .unknown: nil
+        }
+    }
+}
+
+/// Lifetime is the primary access source when both purchases are present.
+nonisolated struct SubscriptionEntitlementStatus: Equatable, Sendable {
+    let lifetimeOwnership: LifetimeOwnership?
+    let recurring: RecurringOwnership?
+    private let observedRevocation: Bool
+
+    init(lifetime: LifetimeOwnership? = nil, recurring: RecurringOwnership? = nil, revoked: Bool = false) {
+        lifetimeOwnership = lifetime
+        self.recurring = recurring
+        observedRevocation = revoked
+    }
+
+    static let inactive = SubscriptionEntitlementStatus()
 
     static let active = SubscriptionEntitlementStatus.active(
         tier: .annual,
@@ -178,62 +214,89 @@ nonisolated struct SubscriptionEntitlementStatus: Equatable, Sendable {
         isAutoRenewOn: true
     )
 
-    static let revoked = SubscriptionEntitlementStatus(
-        isActive: false,
-        activeTier: nil,
-        expirationDate: nil,
-        isInTrial: false,
-        isAutoRenewOn: false,
-        isRevoked: true,
-        originalPurchaseDate: nil,
-        latestTransactionID: nil
-    )
+    static let revoked = SubscriptionEntitlementStatus(revoked: true)
 
     static func active(
         tier: SubscriptionProductTier,
         expirationDate: Date?,
         isInTrial: Bool,
         isAutoRenewOn: Bool,
+        isAutoRenewStatusKnown: Bool = true,
         originalPurchaseDate: Date? = nil,
         latestTransactionID: UInt64? = nil
     ) -> SubscriptionEntitlementStatus {
-        SubscriptionEntitlementStatus(
-            isActive: true,
-            activeTier: tier,
-            expirationDate: expirationDate,
+        if tier == .lifetime {
+            return .lifetime(purchaseDate: originalPurchaseDate ?? Date(), transactionID: latestTransactionID)
+        }
+        return SubscriptionEntitlementStatus(recurring: RecurringOwnership(
+            tier: tier,
+            period: .subscribed,
+            paidPeriodExpiration: expirationDate,
+            gracePeriodExpiration: nil,
+            nextRenewalDate: isAutoRenewStatusKnown && isAutoRenewOn ? expirationDate : nil,
+            willAutoRenew: isAutoRenewStatusKnown ? isAutoRenewOn : nil,
             isInTrial: isInTrial,
-            isAutoRenewOn: isAutoRenewOn,
-            isRevoked: false,
             originalPurchaseDate: originalPurchaseDate,
-            latestTransactionID: latestTransactionID
-        )
+            transactionID: latestTransactionID
+        ))
     }
 
     static func lifetime(
         purchaseDate: Date = Date(),
-        transactionID: UInt64? = nil
+        transactionID: UInt64? = nil,
+        recurring: RecurringOwnership? = nil
     ) -> SubscriptionEntitlementStatus {
         SubscriptionEntitlementStatus(
-            isActive: true,
-            activeTier: .lifetime,
-            expirationDate: nil,
-            isInTrial: false,
-            isAutoRenewOn: false,
-            isRevoked: false,
-            originalPurchaseDate: purchaseDate,
-            latestTransactionID: transactionID
+            lifetime: LifetimeOwnership(purchaseDate: purchaseDate, transactionID: transactionID),
+            recurring: recurring
         )
     }
 
     var hasLifetimeAccess: Bool {
-        isActive && !isRevoked && activeTier == .lifetime
+        lifetimeOwnership != nil
     }
 
     var isSubscriptionActive: Bool {
-        isActive && !isRevoked && (activeTier == .monthly || activeTier == .annual)
+        recurring != nil
+    }
+
+    var isActive: Bool {
+        hasLifetimeAccess || isSubscriptionActive
+    }
+
+    var activeTier: SubscriptionProductTier? {
+        hasLifetimeAccess ? .lifetime : recurring?.tier
+    }
+
+    var isRevoked: Bool {
+        !isActive && observedRevocation
+    }
+
+    var expirationDate: Date? {
+        hasLifetimeAccess ? nil : recurring?.accessExpiration
+    }
+
+    var isInTrial: Bool {
+        recurring?.isInTrial == true
+    }
+
+    var isAutoRenewOn: Bool {
+        recurring?.willAutoRenew == true
+    }
+
+    var isAutoRenewStatusKnown: Bool {
+        recurring?.willAutoRenew != nil
+    }
+
+    var originalPurchaseDate: Date? {
+        lifetimeOwnership?.purchaseDate ?? recurring?.originalPurchaseDate
+    }
+
+    var latestTransactionID: UInt64? {
+        hasLifetimeAccess ? lifetimeOwnership?.transactionID : recurring?.transactionID
     }
 
     var premiumAccess: PremiumAccess {
-        (isActive && !isRevoked) ? .active : .unavailable
+        isActive ? .active : .unavailable
     }
 }

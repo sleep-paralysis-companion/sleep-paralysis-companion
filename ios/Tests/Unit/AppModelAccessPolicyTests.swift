@@ -576,35 +576,71 @@ final class AppModelAccessPolicyTests: XCTestCase {
 
     func testEndOfOnboardingPaywallTriggersOnceForFreeUserAndNeverOnLaterScheduleEdits() async {
         let session = Phase1BFixture.session(userID: UUID())
-        let store = makeTestPhase1Store(namespace: "test-paywall-free-\(UUID().uuidString)")
+        let storeNamespace = "test-paywall-free-\(UUID().uuidString)"
+        let store = makeTestPhase1Store(namespace: storeNamespace)
         let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let analytics = SpyUsageAnalyticsRecorder()
         let model = makeTestAppModel(
             authService: ScriptedOAuthSessionService(restoreResult: .fresh(session)),
             store: store,
-            subscriptionService: mockService
+            subscriptionService: mockService,
+            analytics: analytics
         )
         model.activate()
         await waitForAppModel { model.profileID != nil }
+        model.answer(frequency: .weekly)
+        await waitForAppModel { model.launchDestination == .question(.postEpisodeFeeling) }
+        model.answer(feeling: .awakeScared)
+        await waitForAppModel { model.launchDestination == .question(.calmingPersonContext) }
+        model.answer(context: .alone)
+        await waitForAppModel { model.persona != nil && model.launchDestination == .personalAudio }
         model.setLaunchDestinationForTesting(.sleepSchedule)
 
-        // Completing onboarding transitions to .home and presents paywall once
+        // Saving the schedule transitions directly to the full-page plan step.
         model.saveSleepSchedule(SleepSchedule.defaultValue, requestPermission: false)
-        await waitForAppModel { model.launchDestination == .home }
+        await waitForAppModel { model.launchDestination == .chooseYourPlan }
 
-        XCTAssertTrue(model.isPaywallPresented)
-        XCTAssertTrue(model.hasPresentedOnboardingPaywall)
-
-        model.dismissPaywall()
         XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertTrue(model.hasPresentedOnboardingPaywall)
+        XCTAssertTrue(
+            analytics.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .paywallViewed,
+                    parameters: ["source": "onboarding"]
+                )
+            )
+        )
+
+        model.skipOnboardingPlan()
         XCTAssertEqual(model.launchDestination, .home)
 
-        // Later schedule edits from .home must NOT re-trigger the onboarding paywall
+        // Later schedule edits from Home do not trigger another offer.
         var editedSchedule = SleepSchedule.defaultValue
         editedSchedule.wakeHour = 8
         model.saveSleepSchedule(editedSchedule, requestPermission: false)
         await waitForAppModel { model.sleepSchedule.wakeHour == 8 }
 
         XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertEqual(model.launchDestination, .home)
+
+        // A newly constructed model resumes this completed profile at Home and does not repeat.
+        let relaunchedModel = makeTestAppModel(
+            authService: ScriptedOAuthSessionService(restoreResult: .fresh(session)),
+            store: makeTestPhase1Store(namespace: storeNamespace),
+            subscriptionService: mockService
+        )
+        relaunchedModel.activate()
+        await waitForAppModel { relaunchedModel.profileID != nil }
+        XCTAssertEqual(relaunchedModel.profileID, model.profileID)
+        XCTAssertEqual(relaunchedModel.launchDestination, .home)
+        var relaunchedEdit = editedSchedule
+        relaunchedEdit.wakeHour = 7
+        relaunchedModel.saveSleepSchedule(relaunchedEdit, requestPermission: false)
+        await waitForAppModel { relaunchedModel.sleepSchedule.wakeHour == 7 }
+
+        XCTAssertEqual(relaunchedModel.launchDestination, .home)
+        XCTAssertFalse(relaunchedModel.isPaywallPresented)
+        XCTAssertTrue(relaunchedModel.hasPresentedOnboardingPaywall)
     }
 
     func testEndOfOnboardingPaywallIsSkippedWhenAlreadyEntitled() async {

@@ -194,14 +194,8 @@ struct FigmaSleepScheduleContent: View {
                 .frame(maxWidth: .infinity, minHeight: 64)
         }
         .foregroundStyle(.white)
-        .background(
-            LinearGradient(
-                colors: [Color(red: 0.40, green: 0.28, blue: 0.83), Color(red: 0.20, green: 0.49, blue: 0.84)],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 24))
+        .background(NightPrimaryAction.gradient)
+        .clipShape(RoundedRectangle(cornerRadius: NightPrimaryAction.cornerRadius))
         .disabled(!schedule.isValid || schedule.weekdaysMask == 0)
         .opacity(schedule.isValid && schedule.weekdaysMask != 0 ? 1 : 0.48)
         .accessibilityIdentifier("schedule.save")

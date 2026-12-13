@@ -472,4 +472,59 @@ final class UsageAnalyticsTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testOnboardingPlanPurchaseAndRestoreAnalyticsIncludeOnboardingSource() async {
+        let purchaseSpy = SpyUsageAnalyticsRecorder()
+        let purchaseService = MockSubscriptionService(initialStatus: .inactive)
+        let purchaseModel = makeTestAppModel(
+            subscriptionService: purchaseService,
+            analytics: purchaseSpy
+        )
+        purchaseModel.setLaunchDestinationForTesting(.chooseYourPlan)
+
+        await purchaseModel.purchase(tier: .annual)
+
+        XCTAssertTrue(
+            purchaseSpy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .purchaseStarted,
+                    parameters: ["tier": SubscriptionProductTier.annual.rawValue, "source": "onboarding"]
+                )
+            )
+        )
+        XCTAssertTrue(
+            purchaseSpy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .purchaseSucceeded,
+                    parameters: ["tier": SubscriptionProductTier.annual.rawValue, "source": "onboarding"]
+                )
+            )
+        )
+
+        let restoreSpy = SpyUsageAnalyticsRecorder()
+        let activeStatus = SubscriptionEntitlementStatus.active(
+            tier: .monthly,
+            expirationDate: Date().addingTimeInterval(86400 * 30),
+            isInTrial: false,
+            isAutoRenewOn: true
+        )
+        let restoreModel = makeTestAppModel(
+            subscriptionService: MockSubscriptionService(initialStatus: activeStatus),
+            analytics: restoreSpy
+        )
+        restoreModel.setLaunchDestinationForTesting(.chooseYourPlan)
+
+        await restoreModel.restorePurchases()
+
+        XCTAssertTrue(
+            restoreSpy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .restoreTapped,
+                    parameters: ["source": "onboarding"]
+                )
+            )
+        )
+        XCTAssertEqual(restoreModel.launchDestination, .home)
+    }
 }

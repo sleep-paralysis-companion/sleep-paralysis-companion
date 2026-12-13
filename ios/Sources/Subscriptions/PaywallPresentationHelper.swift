@@ -1,4 +1,5 @@
 import Foundation
+import StoreKit
 
 nonisolated enum PaywallProductLoadState: Equatable, Sendable {
     case loading
@@ -138,10 +139,10 @@ nonisolated enum PaywallPresentationHelper {
         entitlement: SubscriptionEntitlementStatus
     ) -> String {
         if entitlement.hasLifetimeAccess {
-            return "Lifetime Access Active"
+            return "Done"
         }
         if entitlement.isActive, entitlement.activeTier == tier {
-            return "Current Plan"
+            return "View plan details"
         }
         switch tier {
         case .annual, .monthly:
@@ -173,6 +174,11 @@ nonisolated enum PaywallPresentationHelper {
         return false
     }
 
+    static func cancellationDisclosure(includesTrial: Bool) -> String {
+        let period = includesTrial ? "the trial or current period" : "the current period"
+        return "Subscriptions auto-renew unless canceled in Apple ID Settings at least 24 hours before \(period) ends."
+    }
+
     static func billingDisclosure(
         for tier: SubscriptionProductTier,
         displayPrice: String?,
@@ -180,7 +186,13 @@ nonisolated enum PaywallPresentationHelper {
         entitlement: SubscriptionEntitlementStatus
     ) -> String {
         if entitlement.hasLifetimeAccess {
-            return "You already own Lifetime Access. All premium features are permanently unlocked on your Apple ID."
+            return SubscriptionBillingPresentation.lifetimeDisclosure(for: entitlement)
+        }
+        if entitlement.isActive, entitlement.activeTier == tier {
+            return currentPlanDisclosure(entitlement)
+        }
+        if entitlement.isSubscriptionActive {
+            return alternativePlanDisclosure(for: tier)
         }
         switch tier {
         case .lifetime:
@@ -190,11 +202,38 @@ nonisolated enum PaywallPresentationHelper {
             let priceSegment = displayPrice.map { "\($0)/\(period)" } ?? "the selected plan price"
             if isEligibleForIntroOffer, !entitlement.isActive {
                 return "After the 3-day free trial, your Apple ID will be charged \(priceSegment). " +
-                    "Subscriptions auto-renew unless canceled in Apple ID Settings at least 24 hours " +
-                    "before the trial or current period ends."
+                    cancellationDisclosure(includesTrial: true)
             }
-            return "Billed at \(priceSegment) to your Apple ID. Subscriptions auto-renew unless " +
-                "canceled in Apple ID Settings at least 24 hours before the current period ends."
+            return "Billed at \(priceSegment) to your Apple ID. " + cancellationDisclosure(includesTrial: false)
         }
+    }
+
+    private static func currentPlanDisclosure(_ entitlement: SubscriptionEntitlementStatus) -> String {
+        if entitlement.recurring?.period == .grace {
+            return SubscriptionBillingPresentation.disclosure(for: entitlement)
+        }
+        if entitlement.isInTrial, let expirationDate = entitlement.expirationDate, expirationDate > Date() {
+            return "Your current trial ends \(expirationDate.formatted(date: .abbreviated, time: .omitted))."
+        }
+        if !entitlement.isAutoRenewStatusKnown {
+            return "Your current plan is active. Renewal details are unavailable."
+        }
+        if entitlement.isAutoRenewOn, let renewalDate = entitlement.recurring?.nextRenewalDate, renewalDate > Date() {
+            return "Your current plan renews on \(renewalDate.formatted(date: .abbreviated, time: .omitted)). " +
+                "Renewal amount unavailable."
+        }
+        if !entitlement.isAutoRenewOn, let expirationDate = entitlement.expirationDate, expirationDate > Date() {
+            return "Your current access ends \(expirationDate.formatted(date: .abbreviated, time: .omitted)). " +
+                "Auto-renewal is off."
+        }
+        return "Your current plan is active. Renewal details are unavailable."
+    }
+
+    private static func alternativePlanDisclosure(for tier: SubscriptionProductTier) -> String {
+        guard tier == .lifetime else {
+            return "This is an alternative to your current subscription. Apple confirms applicable billing and timing."
+        }
+        return "Lifetime Access is a one-time purchase. Your current subscription may renew independently; " +
+            "manage it in Apple ID Settings."
     }
 }

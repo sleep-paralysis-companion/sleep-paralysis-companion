@@ -60,28 +60,35 @@ struct MeProfileView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 14) {
-            Circle()
-                .fill(HomeScreenPalette.iconBackground)
-                .frame(width: 64, height: 64)
-                .overlay {
-                    Circle()
-                        .stroke(HomeScreenPalette.blueBorder, lineWidth: 1.2)
-                }
-                .overlay {
-                    Image(systemName: "moon.stars.fill")
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(HomeScreenPalette.iconTint)
-                }
-                .accessibilityHidden(true)
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 14))
+        return layout {
+            HStack(spacing: 14) {
+                Circle()
+                    .fill(HomeScreenPalette.iconBackground)
+                    .frame(width: 64, height: 64)
+                    .overlay {
+                        Circle()
+                            .stroke(HomeScreenPalette.blueBorder, lineWidth: 1.2)
+                    }
+                    .overlay {
+                        Image(systemName: "moon.stars.fill")
+                            .font(.system(size: 28, weight: .semibold))
+                            .foregroundStyle(HomeScreenPalette.iconTint)
+                    }
+                    .accessibilityHidden(true)
 
-            Text(MeProfilePresentationHelper.greetingText(displayName: model.profile?.displayName))
-                .font(AppFont.latoBold(size: 28, relativeTo: .title))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-                .minimumScaleFactor(0.75)
+                Text(MeProfilePresentationHelper.greetingText(displayName: model.profile?.displayName))
+                    .font(AppFont.latoBold(size: 28, relativeTo: .title))
+                    .foregroundStyle(.white)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .minimumScaleFactor(0.75)
+            }
 
-            Spacer(minLength: 8)
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer(minLength: 8)
+            }
 
             headerBadge
                 .fixedSize(horizontal: true, vertical: false)
@@ -178,7 +185,10 @@ struct MeProfileView: View {
 
     private func activePlanContent(entitlement: SubscriptionEntitlementStatus) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            let headingLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout())
+            headingLayout {
                 HStack(spacing: 8) {
                     if entitlement.hasLifetimeAccess {
                         Image(systemName: "crown.fill")
@@ -200,8 +210,10 @@ struct MeProfileView: View {
                             .foregroundStyle(.white)
                     }
                 }
-                Spacer()
-                Text(entitlement.hasLifetimeAccess ? "One-Time" : (entitlement.isInTrial ? "3-Day Trial" : "Active"))
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Spacer()
+                }
+                Text(planBadge(for: entitlement))
                     .font(AppTypographyRole.caption)
                     .fontWeight(.semibold)
                     .foregroundStyle(Color.green)
@@ -217,37 +229,33 @@ struct MeProfileView: View {
                 )
                 .font(AppTypographyRole.supporting)
                 .foregroundStyle(HomeScreenPalette.textSecondary)
-            } else if let expiration = entitlement.expirationDate {
-                let dateText = MeProfilePresentationHelper.formattedDate(expiration)
-                if entitlement.isInTrial {
-                    Text("Free trial active until \(dateText). Renews automatically.")
+                if let recurring = entitlement.recurring {
+                    Text(SubscriptionBillingPresentation.separateSubscription(recurring))
                         .font(AppTypographyRole.supporting)
                         .foregroundStyle(HomeScreenPalette.textSecondary)
-                } else if entitlement.isAutoRenewOn {
-                    Text("Renews automatically on \(dateText). Cancel anytime.")
-                        .font(AppTypographyRole.supporting)
-                        .foregroundStyle(HomeScreenPalette.textSecondary)
-                } else {
-                    Text("Access active through \(dateText). Auto-renewal is off.")
-                        .font(AppTypographyRole.supporting)
-                        .foregroundStyle(HomeScreenPalette.textSecondary)
+                        .accessibilityIdentifier("me.separateSubscription")
                 }
             } else {
-                Text("Full access to all soundscapes, custom comfort recordings, and morning check-in history.")
+                Text(SubscriptionBillingPresentation.disclosure(for: entitlement))
                     .font(AppTypographyRole.supporting)
                     .foregroundStyle(HomeScreenPalette.textSecondary)
             }
 
-            HStack {
+            let actionLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+                : AnyLayout(HStackLayout())
+            actionLayout {
                 Button("View all plans") {
                     model.presentPaywall(source: "me_profile")
                 }
                 .font(AppTypographyRole.footnote)
                 .foregroundStyle(HomeScreenPalette.accent)
 
-                Spacer()
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Spacer()
+                }
 
-                if !entitlement.hasLifetimeAccess {
+                if entitlement.isSubscriptionActive {
                     Button("Manage subscription") {
                         AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
                         if let groupID = model.subscriptionGroupID, !groupID.isEmpty {
@@ -273,6 +281,16 @@ struct MeProfileView: View {
             }
             .padding(.top, 4)
         }
+    }
+
+    private func planBadge(for entitlement: SubscriptionEntitlementStatus) -> String {
+        if entitlement.hasLifetimeAccess {
+            return "One-Time"
+        }
+        if entitlement.recurring?.period == .grace {
+            return "Grace Period"
+        }
+        return entitlement.isInTrial ? "3-Day Trial" : "Active"
     }
 
     private var freePlanContent: some View {
@@ -391,13 +409,28 @@ struct MeProfileView: View {
                 .foregroundStyle(HomeScreenPalette.textSecondary.opacity(0.75))
                 .padding(.top, 24)
                 .padding(.bottom, 10)
-            row("headphones", "Audio library", isLocked: !model.checkAccess(for: .curatedAudio)) {
+            row(
+                "headphones",
+                "Audio library",
+                isLocked: !model.checkAccess(for: .curatedAudio),
+                accessibilityIdentifier: "me.row.curatedAudio"
+            ) {
                 model.open(.curatedAudioLibrary)
             }
-            row("mic.fill", "Personal audio", isLocked: !model.checkAccess(for: .personalAudio)) {
+            row(
+                "mic.fill",
+                "Personal audio",
+                isLocked: !model.checkAccess(for: .personalAudio),
+                accessibilityIdentifier: "me.row.personalAudio"
+            ) {
                 model.open(.audioLibrary)
             }
-            row("clock.arrow.circlepath", "Check-in history", isLocked: !model.checkAccess(for: .checkInHistory)) {
+            row(
+                "clock.arrow.circlepath",
+                "Check-in history",
+                isLocked: !model.checkAccess(for: .checkInHistory),
+                accessibilityIdentifier: "me.row.checkInHistory"
+            ) {
                 model.open(.checkInHistory)
             }
             row("gearshape.fill", "Default Settings") { model.open(.defaultSettings) }

@@ -73,6 +73,7 @@ nonisolated enum LaunchDestination: Equatable, Sendable {
     case recommendedSetup
     case personalAudio
     case sleepSchedule
+    case chooseYourPlan
     case home
     case recoverableError
 }

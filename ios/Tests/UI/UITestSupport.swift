@@ -18,7 +18,8 @@ extension SPCUITestHelper where Self: XCTestCase {
         userID: String = UUID().uuidString,
         showcaseRoute: String? = nil,
         catalogScenario: String? = nil,
-        premiumActive: Bool = false
+        premiumActive: Bool? = nil,
+        subscriptionFixture: String? = nil
     ) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["SPC_LOCAL_STORE_NAMESPACE"] = namespace
@@ -29,18 +30,13 @@ extension SPCUITestHelper where Self: XCTestCase {
         if let catalogScenario {
             app.launchEnvironment["SPC_UI_TEST_CATALOG_SCENARIO"] = catalogScenario
         }
-        if premiumActive {
-            app.launchEnvironment["SPC_UI_TEST_PREMIUM_ACTIVE"] = "1"
+        if let premiumActive {
+            app.launchEnvironment["SPC_UI_TEST_PREMIUM_ACTIVE"] = premiumActive ? "1" : "0"
+        }
+        if let subscriptionFixture {
+            app.launchEnvironment["SPC_UI_TEST_SUBSCRIPTION_FIXTURE"] = subscriptionFixture
         }
         return app
-    }
-
-    @MainActor
-    func dismissPaywallIfPresent(in app: XCUIApplication) {
-        let dismissButton = app.buttons["paywall.dismiss"]
-        if dismissButton.waitForExistence(timeout: 3) {
-            dismissButton.tap()
-        }
     }
 
     @MainActor
@@ -49,7 +45,7 @@ extension SPCUITestHelper where Self: XCTestCase {
         name: String,
         namespace: String,
         userID: String,
-        premiumActive: Bool = false,
+        premiumActive: Bool? = nil,
         expected: (XCUIApplication) -> XCUIElement
     ) {
         let app = authenticatedApplication(
@@ -87,15 +83,43 @@ extension SPCUITestHelper where Self: XCTestCase {
 
     @MainActor
     func makeHittable(_ element: XCUIElement, in app: XCUIApplication) {
-        let deadline = Date().addingTimeInterval(3)
-        while Date() < deadline, !element.isHittable {
-            Thread.sleep(forTimeInterval: 0.2)
+        let tabs = app.buttons.matching(NSPredicate(format: "identifier == 'app.tab.shell' AND label IN %@", [
+            "Sleep", "Home", "Me",
+        ]))
+        for _ in 0 ..< 8 {
+            guard element.exists else {
+                swipeUp(in: app)
+                continue
+            }
+            let name = element.identifier.isEmpty ? element.label : element.identifier
+            let container = app.scrollViews.containing(element.elementType, identifier: name).firstMatch
+            let scrollsWithContent = container.exists
+            if !scrollsWithContent, element.isHittable {
+                return
+            }
+            var viewport = scrollsWithContent ? container.frame.intersection(app.frame) : app.frame
+            if scrollsWithContent,
+               let tabTop = tabs.allElementsBoundByIndex.filter(\.isHittable).map(\.frame.minY).min(),
+               tabTop > viewport.minY, tabTop < viewport.maxY
+            {
+                viewport.size.height = tabTop - viewport.minY
+            }
+
+            let frame = element.frame
+            let above = !frame.isEmpty && frame.minY < viewport.minY
+            let below = !frame.isEmpty && frame.maxY > viewport.maxY
+            if element.isHittable, !above, !below {
+                return
+            }
+            let fallback = app.scrollViews.firstMatch
+            let swipeTarget = scrollsWithContent ? container : (fallback.exists ? fallback : app)
+            if above, !below {
+                swipeTarget.swipeDown()
+            } else {
+                swipeTarget.swipeUp()
+            }
         }
-        for _ in 0 ..< 8 where !element.isHittable || element.frame.midY > 680 {
-            swipeUp(in: app)
-            Thread.sleep(forTimeInterval: 0.3)
-        }
-        XCTAssertTrue(element.isHittable)
+        XCTFail("Could not bring \(element) fully into the visible viewport. \(app.debugDescription)")
     }
 
     @MainActor
@@ -149,6 +173,34 @@ extension SPCUITestHelper where Self: XCTestCase {
             sleepSession.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.15)).tap()
         }
         XCTAssertTrue(endButton.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func reachOnboardingPlan(in app: XCUIApplication) {
+        let weekly = app.buttons["Weekly"]
+        XCTAssertTrue(weekly.waitForExistence(timeout: 15), app.debugDescription)
+        weekly.tap()
+        let scared = app.buttons["I lie awake scared for a while"]
+        XCTAssertTrue(scared.waitForExistence(timeout: 8))
+        scared.tap()
+        let alone = app.buttons["No – I go through this alone"]
+        XCTAssertTrue(alone.waitForExistence(timeout: 8))
+        alone.tap()
+
+        XCTAssertTrue(app.buttons["comfortVoice.skip"].waitForExistence(timeout: 8))
+        app.buttons["comfortVoice.skip"].tap()
+        let continueButton = app.buttons["Continue to comfort audio"]
+        XCTAssertTrue(continueButton.waitForExistence(timeout: 8))
+        continueButton.tap()
+
+        let saveSchedule = app.buttons["schedule.save"]
+        XCTAssertTrue(saveSchedule.waitForExistence(timeout: 8))
+        if !saveSchedule.isHittable {
+            makeHittable(saveSchedule, in: app)
+        }
+        saveSchedule.tap()
+        acceptNotificationPermissionIfNeeded()
+        XCTAssertTrue(app.staticTexts["onboarding.plan.title"].waitForExistence(timeout: 8))
     }
 
     @MainActor

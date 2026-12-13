@@ -75,6 +75,41 @@ final class PaywallAndProfileViewTests: XCTestCase {
         XCTAssertTrue(model.subscriptionEntitlement.hasLifetimeAccess)
     }
 
+    func testOnboardingPlanPurchaseSuccessFinishesOnboarding() async {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+        model.setLaunchDestinationForTesting(.chooseYourPlan)
+
+        await model.purchase(tier: .annual)
+
+        XCTAssertEqual(model.launchDestination, .home)
+        XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertTrue(model.subscriptionEntitlement.isActive)
+        XCTAssertNil(model.purchaseErrorMessage)
+        XCTAssertNil(model.purchasePendingMessage)
+    }
+
+    func testOnboardingPlanUnsuccessfulPurchaseStaysOnPage() async {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService)
+        model.setLaunchDestinationForTesting(.chooseYourPlan)
+
+        await mockService.setSimulatedOutcome(.pending)
+        await model.purchase(tier: .annual)
+        XCTAssertEqual(model.launchDestination, .chooseYourPlan)
+        XCTAssertNotNil(model.purchasePendingMessage)
+
+        await mockService.setSimulatedOutcome(.userCancelled)
+        await model.purchase(tier: .annual)
+        XCTAssertEqual(model.launchDestination, .chooseYourPlan)
+        XCTAssertNil(model.purchasePendingMessage)
+
+        await mockService.setSimulatedPurchaseError(SubscriptionError.networkError("Connection lost"))
+        await model.purchase(tier: .annual)
+        XCTAssertEqual(model.launchDestination, .chooseYourPlan)
+        XCTAssertNotNil(model.purchaseErrorMessage)
+    }
+
     // MARK: - Paywall Restore Flow
 
     func testPaywallRestoreWhenActiveDismissesPaywall() async {
@@ -97,6 +132,33 @@ final class PaywallAndProfileViewTests: XCTestCase {
         XCTAssertTrue(model.subscriptionEntitlement.isActive)
     }
 
+    func testOnboardingPlanRestoreWhenActiveFinishesOnboarding() async {
+        let activeStatus = SubscriptionEntitlementStatus.active(
+            tier: .annual,
+            expirationDate: Date().addingTimeInterval(86400 * 365),
+            isInTrial: false,
+            isAutoRenewOn: true
+        )
+        let model = makeTestAppModel(subscriptionService: MockSubscriptionService(initialStatus: activeStatus))
+        model.setLaunchDestinationForTesting(.chooseYourPlan)
+
+        await model.restorePurchases()
+
+        XCTAssertEqual(model.launchDestination, .home)
+        XCTAssertTrue(model.subscriptionEntitlement.isActive)
+        XCTAssertNil(model.purchaseErrorMessage)
+    }
+
+    func testOnboardingPlanRestoreWithoutEntitlementStaysOnPage() async {
+        let model = makeTestAppModel(subscriptionService: MockSubscriptionService(initialStatus: .inactive))
+        model.setLaunchDestinationForTesting(.chooseYourPlan)
+
+        await model.restorePurchases()
+
+        XCTAssertEqual(model.launchDestination, .chooseYourPlan)
+        XCTAssertEqual(model.purchaseErrorMessage, "No active subscription found to restore.")
+    }
+
     func testPaywallRestoreWhenInactiveLeavesPaywallPresentedWithError() async {
         let mockService = MockSubscriptionService(initialStatus: .inactive)
         let model = makeTestAppModel(subscriptionService: mockService)
@@ -108,6 +170,61 @@ final class PaywallAndProfileViewTests: XCTestCase {
 
         XCTAssertTrue(model.isPaywallPresented)
         XCTAssertEqual(model.purchaseErrorMessage, "No active subscription found to restore.")
+    }
+
+    func testClosedRestoreCannotDismissOrMessageANewerCheckoutSession() async {
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        await mockService.pauseNextRestoreForTesting()
+        let model = makeTestAppModel(subscriptionService: mockService)
+        model.presentPaywall(source: "restore-race-test")
+        let originalSession = model.paywallSessionID
+
+        let restore = Task { await model.restorePurchases() }
+        await mockService.waitUntilRestoreStartsForTesting()
+
+        model.dismissPaywall()
+        model.presentPaywall(source: "reopened-after-restore-start")
+        let reopenedSession = model.paywallSessionID
+        XCTAssertNotEqual(originalSession, reopenedSession)
+
+        let annual = SubscriptionEntitlementStatus.active(
+            tier: .annual,
+            expirationDate: Date().addingTimeInterval(86400 * 365),
+            isInTrial: false,
+            isAutoRenewOn: true
+        )
+        let restoredStatus = SubscriptionEntitlementStatus.lifetime(recurring: annual.recurring)
+        await mockService.completePausedRestoreForTesting(with: restoredStatus)
+        await restore.value
+
+        XCTAssertTrue(model.isPaywallPresented)
+        XCTAssertEqual(model.paywallSessionID, reopenedSession)
+        XCTAssertTrue(model.subscriptionEntitlement.isActive)
+        XCTAssertTrue(model.subscriptionEntitlement.hasLifetimeAccess)
+        XCTAssertTrue(model.subscriptionEntitlement.isSubscriptionActive)
+        XCTAssertNil(model.purchaseErrorMessage)
+        XCTAssertNil(model.purchasePendingMessage)
+    }
+
+    func testForegroundRefreshUpdatesAccessAndPremiumOnboardingBypass() async {
+        let mock = MockSubscriptionService()
+        let analytics = SpyUsageAnalyticsRecorder()
+        let model = makeTestAppModel(subscriptionService: mock, analytics: analytics)
+        model.setLaunchDestinationForTesting(.chooseYourPlan)
+        await mock.setEntitlement(.lifetime())
+        model.handleScenePhase(.background)
+        model.handleScenePhase(.active)
+        await waitForAppModel { model.launchDestination == .home }
+        XCTAssertEqual(model.launchDestination, .home)
+        XCTAssertTrue(model.subscriptionEntitlement.hasLifetimeAccess)
+
+        await mock.setEntitlement(.inactive)
+        model.handleScenePhase(.background)
+        model.handleScenePhase(.active)
+        await waitForAppModel { !model.subscriptionEntitlement.isActive }
+        XCTAssertFalse(model.subscriptionEntitlement.isActive)
+        XCTAssertEqual(model.launchDestination, .home)
+        XCTAssertFalse(analytics.events.contains { $0.event == .purchaseSucceeded })
     }
 
     // MARK: - MeProfileView Dynamic Entitlement Rendering
@@ -357,7 +474,7 @@ final class PaywallAndProfileViewTests: XCTestCase {
                 isEligibleForIntroOffer: false,
                 entitlement: activeAnnual
             ),
-            "Current Plan"
+            "View plan details"
         )
         XCTAssertTrue(
             PaywallPresentationHelper.isPurchaseDisabled(
@@ -385,7 +502,7 @@ final class PaywallAndProfileViewTests: XCTestCase {
                 isEligibleForIntroOffer: false,
                 entitlement: lifetimeEntitlement
             ),
-            "Lifetime Access Active"
+            "Done"
         )
         XCTAssertTrue(
             PaywallPresentationHelper.isPurchaseDisabled(
@@ -396,6 +513,15 @@ final class PaywallAndProfileViewTests: XCTestCase {
                 isTransactionInProgress: false
             )
         )
+
+        let alternativeDisclosure = PaywallPresentationHelper.billingDisclosure(
+            for: .monthly,
+            displayPrice: "$8.99",
+            isEligibleForIntroOffer: false,
+            entitlement: activeAnnual
+        )
+        XCTAssertTrue(alternativeDisclosure.contains("Apple confirms applicable billing and timing"))
+        XCTAssertFalse(alternativeDisclosure.contains("$8.99"))
 
         XCTAssertTrue(
             PaywallPresentationHelper.isPurchaseDisabled(

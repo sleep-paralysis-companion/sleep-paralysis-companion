@@ -110,8 +110,16 @@ enum AppCompositionRoot {
 
         let subscriptionService: any SubscriptionServiceProtocol
         #if DEBUG
-            if ProcessInfo.processInfo.environment["SPC_UI_TEST_PREMIUM_ACTIVE"] == "1" {
-                subscriptionService = MockSubscriptionService(initialStatus: .active)
+            let processEnvironment = ProcessInfo.processInfo.environment
+            if let fixture = processEnvironment["SPC_UI_TEST_SUBSCRIPTION_FIXTURE"],
+               uiTestUserID != nil,
+               let fixtureStatus = Self.subscriptionFixture(named: fixture)
+            {
+                subscriptionService = MockSubscriptionService(initialStatus: fixtureStatus)
+            } else if let premium = processEnvironment["SPC_UI_TEST_PREMIUM_ACTIVE"],
+                      premium == "1" || premium == "0"
+            {
+                subscriptionService = MockSubscriptionService(initialStatus: premium == "1" ? .active : .inactive)
             } else {
                 subscriptionService = StoreKitSubscriptionService.live()
             }
@@ -177,6 +185,105 @@ enum AppCompositionRoot {
 
         return PostHogUsageAnalyticsRecorder(apiKey: trimmedKey, host: resolvedHost)
     }
+
+    #if DEBUG
+        private static func subscriptionFixture(named name: String) -> SubscriptionEntitlementStatus? {
+            let now = Date()
+            let fixtureDate = now.addingTimeInterval(30 * 86400)
+            let purchaseDate = now.addingTimeInterval(-14 * 86400)
+            return switch name {
+            case "paid-annual-renewing":
+                .active(tier: .annual, expirationDate: fixtureDate, isInTrial: false, isAutoRenewOn: true)
+            case "paid-monthly-renewing":
+                .active(tier: .monthly, expirationDate: fixtureDate, isInTrial: false, isAutoRenewOn: true)
+            case "paid-monthly-cancelled":
+                .active(tier: .monthly, expirationDate: fixtureDate, isInTrial: false, isAutoRenewOn: false)
+            case "paid-monthly-unknown":
+                .active(
+                    tier: .monthly,
+                    expirationDate: fixtureDate,
+                    isInTrial: false,
+                    isAutoRenewOn: true,
+                    isAutoRenewStatusKnown: false
+                )
+            case "trial-enabled":
+                .active(tier: .annual, expirationDate: fixtureDate, isInTrial: true, isAutoRenewOn: true)
+            case "trial-cancelled":
+                .active(tier: .annual, expirationDate: fixtureDate, isInTrial: true, isAutoRenewOn: false)
+            case "trial-unknown":
+                .active(
+                    tier: .annual,
+                    expirationDate: fixtureDate,
+                    isInTrial: true,
+                    isAutoRenewOn: true,
+                    isAutoRenewStatusKnown: false
+                )
+            case "lifetime":
+                .lifetime(purchaseDate: purchaseDate)
+            case "free":
+                .inactive
+            default:
+                entitlementCorrectionFixture(named: name, purchaseDate: purchaseDate)
+            }
+        }
+
+        private static func entitlementCorrectionFixture(
+            named name: String,
+            purchaseDate fixtureDate: Date
+        ) -> SubscriptionEntitlementStatus? {
+            let now = Date()
+            let grace = RecurringOwnership(
+                tier: .annual,
+                period: .grace,
+                paidPeriodExpiration: now.addingTimeInterval(-86400),
+                gracePeriodExpiration: now.addingTimeInterval(2 * 86400),
+                nextRenewalDate: nil,
+                willAutoRenew: true,
+                isInTrial: false,
+                originalPurchaseDate: nil,
+                transactionID: nil
+            )
+            return switch name {
+            case "billing-grace":
+                SubscriptionEntitlementStatus(recurring: grace)
+            case "billing-retry":
+                EntitlementResolver.resolve([
+                    .init(
+                        tier: .annual,
+                        transactionID: 1,
+                        purchaseDate: now.addingTimeInterval(-86400),
+                        originalPurchaseDate: now.addingTimeInterval(-86400),
+                        paidPeriodExpiration: now.addingTimeInterval(-86400),
+                        isIntroductoryTrial: false,
+                        isRevoked: false,
+                        renewal: .billingRetry
+                    ),
+                ], now: now)
+            case "lifetime-annual":
+                .lifetime(
+                    purchaseDate: fixtureDate,
+                    recurring: subscriptionFixture(named: "paid-annual-renewing")?.recurring
+                )
+            case "lifetime-monthly":
+                .lifetime(
+                    purchaseDate: fixtureDate,
+                    recurring: subscriptionFixture(named: "paid-monthly-renewing")?.recurring
+                )
+            case "lifetime-canceled":
+                .lifetime(
+                    purchaseDate: fixtureDate,
+                    recurring: subscriptionFixture(named: "paid-monthly-cancelled")?.recurring
+                )
+            case "lifetime-unknown":
+                .lifetime(
+                    purchaseDate: fixtureDate,
+                    recurring: subscriptionFixture(named: "paid-monthly-unknown")?.recurring
+                )
+            default:
+                nil
+            }
+        }
+    #endif
 }
 
 #if DEBUG

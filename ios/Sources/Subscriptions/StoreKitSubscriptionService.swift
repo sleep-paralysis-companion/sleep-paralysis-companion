@@ -16,6 +16,7 @@ nonisolated protocol SubscriptionServiceProtocol: Sendable {
     func product(for tier: SubscriptionProductTier) async throws -> Product
     func introOfferEligibility() async -> [SubscriptionProductTier: Bool]
     func purchase(_ product: Product) async throws -> PurchaseOutcome
+    func purchase(_ reviewedProduct: ReviewedSubscriptionProduct) async throws -> PurchaseOutcome
     func purchase(tier: SubscriptionProductTier) async throws -> PurchaseOutcome
     func refreshEntitlements() async -> SubscriptionEntitlementStatus
     func restorePurchases() async throws -> SubscriptionEntitlementStatus
@@ -54,6 +55,9 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
     }
 
     private var updatesTask: Task<Void, Never>?
+    private var renewalUpdatesTask: Task<Void, Never>?
+    private var expirationTask: Task<Void, Never>?
+    private var refreshTask: Task<SubscriptionEntitlementStatus, Never>?
     private var entitlementContinuations: [UUID: AsyncStream<SubscriptionEntitlementStatus>.Continuation] = [:]
 
     init(autoStartListener: Bool = true) {
@@ -66,6 +70,8 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
 
     deinit {
         updatesTask?.cancel()
+        renewalUpdatesTask?.cancel()
+        expirationTask?.cancel()
     }
 
     // MARK: - Entitlement Stream
@@ -160,11 +166,23 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
             guard let self else { return }
             await self.listenForTransactions()
         }
+        renewalUpdatesTask = Task { [weak self] in
+            for await status in Product.SubscriptionInfo.Status.updates {
+                guard !Task.isCancelled, let self else { break }
+                if await self.verifiedSource(for: status) != nil {
+                    _ = await self.refreshEntitlements()
+                }
+            }
+        }
     }
 
     func stopTransactionListener() async {
         updatesTask?.cancel()
         updatesTask = nil
+        renewalUpdatesTask?.cancel()
+        renewalUpdatesTask = nil
+        expirationTask?.cancel()
+        expirationTask = nil
     }
 
     func listenForTransactions() async {
@@ -182,178 +200,133 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
 
     // MARK: - Entitlements Refresh
 
-    private enum ResolvedSubscriptionState {
-        case active(willAutoRenew: Bool)
-        case expired
-        case revoked
-        case unavailable
-    }
-
-    private struct EntitlementAccumulator {
-        var highestTier: SubscriptionProductTier?
-        var highestExpirationDate: Date?
-        var hasLifetime = false
-        var lifetimePurchaseDate: Date?
-        var lifetimeTxID: UInt64?
-        var activeInTrial = false
-        var activeAutoRenew = true
-        var activeOriginalPurchaseDate: Date?
-        var activeLatestTxID: UInt64?
-        var sawRevokedTransaction = false
+    private struct TransactionKey: Hashable {
+        let productID: String
+        let transactionID: UInt64
     }
 
     func refreshEntitlements() async -> SubscriptionEntitlementStatus {
+        let previous = refreshTask
+        let task = Task {
+            _ = await previous?.value
+            return await readEntitlements()
+        }
+        refreshTask = task
+        return await task.value
+    }
+
+    private func readEntitlements() async -> SubscriptionEntitlementStatus {
         if availableProducts.isEmpty {
             _ = try? await loadProducts()
         }
-
-        var accumulator = EntitlementAccumulator()
-
+        var current: [Transaction] = []
         for await result in Transaction.currentEntitlements {
-            guard let transaction = try? checkVerified(result) else {
-                continue
+            if case let .verified(transaction) = result {
+                current.append(transaction)
             }
-            await accumulate(transaction: transaction, into: &accumulator)
         }
 
-        let newStatus = await buildStatus(from: accumulator)
-        notifyEntitlementChanged(newStatus)
-        return newStatus
+        let groupIDs = Set(availableProducts.compactMap(\.subscription?.subscriptionGroupID)
+            + current.compactMap(\.subscriptionGroupID))
+        let statusesByTransaction = await verifiedSources(for: groupIDs)
+        var sources = Array(statusesByTransaction.values)
+        for transaction in current {
+            let key = TransactionKey(productID: transaction.productID, transactionID: transaction.id)
+            guard statusesByTransaction[key] == nil else { continue }
+            if let source = await verifiedSource(for: transaction.subscriptionStatus),
+               source.transactionID == transaction.id, source.tier.productID == transaction.productID
+            {
+                sources.append(source)
+            } else if let source = entitlementSource(for: transaction, renewal: .unavailable) {
+                sources.append(source)
+            }
+        }
+
+        let status = EntitlementResolver.resolve(sources, now: Date())
+        let result = if !status.isActive, !status.isRevoked, await hasRevokedLatestTransaction() {
+            SubscriptionEntitlementStatus.revoked
+        } else {
+            status
+        }
+        if result != currentEntitlement {
+            notifyEntitlementChanged(result)
+        }
+        scheduleExpirationRefresh(for: result)
+        return result
     }
 
-    private func accumulate(
-        transaction: Transaction,
-        into accumulator: inout EntitlementAccumulator
-    ) async {
-        if transaction.revocationDate != nil {
-            accumulator.sawRevokedTransaction = true
-            return
-        }
-
-        guard let tier = SubscriptionProductTier(productID: transaction.productID) else {
-            return
-        }
-
-        if tier == .lifetime {
-            accumulator.hasLifetime = true
-            accumulator.lifetimePurchaseDate = transaction.purchaseDate
-            accumulator.lifetimeTxID = transaction.id
-            return
-        }
-
-        guard tier.isSubscription,
-              let expiration = transaction.expirationDate,
-              expiration > Date()
-        else {
-            return
-        }
-
-        let subscriptionState = await resolvedSubscriptionState(for: tier)
-        let willAutoRenew: Bool
-        switch subscriptionState {
-        case let .active(autoRenew):
-            willAutoRenew = autoRenew
-        case .unavailable:
-            willAutoRenew = true
-        case .expired:
-            return
-        case .revoked:
-            accumulator.sawRevokedTransaction = true
-            return
-        }
-
-        let shouldSelectTier = accumulator.highestTier.map { tier.sortOrder > $0.sortOrder } ?? true
-        if shouldSelectTier {
-            accumulator.highestTier = tier
-            accumulator.highestExpirationDate = expiration
-            accumulator.activeInTrial = transaction.offer?.type == .introductory
-            accumulator.activeOriginalPurchaseDate = transaction.originalPurchaseDate
-            accumulator.activeLatestTxID = transaction.id
-            accumulator.activeAutoRenew = willAutoRenew
-        }
-    }
-
-    private func buildStatus(from accumulator: EntitlementAccumulator) async -> SubscriptionEntitlementStatus {
-        if accumulator.hasLifetime {
-            return .lifetime(
-                purchaseDate: accumulator.lifetimePurchaseDate ?? Date(),
-                transactionID: accumulator.lifetimeTxID
-            )
-        }
-        if let activeTier = accumulator.highestTier,
-           let expiration = accumulator.highestExpirationDate
-        {
-            return .active(
-                tier: activeTier,
-                expirationDate: expiration,
-                isInTrial: accumulator.activeInTrial,
-                isAutoRenewOn: accumulator.activeAutoRenew,
-                originalPurchaseDate: accumulator.activeOriginalPurchaseDate,
-                latestTransactionID: accumulator.activeLatestTxID
-            )
-        }
-        if await hasRevokedLatestTransaction(
-            sawRevokedInCurrentEntitlements: accumulator.sawRevokedTransaction
-        ) {
-            return .revoked
-        }
-        return .inactive
-    }
-
-    private func resolvedSubscriptionState(for tier: SubscriptionProductTier) async -> ResolvedSubscriptionState {
-        guard let product = availableProducts.first(where: { $0.id == tier.productID }),
-              let statuses = try? await product.subscription?.status,
-              !statuses.isEmpty
-        else {
-            return .unavailable
-        }
-
-        let activeStates: [Product.SubscriptionInfo.RenewalState] = [
-            .subscribed,
-            .inGracePeriod,
-            .inBillingRetryPeriod,
-        ]
-
-        var sawVerifiedStatus = false
-
-        for status in statuses where activeStates.contains(status.state) {
-            guard let statusTransaction = try? checkVerified(status.transaction),
-                  statusTransaction.productID == tier.productID,
-                  case let .verified(renewalInfo) = status.renewalInfo,
-                  renewalInfo.currentProductID == tier.productID
-            else {
-                if (try? checkVerified(status.transaction)) != nil {
-                    sawVerifiedStatus = true
+    private func verifiedSources(for groupIDs: Set<String>) async -> [TransactionKey: EntitlementResolver.Source] {
+        var sources: [TransactionKey: EntitlementResolver.Source] = [:]
+        for groupID in groupIDs {
+            let statuses = await (try? Product.SubscriptionInfo.status(for: groupID)) ?? []
+            for status in statuses {
+                if let source = verifiedSource(for: status) {
+                    let key = TransactionKey(productID: source.tier.productID, transactionID: source.transactionID)
+                    sources[key] = source
                 }
-                continue
-            }
-            return .active(willAutoRenew: renewalInfo.willAutoRenew)
-        }
-
-        for status in statuses where status.state == .revoked {
-            if let statusTransaction = try? checkVerified(status.transaction),
-               statusTransaction.productID == tier.productID
-            {
-                return .revoked
             }
         }
-
-        for status in statuses where status.state == .expired {
-            if let statusTransaction = try? checkVerified(status.transaction),
-               statusTransaction.productID == tier.productID
-            {
-                return .expired
-            }
-        }
-
-        return sawVerifiedStatus ? .expired : .unavailable
+        return sources
     }
 
-    private func hasRevokedLatestTransaction(sawRevokedInCurrentEntitlements: Bool) async -> Bool {
-        if sawRevokedInCurrentEntitlements {
-            return true
-        }
+    private func verifiedSource(
+        for status: Product.SubscriptionInfo.Status?
+    ) -> EntitlementResolver.Source? {
+        guard let status, case let .verified(transaction) = status.transaction,
+              case let .verified(info) = status.renewalInfo,
+              info.originalTransactionID == transaction.originalID,
+              info.currentProductID == transaction.productID
+        else { return nil }
 
+        let renewal: EntitlementResolver.Renewal
+        switch status.state {
+        case .subscribed: renewal = .subscribed(willRenew: info.willAutoRenew, renewalDate: info.renewalDate)
+        case .inGracePeriod: renewal = .grace(willRenew: info.willAutoRenew, expiration: info.gracePeriodExpirationDate)
+        case .inBillingRetryPeriod: renewal = .billingRetry
+        case .expired: renewal = .expired
+        case .revoked: renewal = .revoked
+        default: return nil
+        }
+        return entitlementSource(for: transaction, renewal: renewal)
+    }
+
+    private func entitlementSource(
+        for transaction: Transaction,
+        renewal: EntitlementResolver.Renewal
+    ) -> EntitlementResolver.Source? {
+        guard let tier = SubscriptionProductTier(productID: transaction.productID),
+              transaction.productType == (tier.isLifetime ? .nonConsumable : .autoRenewable),
+              !transaction.isUpgraded
+        else { return nil }
+
+        return EntitlementResolver.Source(
+            tier: tier,
+            transactionID: transaction.id,
+            purchaseDate: transaction.purchaseDate,
+            originalPurchaseDate: transaction.originalPurchaseDate,
+            paidPeriodExpiration: transaction.expirationDate,
+            isIntroductoryTrial: transaction.offer?.type == .introductory
+                && transaction.offer?.paymentMode == .freeTrial,
+            isRevoked: transaction.revocationDate != nil,
+            renewal: renewal
+        )
+    }
+
+    private func scheduleExpirationRefresh(for status: SubscriptionEntitlementStatus) {
+        expirationTask?.cancel()
+        guard let recurring = status.recurring,
+              let date = recurring.accessExpiration ?? recurring.paidPeriodExpiration,
+              date.timeIntervalSinceNow > 0
+        else { return }
+
+        expirationTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, date.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
+            _ = await self?.refreshEntitlements()
+        }
+    }
+
+    private func hasRevokedLatestTransaction() async -> Bool {
         var latestTransaction: Transaction?
         for productID in SubscriptionProductTier.allProductIDs {
             guard let latest = await Transaction.latest(for: productID),
@@ -402,6 +375,13 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
         return try await purchase(targetProduct)
     }
 
+    func purchase(_ reviewedProduct: ReviewedSubscriptionProduct) async throws -> PurchaseOutcome {
+        guard reviewedProduct.productID == reviewedProduct.tier.productID else {
+            throw SubscriptionError.productNotFound(reviewedProduct.productID)
+        }
+        return try await purchase(reviewedProduct.product)
+    }
+
     // MARK: - Restore Purchases
 
     func restorePurchases() async throws -> SubscriptionEntitlementStatus {
@@ -433,6 +413,8 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
 actor MockSubscriptionService: SubscriptionServiceProtocol {
     private(set) var currentEntitlement: SubscriptionEntitlementStatus = .inactive
     private(set) var availableProducts: [Product] = []
+    private(set) var reviewedPurchaseSubmissionCount = 0
+    private(set) var lastReviewedPurchaseProductID: String?
 
     var availableTiers: [SubscriptionProductTier] {
         if !availableProducts.isEmpty {
@@ -454,6 +436,10 @@ actor MockSubscriptionService: SubscriptionServiceProtocol {
     var simulatedLoadError: Error?
     var simulatedPurchaseError: Error?
     var simulatedRestoreError: Error?
+    private var shouldPauseNextRestore = false
+    private var restoreDidStart = false
+    private var restoreContinuation: CheckedContinuation<SubscriptionEntitlementStatus, Error>?
+    private var restoreStartContinuation: CheckedContinuation<Void, Never>?
     var simulatedIntroOfferEligibility: [SubscriptionProductTier: Bool] = [
         .monthly: true,
         .annual: true,
@@ -506,6 +492,21 @@ actor MockSubscriptionService: SubscriptionServiceProtocol {
         self.simulatedLoadError = error
     }
 
+    func pauseNextRestoreForTesting() {
+        shouldPauseNextRestore = true
+        restoreDidStart = false
+    }
+
+    func waitUntilRestoreStartsForTesting() async {
+        guard !restoreDidStart else { return }
+        await withCheckedContinuation { restoreStartContinuation = $0 }
+    }
+
+    func completePausedRestoreForTesting(with status: SubscriptionEntitlementStatus) {
+        restoreContinuation?.resume(returning: status)
+        restoreContinuation = nil
+    }
+
     func introOfferEligibility() async -> [SubscriptionProductTier: Bool] {
         var result: [SubscriptionProductTier: Bool] = [:]
         for tier in SubscriptionProductTier.allCases {
@@ -518,6 +519,16 @@ actor MockSubscriptionService: SubscriptionServiceProtocol {
         if let error = simulatedLoadError {
             throw error
         }
+        #if DEBUG
+            let environment = ProcessInfo.processInfo.environment
+            if availableProducts.isEmpty,
+               environment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] != nil,
+               environment["SPC_UI_TEST_SUBSCRIPTION_FIXTURE"] != nil
+               || environment["SPC_UI_TEST_PREMIUM_ACTIVE"] == "0"
+            {
+                availableProducts = try await Product.products(for: SubscriptionProductTier.allCases.map(\.productID))
+            }
+        #endif
         return availableProducts
     }
 
@@ -529,6 +540,8 @@ actor MockSubscriptionService: SubscriptionServiceProtocol {
     }
 
     func purchase(_ product: Product) async throws -> PurchaseOutcome {
+        reviewedPurchaseSubmissionCount += 1
+        lastReviewedPurchaseProductID = product.id
         if let error = simulatedPurchaseError {
             throw error
         }
@@ -597,11 +610,25 @@ actor MockSubscriptionService: SubscriptionServiceProtocol {
         return .mockSuccess(tier)
     }
 
+    func purchase(_ reviewedProduct: ReviewedSubscriptionProduct) async throws -> PurchaseOutcome {
+        guard reviewedProduct.productID == reviewedProduct.tier.productID else {
+            throw SubscriptionError.productNotFound(reviewedProduct.productID)
+        }
+        return try await purchase(reviewedProduct.product)
+    }
+
     func refreshEntitlements() async -> SubscriptionEntitlementStatus {
         currentEntitlement
     }
 
     func restorePurchases() async throws -> SubscriptionEntitlementStatus {
+        if shouldPauseNextRestore {
+            shouldPauseNextRestore = false
+            restoreDidStart = true
+            restoreStartContinuation?.resume()
+            restoreStartContinuation = nil
+            return try await withCheckedThrowingContinuation { restoreContinuation = $0 }
+        }
         if let error = simulatedRestoreError {
             throw error
         }

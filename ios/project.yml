@@ -181,11 +181,14 @@ targets:
     platform: iOS
     sources:
       - path: Tests/UI
+      - path: Configuration/Products.storekit
+        buildPhase: resources
     dependencies:
       - target: SleepParalysisCompanion
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -Wno-error=deprecated-declarations"
         PRODUCT_BUNDLE_IDENTIFIER: "$(SPC_BUNDLE_IDENTIFIER).uitests"
         TEST_TARGET_NAME: SleepParalysisCompanion
 
