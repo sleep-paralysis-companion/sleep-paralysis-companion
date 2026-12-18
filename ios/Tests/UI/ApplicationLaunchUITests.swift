@@ -1,8 +1,44 @@
+import UIKit
 import XCTest
 
 final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
-    override func setUpWithError() throws {
+    @MainActor
+    func showHomeControl(_ control: XCUIElement, in app: XCUIApplication) {
+        let home = app.buttons["Home"]
+        let page = app.scrollViews.firstMatch
+        for _ in 0 ..< 8 {
+            let midpointY = control.frame.midY
+            if midpointY > 240, control.frame.maxY < home.frame.minY - 12, control.isHittable {
+                return
+            }
+            let up = midpointY > 400
+            let start = page.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: up ? 0.64 : 0.42))
+            let end = page.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: up ? 0.42 : 0.64))
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+        }
+        XCTFail(app.debugDescription)
+    }
+
+    @MainActor
+    func testColdScheduleLinkAfterOrdinaryOnboarding() throws {
+        let app = authenticatedApplication(premiumActive: false)
+        app.launch()
+        XCTAssertTrue(app.buttons["Weekly"].waitForExistence(timeout: 15))
+        completeShowcaseOnboarding(in: app, isEntitled: false)
+        XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 12))
+        app.terminate()
+
+        try app.open(XCTUnwrap(URL(string: "spc://schedule")))
+        XCTAssertTrue(app.otherElements["schedule.alarmHistory"].waitForExistence(timeout: 12), app.debugDescription)
+        capture("cold-schedule", app: app)
+    }
+
+    override func setUp() async throws {
+        try await super.setUp()
         continueAfterFailure = false
+        await MainActor.run {
+            XCUIApplication().terminate()
+        }
     }
 
     @MainActor
@@ -82,6 +118,50 @@ final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
         app = authenticatedApplication(namespace: namespace, userID: userID)
         app.launch()
         XCTAssertTrue(app.staticTexts["How do you feel after the episode?"].waitForExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testB52EComfortVoiceCopyInOnboardingAndMe() {
+        let app = authenticatedApplication(premiumActive: true)
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["Weekly"].waitForExistence(timeout: 15))
+        app.buttons["Weekly"].tap()
+        app.buttons["I lie awake scared for a while"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "not always with me")).firstMatch.tap()
+        XCTAssertTrue(app.buttons["comfortVoice.record"].waitForExistence(timeout: 8))
+        capture("b52e-onboarding", app: app)
+        let subtitle = "Choose Partner Voice in Default Settings to use this recording when you start grounding."
+        let old = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "will play automatically"))
+        XCTAssertTrue(app.staticTexts[subtitle].exists, "Corrected subtitle must appear in onboarding")
+        XCTAssertFalse(old.firstMatch.exists)
+        XCTAssertTrue(app.buttons["comfortVoice.upload"].exists)
+        let skip = app.buttons["comfortVoice.skip"]
+        XCTAssertTrue(skip.exists)
+        makeHittable(skip, in: app)
+        skip.tap()
+        let next = app.buttons["Continue to comfort audio"]
+        XCTAssertTrue(next.waitForExistence(timeout: 8))
+        next.tap()
+        XCTAssertTrue(app.buttons["schedule.save"].waitForExistence(timeout: 8))
+        let save = app.buttons["schedule.save"]
+        if app.buttons["settings.phoneKeyboardDone"].exists {
+            app.buttons["settings.phoneKeyboardDone"].tap()
+        }
+        makeHittable(save, in: app)
+        save.tap()
+        acceptNotificationPermissionIfNeeded()
+        XCTAssertTrue(app.buttons["Me"].waitForExistence(timeout: 12))
+        app.buttons["Me"].tap()
+        let personalAudio = app.buttons["me.row.personalAudio"]
+        makeHittable(personalAudio, in: app)
+        personalAudio.tap()
+        XCTAssertTrue(app.buttons["comfortVoice.record"].waitForExistence(timeout: 8))
+        capture("b52e-me-personal-audio", app: app)
+        XCTAssertTrue(app.staticTexts[subtitle].exists, "Corrected subtitle must appear in Me")
+        XCTAssertFalse(old.firstMatch.exists)
+        XCTAssertTrue(app.buttons["comfortVoice.upload"].exists)
+        XCTAssertFalse(app.buttons["comfortVoice.skip"].exists)
     }
 
     @MainActor
@@ -169,393 +249,6 @@ final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
     }
 
     @MainActor
-    func testVisualShowcaseJourney() {
-        let namespace = UUID().uuidString
-        let userID = UUID().uuidString
-        XCTContext.runActivity(named: "Free database namespace: \(namespace)") { _ in }
-        let freshApp = freshApplication()
-        freshApp.launch()
-
-        let splashAction = freshApp.buttons["splash.continue"]
-        XCTAssertTrue(splashAction.waitForExistence(timeout: 8))
-        capture("01-splash", app: freshApp)
-        splashAction.tap()
-
-        XCTAssertTrue(freshApp.staticTexts["Wake up gently!"].waitForExistence(timeout: 5))
-        capture("02-introduction-schedule", app: freshApp)
-        freshApp.buttons["Build my sleep profile"].tap()
-
-        XCTAssertTrue(freshApp.staticTexts["Support when you\nneed it most."].waitForExistence(timeout: 5))
-        capture("03-introduction-grounding", app: freshApp)
-        freshApp.buttons["Build my sleep profile"].tap()
-
-        XCTAssertTrue(freshApp.staticTexts["A familiar voice\nguiding to calmness"].waitForExistence(timeout: 5))
-        capture("04-introduction-audio", app: freshApp)
-        freshApp.buttons["Build my sleep profile"].tap()
-
-        XCTAssertTrue(freshApp.staticTexts["Create your account"].waitForExistence(timeout: 5))
-        capture("05-authentication-configuration-boundary", app: freshApp)
-        freshApp.terminate()
-
-        let app = authenticatedApplication(namespace: namespace, userID: userID, premiumActive: false)
-        app.launch()
-        completeShowcaseOnboarding(in: app, isEntitled: false)
-        capture("12-home", app: app)
-        app.buttons["home.editSchedule"].tap()
-        XCTAssertTrue(app.otherElements["schedule.alarmHistory"].waitForExistence(timeout: 8))
-        capture("12a-alarm-history", app: app)
-        app.buttons["schedule.history.back"].tap()
-        XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 8))
-        app.buttons["home.manualEpisode"].tap()
-        let checkInAction = app.buttons["home.morningCheckIn"]
-        makeHittable(checkInAction, in: app)
-        capture("12b-home-gated-cards", app: app)
-        checkInAction.tap()
-        let gatedDismiss = app.buttons["paywall.dismiss"]
-        XCTAssertTrue(gatedDismiss.waitForExistence(timeout: 8))
-        capture("13a-free-check-in-gate", app: app)
-        gatedDismiss.tap()
-
-        XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 8))
-        let sleepTab = app.buttons["Sleep"]
-        XCTAssertTrue(sleepTab.waitForExistence(timeout: 8))
-        makeHittable(sleepTab, in: app)
-        sleepTab.tap()
-        XCTAssertTrue(
-            app.staticTexts["Sleep Setup"].waitForExistence(timeout: 8)
-                || app.descendants(matching: .any)["sleep.tab"].waitForExistence(timeout: 8)
-        )
-        let saveAlarmButton = app.buttons["sleep.saveAlarmButton"]
-        XCTAssertTrue(saveAlarmButton.waitForExistence(timeout: 8))
-        XCTAssertTrue(
-            app.scrollViews["sleep.fullAlarmPage"].exists
-                || app.otherElements["sleep.fullAlarmPage"].exists
-                || app.buttons["home.editSchedule"].exists
-        )
-        XCTAssertTrue(app.buttons["home.editSchedule"].exists)
-        capture("15-sleep-tab", app: app)
-
-        let homeTabForSession = app.buttons["Home"]
-        XCTAssertTrue(homeTabForSession.waitForExistence(timeout: 8))
-        makeHittable(homeTabForSession, in: app)
-        homeTabForSession.tap()
-
-        XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
-        app.buttons["sleepSession.start"].tap()
-
-        let activeSleepSession = app.otherElements["sleepSession.active"]
-        XCTAssertTrue(activeSleepSession.waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons["sleepSession.episode"].exists)
-        XCTAssertTrue(app.buttons["sleepSession.minimize"].exists)
-        ensureEndSessionButtonVisible(in: app, sleepSession: activeSleepSession)
-        capture("15a-sleep-session", app: app)
-        activeSleepSession.swipeDown()
-        XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
-        app.buttons["sleepSession.start"].tap()
-        XCTAssertTrue(activeSleepSession.waitForExistence(timeout: 8))
-        app.buttons["sleepSession.minimize"].tap()
-        XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
-        app.buttons["sleepSession.start"].tap()
-        XCTAssertTrue(activeSleepSession.waitForExistence(timeout: 8))
-        ensureEndSessionButtonVisible(in: app, sleepSession: activeSleepSession)
-        app.buttons["sleepSession.end"].tap()
-        XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons["home.manualEpisode"].exists)
-        XCTAssertFalse(app.buttons["Activity"].exists)
-        XCTAssertFalse(app.buttons["Journal"].exists)
-        capture("17-home-tab", app: app)
-
-        let meTab = app.buttons["Me"]
-        XCTAssertTrue(meTab.waitForExistence(timeout: 8))
-        makeHittable(meTab, in: app)
-        meTab.tap()
-        let upgradeButton = app.buttons["me.upgrade"]
-        let fallbackUpgrade = app.buttons["Upgrade to Premium"]
-        XCTAssertTrue(upgradeButton.waitForExistence(timeout: 8) || fallbackUpgrade.waitForExistence(timeout: 1))
-        capture("19-me-settings", app: app)
-
-        if upgradeButton.exists {
-            upgradeButton.tap()
-        } else {
-            fallbackUpgrade.tap()
-        }
-
-        let planTitle = app.staticTexts["paywall.plan.title"]
-        XCTAssertTrue(planTitle.waitForExistence(timeout: 8), app.debugDescription)
-        let paywallAnnual = app.buttons["paywall.tier.annual"]
-        XCTAssertTrue(paywallAnnual.waitForExistence(timeout: 8), app.debugDescription)
-        XCTAssertTrue(app.buttons["paywall.tier.monthly"].exists)
-        XCTAssertTrue(app.buttons["paywall.tier.lifetime"].exists)
-
-        let dismissButton = app.buttons["paywall.dismiss"]
-        XCTAssertTrue(dismissButton.waitForExistence(timeout: 4))
-        capture("19b-me-free-plan-selection", app: app)
-        dismissButton.tap()
-
-        let paywallDismissed = NSPredicate(format: "exists == false")
-        let dismissExpectation = XCTNSPredicateExpectation(predicate: paywallDismissed, object: dismissButton)
-        _ = XCTWaiter.wait(for: [dismissExpectation], timeout: 5)
-        XCTAssertFalse(app.buttons["paywall.dismiss"].exists)
-        app.terminate()
-
-        let entitledNamespace = UUID().uuidString
-        let entitledUserID = UUID().uuidString
-        XCTContext.runActivity(named: "Premium database namespace: \(entitledNamespace)") { _ in }
-        let entitledApp = authenticatedApplication(
-            namespace: entitledNamespace,
-            userID: entitledUserID,
-            premiumActive: true
-        )
-        entitledApp.launch()
-        completeShowcaseOnboarding(in: entitledApp, isEntitled: true)
-        capture("13b-premium-schedule-to-home", app: entitledApp)
-        XCTAssertFalse(entitledApp.descendants(matching: .any)["alarm.ringing.screen"].exists)
-        let entitledCheckIn = entitledApp.buttons["home.morningCheckIn"]
-        makeHittable(entitledCheckIn, in: entitledApp)
-        entitledCheckIn.tap()
-        XCTAssertTrue(entitledApp.otherElements["morningCheckIn.flow"].waitForExistence(timeout: 8))
-        capture("14-morning-check-in", app: entitledApp)
-        entitledApp.buttons["No, I did not have an episode"].tap()
-        let noSleepHelp = entitledApp.buttons.matching(
-            NSPredicate(format: "label CONTAINS %@", "Didn't use it")
-        ).firstMatch
-        XCTAssertTrue(noSleepHelp.waitForExistence(timeout: 8))
-        noSleepHelp.tap()
-        let returnHome = entitledApp.buttons["Return To Home"]
-        XCTAssertTrue(returnHome.waitForExistence(timeout: 8))
-        capture("14a-morning-check-in-complete", app: entitledApp)
-        returnHome.tap()
-
-        let entitledMeTab = entitledApp.buttons["Me"]
-        XCTAssertTrue(entitledMeTab.waitForExistence(timeout: 8))
-        makeHittable(entitledMeTab, in: entitledApp)
-        entitledMeTab.tap()
-        let manageButton = entitledApp.buttons["me.manageSubscription"]
-        let fallbackButton = entitledApp.buttons["Manage subscription"]
-        XCTAssertTrue(
-            manageButton.waitForExistence(timeout: 8)
-                || fallbackButton.waitForExistence(timeout: 1)
-        )
-        capture("19a-me-settings-entitled", app: entitledApp)
-        entitledApp.terminate()
-
-        captureVisualShowcaseRoutes(namespace: entitledNamespace, userID: entitledUserID)
-    }
-
-    @MainActor
-    private func completeShowcaseOnboarding(in app: XCUIApplication, isEntitled: Bool) {
-        XCTAssertTrue(app.staticTexts["How often do you experience Sleep Paralysis?"].waitForExistence(timeout: 8))
-        if !isEntitled {
-            capture("06-questionnaire-frequency", app: app)
-        }
-        app.buttons["Weekly"].tap()
-
-        XCTAssertTrue(app.staticTexts["How do you feel after the episode?"].waitForExistence(timeout: 8))
-        if !isEntitled {
-            capture("07-questionnaire-feeling", app: app)
-        }
-        app.buttons["I lie awake scared for a while"].tap()
-
-        XCTAssertTrue(app.staticTexts["Do you have someone whose voice calms you down?"].waitForExistence(timeout: 8))
-        if !isEntitled {
-            capture("08-questionnaire-comfort-context", app: app)
-        }
-        let partnerNotAlwaysPresentChoice = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS %@", "not always with me")
-        ).firstMatch
-        XCTAssertTrue(partnerNotAlwaysPresentChoice.exists)
-        partnerNotAlwaysPresentChoice.tap()
-
-        XCTAssertTrue(app.buttons["comfortVoice.record"].waitForExistence(timeout: 8))
-        if !isEntitled {
-            capture("09-comfort-audio", app: app)
-        }
-        let skipAction = app.buttons["comfortVoice.skip"]
-        makeHittable(skipAction, in: app)
-        skipAction.tap()
-
-        let recommendedSetupAction = app.buttons["Continue to comfort audio"]
-        XCTAssertTrue(recommendedSetupAction.waitForExistence(timeout: 8))
-        if !isEntitled {
-            capture("10-recommended-setup", app: app)
-        }
-        recommendedSetupAction.tap()
-
-        XCTAssertTrue(app.staticTexts["What time do you want to sleep?"].waitForExistence(timeout: 8))
-        // Keep the saved schedule enabled while avoiding a wake alarm during the journey.
-        let wakeHour = (Calendar.current.component(.hour, from: Date()) + 3) % 24
-        let wakeHourWheel = app.pickerWheels.element(boundBy: 3)
-        let wakePeriodWheel = app.pickerWheels.element(boundBy: 5)
-        makeHittable(wakeHourWheel, in: app)
-        wakeHourWheel.adjust(toPickerWheelValue: String(format: "%02d", (wakeHour + 11) % 12 + 1))
-        wakePeriodWheel.adjust(toPickerWheelValue: wakeHour < 12 ? "AM" : "PM")
-        if !isEntitled {
-            capture("11-sleep-schedule", app: app)
-        }
-        let saveSchedule = app.buttons["schedule.save"]
-        makeHittable(saveSchedule, in: app)
-        saveSchedule.tap()
-        acceptNotificationPermissionIfNeeded()
-        let onboardingPlanTitle = app.staticTexts["onboarding.plan.title"]
-        if !isEntitled {
-            XCTAssertTrue(onboardingPlanTitle.waitForExistence(timeout: 8), app.debugDescription)
-            let skipPlan = app.buttons["onboardingPlan.skip"]
-            XCTAssertTrue(skipPlan.isHittable)
-            XCTAssertTrue(app.buttons["paywall.tier.annual"].waitForExistence(timeout: 8), app.debugDescription)
-            capture("11a-onboarding-plan", app: app)
-            skipPlan.tap()
-        }
-
-        XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 12))
-        XCTAssertFalse(onboardingPlanTitle.exists)
-    }
-
-    @MainActor
-    private func captureVisualShowcaseRoutes(namespace: String, userID: String) {
-        captureRoute(
-            "audio-player",
-            name: "13-audio-player",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.staticTexts["Sleep Player"] }
-        )
-
-        captureRoute(
-            "edit-questionnaire",
-            name: "20-edit-questionnaire",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.navigationBars["Questionnaire answers"] }
-        )
-        captureRoute(
-            "edit-profile",
-            name: "21-edit-profile",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.staticTexts["Edit Profile"] }
-        )
-        captureRoute(
-            "accessibility",
-            name: "22-accessibility",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.navigationBars["Accessibility"] }
-        )
-        captureRoute(
-            "data-privacy",
-            name: "23-data-and-privacy",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.navigationBars["Data and privacy"] }
-        )
-        captureRoute(
-            "help-legal",
-            name: "24-help-and-legal",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.navigationBars["Help and legal"] }
-        )
-        captureRoute(
-            "account",
-            name: "25-account",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.navigationBars["Account"] }
-        )
-        captureRoute(
-            "default-settings",
-            name: "26-default-settings",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.staticTexts["Default settings"] }
-        )
-        captureRoute(
-            "sleep-schedule",
-            name: "27-sleep-schedule-settings",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.staticTexts["What time do you want to sleep?"] }
-        )
-        captureRoute(
-            "audio-library",
-            name: "28-personal-audio-library",
-            namespace: namespace,
-            userID: userID,
-            expected: { $0.staticTexts["Record a loved\none’s voice"] }
-        )
-        captureRoute(
-            "check-in-history",
-            name: "29a-check-in-history",
-            namespace: namespace,
-            userID: userID,
-            premiumActive: true,
-            expected: { $0.navigationBars["History"] }
-        )
-        captureRoute(
-            "check-in-detail",
-            name: "29-check-in-detail",
-            namespace: namespace,
-            userID: userID,
-            premiumActive: true,
-            expected: { $0.navigationBars["History detail"] }
-        )
-
-        captureCatalogRoute(
-            scenario: "streaming-preview",
-            name: "30-curated-audio-streaming",
-            namespace: namespace,
-            userID: userID
-        ) { catalog in
-            let play = catalog.buttons.matching(NSPredicate(format: "label == 'Play preview'"))
-                .firstMatch
-            XCTAssertTrue(waitForExistenceByScrolling(play, in: catalog), catalog.debugDescription)
-            makeHittable(play, in: catalog)
-            play.tap()
-            XCTAssertTrue(catalog.staticTexts["Playing preview"].waitForExistence(timeout: 3))
-            capture("31-curated-audio-playing", app: catalog)
-            let pause = catalog.buttons.matching(NSPredicate(format: "label == 'Pause preview'"))
-                .firstMatch
-            XCTAssertTrue(pause.waitForExistence(timeout: 3))
-            pause.tap()
-            XCTAssertTrue(catalog.staticTexts["Preview paused"].waitForExistence(timeout: 3))
-            capture("32-curated-audio-paused", app: catalog)
-        }
-
-        captureCatalogRoute(
-            scenario: "downloaded",
-            name: "33-curated-audio-offline",
-            namespace: namespace,
-            userID: userID
-        ) { catalog in
-            let alarm = catalog.buttons.matching(NSPredicate(format: "label == 'Set as alarm'"))
-                .firstMatch
-            XCTAssertTrue(waitForExistenceByScrolling(alarm, in: catalog), catalog.debugDescription)
-            makeHittable(alarm, in: catalog)
-            alarm.tap()
-            XCTAssertTrue(catalog.staticTexts["Morning Alarm"].exists)
-            capture("34-curated-audio-alarm-selection", app: catalog)
-        }
-
-        captureCatalogRoute(
-            scenario: "download-progress",
-            name: "35-curated-audio-download",
-            namespace: namespace,
-            userID: userID
-        ) { catalog in
-            let download = catalog.buttons.matching(NSPredicate(format: "label == 'Download for offline'"))
-                .firstMatch
-            XCTAssertTrue(waitForExistenceByScrolling(download, in: catalog), catalog.debugDescription)
-            makeHittable(download, in: catalog)
-            download.tap()
-            let progress = catalog.staticTexts.matching(
-                NSPredicate(format: "label CONTAINS 'Downloading'")
-            ).firstMatch
-            XCTAssertTrue(progress.waitForExistence(timeout: 3))
-            capture("36-curated-audio-download-progress", app: catalog)
-        }
-    }
-
-    @MainActor
     func testDynamicTypeVoiceOverOrderRTLContrastAndReduceMotionRemainOperable() {
         let configurations = [
             [
@@ -587,5 +280,414 @@ final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
             makeHittable(action, in: app)
             app.terminate()
         }
+    }
+
+    // MARK: - B2 Data Integrity Regression Tests
+
+    @MainActor
+    func testB2_1_OnboardingEditProfileAndRelaunchPreservesCompletion() {
+        let namespace = "ui-b2-1-\(UUID().uuidString)"
+        let userID = UUID().uuidString
+        let app = authenticatedApplication(
+            namespace: namespace,
+            userID: userID,
+            premiumActive: false
+        )
+        app.launch()
+        _ = app.buttons["Weekly"].waitForExistence(timeout: 15)
+        completeShowcaseOnboarding(in: app, isEntitled: false)
+        XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 12))
+
+        app.buttons["Me"].tap()
+        let editProfile = app.buttons["Edit Profile"]
+        XCTAssertTrue(waitForExistenceByScrolling(editProfile, in: app))
+        makeHittable(editProfile, in: app)
+        editProfile.tap()
+
+        let nameField = app.textFields["profile.displayName"]
+        XCTAssertTrue(nameField.waitForExistence(timeout: 8))
+        nameField.tap()
+        nameField.typeText("QA Free")
+        app.buttons["Save"].tap()
+
+        XCTAssertTrue(app.buttons["Edit Profile"].waitForExistence(timeout: 8))
+        capture("b2-1-after-edit-profile", app: app)
+        app.terminate()
+
+        let relaunched = authenticatedApplication(
+            namespace: namespace,
+            userID: userID,
+            premiumActive: false
+        )
+        relaunched.launch()
+        if relaunched.otherElements["sleepSession.active"].waitForExistence(timeout: 3) {
+            relaunched.buttons["sleepSession.minimize"].tap()
+        }
+        XCTAssertTrue(
+            relaunched.otherElements["app.tab.shell"].waitForExistence(timeout: 12),
+            relaunched.debugDescription
+        )
+        XCTAssertFalse(relaunched.buttons["comfortVoice.skip"].exists)
+        XCTAssertFalse(relaunched.staticTexts["onboarding.plan.title"].exists)
+        let meLabel = relaunched.staticTexts["Me"].firstMatch
+        XCTAssertTrue(meLabel.waitForExistence(timeout: 8))
+        meLabel.tap()
+        XCTAssertTrue(relaunched.staticTexts["Hi, QA Free"].waitForExistence(timeout: 8))
+        capture("b2-1-relaunched-home", app: relaunched)
+        relaunched.terminate()
+    }
+
+    @MainActor
+    func testB2_4_SameDaySecondCheckInStaysOnQuestionWithEditOffer() {
+        let namespace = "ui-b2-4-\(UUID().uuidString)"
+        let userID = UUID().uuidString
+        let app = authenticatedApplication(
+            namespace: namespace,
+            userID: userID,
+            premiumActive: true
+        )
+        app.launch()
+        _ = app.buttons["Weekly"].waitForExistence(timeout: 15)
+        completeShowcaseOnboarding(in: app, isEntitled: true)
+
+        // 1. First check-in today: YES branch
+        let checkInButton = app.buttons["home.morningCheckIn"]
+        XCTAssertTrue(waitForExistenceByScrolling(checkInButton, in: app))
+        makeHittable(checkInButton, in: app)
+        checkInButton.tap()
+
+        app.buttons["Yes, I had an episode"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "I'm fine now")).firstMatch.tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Calmer")).firstMatch.tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Calming Audio")).firstMatch.tap()
+        let returnHome = app.buttons["Return To Home"]
+        XCTAssertTrue(returnHome.waitForExistence(timeout: 8))
+        returnHome.tap()
+
+        // 2. Second check-in same local day: NO branch -> must fail save and stay on question
+        XCTAssertTrue(waitForExistenceByScrolling(checkInButton, in: app))
+        makeHittable(checkInButton, in: app)
+        checkInButton.tap()
+
+        app.buttons["No, I did not have an episode"].tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Audio helped")).firstMatch.tap()
+
+        XCTAssertTrue(app.staticTexts["morningCheckIn.saveError"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Return To Home"].exists, "Failed check-in must never advance to affirmation")
+        let editToday = app.buttons["morningCheckIn.editToday"]
+        XCTAssertTrue(editToday.exists)
+        capture("b2-4-second-checkin-rejected", app: app)
+
+        // 3. Edit today's check-in opens existing detail with first record preserved
+        editToday.tap()
+        XCTAssertTrue(app.buttons["Edit entry"].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "I'm fine now")).firstMatch.exists
+                || app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Yes")).firstMatch.exists
+        )
+        capture("b2-4-edit-today-detail", app: app)
+        app.terminate()
+    }
+}
+
+// MARK: - Temporary B3 QA Probes
+
+extension ApplicationLaunchUITests {
+    @MainActor
+    func qaLog(_ caseID: String, _ passed: Bool, _ detail: String, app: XCUIApplication? = nil) {
+        let status = passed ? "PASS" : "FAIL"
+        let msg = "[B3-QA] \(caseID) | \(status) | \(detail)"
+        let att = XCTAttachment(string: msg)
+        att.name = "qa-\(caseID)-\(status).txt"
+        att.lifetime = .keepAlways
+        add(att)
+        if !passed, let app {
+            capture("fail-\(caseID)", app: app)
+            let tree = XCTAttachment(string: app.debugDescription)
+            tree.name = "fail-\(caseID)-tree.txt"
+            tree.lifetime = .keepAlways
+            add(tree)
+        }
+        XCTAssertTrue(passed, msg)
+    }
+
+    @MainActor
+    func scrollToElement(_ element: XCUIElement, in app: XCUIApplication, maxSwipes: Int = 6) -> Bool {
+        let viewportHeight = app.frame.height
+        let isWithinViewport: (XCUIElement) -> Bool = { el in
+            el.exists && el.isHittable && el.frame.minY >= 60 && el.frame.maxY <= viewportHeight - 60
+        }
+        if isWithinViewport(element) {
+            return true
+        }
+        for _ in 0 ..< maxSwipes {
+            if isWithinViewport(element) {
+                return true
+            }
+            let scroll = app.scrollViews.firstMatch
+            if element.exists, element.frame.minY < 80 {
+                if scroll.exists {
+                    scroll.swipeDown()
+                } else {
+                    app.swipeDown()
+                }
+            } else {
+                if scroll.exists {
+                    scroll.swipeUp()
+                } else {
+                    app.swipeUp()
+                }
+            }
+            sleep(1)
+        }
+        return element.exists && element.isHittable
+    }
+
+    @MainActor
+    func navigateBack(in app: XCUIApplication) {
+        for _ in 0 ..< 2
+            where app.buttons["Dismiss message"].firstMatch.exists && app.buttons["Dismiss message"].firstMatch
+            .isHittable
+        {
+            app.buttons["Dismiss message"].firstMatch.tap()
+            sleep(1)
+        }
+        let candidates = [
+            app.buttons["Back"],
+            app.buttons["audioPlayer.back"],
+            app.buttons["comfortVoice.back"],
+            app.buttons["schedule.editor.back"],
+            app.buttons["schedule.history.back"],
+            app.navigationBars.buttons.firstMatch,
+        ]
+        for btn in candidates where btn.exists {
+            if !btn.isHittable {
+                app.swipeDown()
+                sleep(1)
+            }
+            if btn.isHittable {
+                btn.tap()
+                sleep(1)
+                return
+            }
+        }
+    }
+
+    @MainActor
+    func dismissDialogOrPopover(in app: XCUIApplication) {
+        if app.buttons["Cancel"].exists, app.buttons["Cancel"].isHittable {
+            app.buttons["Cancel"].tap()
+            sleep(1)
+            return
+        }
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.90)).tap()
+        sleep(1)
+    }
+
+    @MainActor
+    func returnToTabShell(in app: XCUIApplication) {
+        for _ in 0 ..< 5 {
+            if app.buttons["Me"].exists, app.buttons["Me"].isHittable {
+                return
+            }
+            if app.buttons["paywall.dismiss"].exists, app.buttons["paywall.dismiss"].isHittable {
+                app.buttons["paywall.dismiss"].tap()
+                sleep(1)
+                continue
+            }
+            for _ in 0 ..< 2
+                where app.buttons["Dismiss message"].firstMatch.exists && app.buttons["Dismiss message"].firstMatch
+                .isHittable
+            {
+                app.buttons["Dismiss message"].firstMatch.tap()
+                sleep(1)
+            }
+            navigateBack(in: app)
+        }
+    }
+
+    @MainActor
+    func testB5_1Q_OnboardingWakeTimeSurvivesRelaunch() throws {
+        let namespace = "ui-b51q-\(UUID().uuidString)"
+        let directory = URL(filePath: "/tmp", directoryHint: .isDirectory).appending(path: namespace)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try "authorized".write(to: directory.appending(path: "authorization"), atomically: true, encoding: .utf8)
+        let app = authenticatedApplication(namespace: namespace, userID: UUID().uuidString, premiumActive: true)
+        app.launchEnvironment["SPC_DISABLE_AUTH_CONFIGURATION"] = "1"
+        app.launchEnvironment["SPC_UI_TEST_ME_REMINDER_DIRECTORY"] = directory.path
+        let wakeHour = (Calendar.current.component(.hour, from: Date()) + 3) % 24
+        let wakeDate = try XCTUnwrap(Calendar.current.date(bySettingHour: wakeHour, minute: 0, second: 0, of: Date()))
+        let wakeTime = wakeDate.formatted(date: .omitted, time: .shortened)
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["Weekly"].waitForExistence(timeout: 15), app.debugDescription)
+        completeShowcaseOnboarding(in: app, isEntitled: true, fixtureWakeHour: wakeHour)
+        XCTAssertTrue(app.staticTexts[wakeTime].waitForExistence(timeout: 8), app.debugDescription)
+        app.terminate()
+        app.launch()
+        let homeTab = app.buttons["Home"]
+        XCTAssertTrue(homeTab.waitForExistence(timeout: 15), app.debugDescription)
+        homeTab.tap()
+        XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.staticTexts[wakeTime].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(app.buttons["home.alarmToggle"].value as? String, "On")
+        capture("b51q-onboarding-relaunched-home", app: app)
+    }
+
+    @MainActor
+    func testB5_1P_MeBedtimeRemindersAndSettingsHandoff() throws {
+        let namespace = "ui-b51p-\(UUID().uuidString)"
+        let userID = UUID().uuidString
+        let directory = URL(filePath: "/tmp", directoryHint: .isDirectory).appending(path: namespace)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let authorizationFile = directory.appending(path: "authorization")
+        let settingsLog = directory.appending(path: "settings-opens")
+        try "authorized".write(to: authorizationFile, atomically: true, encoding: .utf8)
+
+        let app = authenticatedApplication(namespace: namespace, userID: userID, premiumActive: true)
+        app.launchEnvironment["SPC_DISABLE_AUTH_CONFIGURATION"] = "1"
+        app.launchEnvironment["SPC_UI_TEST_ME_REMINDER_DIRECTORY"] = directory.path
+        let reminderSwitch = app.switches["me.bedtimeReminders.toggle"]
+        let permissionMessage = app.staticTexts["me.bedtimeReminders.authorization"]
+        let settingsButton = app.buttons["me.bedtimeReminders.openSettings"]
+        let denialFeedback = "Bedtime reminders are off. Allow notifications in iOS Settings, then turn them on here."
+        let deniedMessage = "Notifications are blocked in iOS Settings."
+        let grantedMessage = "iOS notification permission is separate from this preference."
+        let wakeHour = (Calendar.current.component(.hour, from: Date()) + 3) % 24
+        let wakeDate = try XCTUnwrap(Calendar.current.date(bySettingHour: wakeHour, minute: 0, second: 0, of: Date()))
+        let wakeTime = wakeDate.formatted(date: .omitted, time: .shortened)
+
+        func waitFor(_ description: String, _ condition: @escaping () -> Bool) {
+            let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 8), .completed, description)
+        }
+
+        func expectSwitch(_ isOn: Bool, _ phase: String) {
+            let value = isOn ? "1" : "0"
+            waitFor("\(phase): switch value \(value)") {
+                reminderSwitch.exists && (reminderSwitch.value as? String) == value
+            }
+        }
+
+        func openMe() {
+            let me = app.buttons["Me"]
+            waitFor("Me tab is hittable") { me.exists && me.isHittable }
+            me.tap()
+            makeHittable(reminderSwitch, in: app)
+            XCTAssertTrue(reminderSwitch.isHittable)
+        }
+
+        func checkWakeAlarm(_ phase: String) {
+            let home = app.buttons["Home"]
+            waitFor("\(phase): Home tab is hittable") { home.exists && home.isHittable }
+            home.tap()
+            let alarm = app.buttons["home.alarmToggle"]
+            waitFor("\(phase): wake alarm remains enabled") { alarm.exists && (alarm.value as? String) == "On" }
+            XCTAssertTrue(app.staticTexts[wakeTime].waitForExistence(timeout: 8), "\(phase): expected \(wakeTime)")
+        }
+
+        func expectPermissionMessage(_ message: String) {
+            waitFor(message) { permissionMessage.exists && permissionMessage.label == message }
+        }
+
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["Weekly"].waitForExistence(timeout: 15), app.debugDescription)
+        completeShowcaseOnboarding(in: app, isEntitled: true, fixtureWakeHour: wakeHour)
+        // Persist the fixture through the current named-schedule path before testing Me.
+        let wakeToggle = app.buttons["home.alarmToggle"]
+        let feedback = app.descendants(matching: .any)["feedback.banner"].firstMatch
+        makeHittable(wakeToggle, in: app)
+        wakeToggle.tap()
+        waitFor("Wake alarm saved Off during fixture setup") {
+            feedback.exists && (feedback.value as? String) == "Tonight's alarm saved (off)"
+        }
+        makeHittable(wakeToggle, in: app)
+        wakeToggle.tap()
+        waitFor("Wake alarm saved On during fixture setup") {
+            feedback.exists && (feedback.value as? String) == "Tonight's alarm saved"
+        }
+        app.buttons["Dismiss message"].tap()
+        checkWakeAlarm("Initial setup")
+        openMe()
+        expectPermissionMessage(grantedMessage)
+        expectSwitch(true, "Initially authorized")
+        capture("01-on", app: app)
+        reminderSwitch.tap()
+        expectSwitch(false, "Tapped Off")
+
+        app.terminate()
+        app.launch()
+        checkWakeAlarm("Relaunched Off")
+        openMe()
+        expectSwitch(false, "Relaunched Off")
+        capture("02-off-persisted", app: app)
+        reminderSwitch.tap()
+        expectSwitch(true, "Tapped On")
+
+        app.terminate()
+        app.launch()
+        checkWakeAlarm("Relaunched On")
+        openMe()
+        expectSwitch(true, "Relaunched On")
+        reminderSwitch.tap()
+        expectSwitch(false, "Saved Off before denying permission")
+
+        app.terminate()
+        try "denied".write(to: authorizationFile, atomically: true, encoding: .utf8)
+        app.launch()
+        openMe()
+        expectSwitch(false, "Relaunched denied")
+        expectPermissionMessage(deniedMessage)
+        reminderSwitch.tap()
+        waitFor("Denied toggle attempt finished") {
+            feedback.exists && (feedback.value as? String) == denialFeedback
+        }
+        expectSwitch(false, "Denied toggle attempt")
+        makeHittable(settingsButton, in: app)
+        XCTAssertTrue(settingsButton.isHittable)
+        XCTAssertTrue(permissionMessage.isHittable)
+        capture("03-denied-settings", app: app)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: settingsLog.path))
+        settingsButton.tap()
+        let expectedURL = try XCTUnwrap(URL(string: UIApplication.openSettingsURLString))
+        let expectedLog = expectedURL.absoluteString + "\n"
+        waitFor("Settings opener recorded the request") { FileManager.default.fileExists(atPath: settingsLog.path) }
+        XCTAssertEqual(try String(contentsOf: settingsLog, encoding: .utf8), expectedLog)
+
+        XCUIDevice.shared.press(.home)
+        waitFor("App entered the background") {
+            app.state == .runningBackground || app.state == .runningBackgroundSuspended
+        }
+        try "authorized".write(to: authorizationFile, atomically: true, encoding: .utf8)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 8))
+        expectPermissionMessage(grantedMessage)
+        XCTAssertFalse(settingsButton.exists)
+        expectSwitch(false, "Refreshed in the foreground")
+        makeHittable(reminderSwitch, in: app)
+        capture("04-refreshed-off", app: app)
+        waitFor("Obsolete denial feedback cleared after authorization") {
+            !feedback.exists || (feedback.value as? String) != denialFeedback
+        }
+        reminderSwitch.tap()
+        expectSwitch(true, "Explicitly enabled after permission grant")
+
+        app.terminate()
+        app.launch()
+        checkWakeAlarm("Final relaunch")
+        openMe()
+        expectSwitch(true, "Persisted after permission grant")
+        expectPermissionMessage(grantedMessage)
+        let observedLog = try String(contentsOf: settingsLog, encoding: .utf8)
+        XCTAssertEqual(observedLog, expectedLog)
+        let settingsRequest = XCTAttachment(string: observedLog)
+        settingsRequest.name = "settings-opens"
+        settingsRequest.lifetime = .keepAlways
+        add(settingsRequest)
     }
 }

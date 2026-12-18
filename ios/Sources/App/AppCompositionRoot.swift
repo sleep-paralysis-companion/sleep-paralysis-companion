@@ -139,6 +139,15 @@ enum AppCompositionRoot {
             isTestingOrDisabled: isTestingOrDisabled
         )
 
+        var reminders = SleepReminderService()
+        var wakeAlarms = WakeAlarmService()
+        #if DEBUG && SPC_ENV_DEVELOPMENT && targetEnvironment(simulator)
+            if let fixture = UITestMeReminderFixture.current {
+                reminders = SleepReminderService(scheduler: fixture)
+                wakeAlarms = WakeAlarmService(scheduler: UITestMeWakeAlarmScheduler())
+            }
+        #endif
+
         return AppModel(
             environment: environment,
             accessPolicy: AccessPolicy(),
@@ -146,6 +155,8 @@ enum AppCompositionRoot {
             authentication: authentication,
             subscriptionService: subscriptionService,
             accountDeletionGateway: accountDeletionGateway,
+            reminders: reminders,
+            wakeAlarms: wakeAlarms,
             catalogAudioConfiguration: catalogAudioConfiguration,
             logger: logger,
             analytics: analytics
@@ -310,6 +321,50 @@ enum AppCompositionRoot {
         func delete(service: String, account: String) throws {
             _ = service
             _ = account
+        }
+    }
+#endif
+
+#if DEBUG && SPC_ENV_DEVELOPMENT && targetEnvironment(simulator)
+    nonisolated struct UITestMeReminderFixture: ReminderNotificationScheduling {
+        private let directory: URL
+
+        static var current: Self? {
+            let environment = ProcessInfo.processInfo.environment
+            guard let userID = environment["SPC_UI_TEST_AUTHENTICATED_USER_ID"],
+                  UUID(uuidString: userID) != nil,
+                  let path = environment["SPC_UI_TEST_ME_REMINDER_DIRECTORY"]
+            else { return nil }
+            return Self(directory: URL(filePath: path, directoryHint: .isDirectory))
+        }
+
+        func authorizationState() async -> ReminderAuthorizationState {
+            let url = directory.appending(path: "authorization")
+            let value = try? String(contentsOf: url, encoding: .utf8)
+            return ReminderAuthorizationState(rawValue: value ?? "") ?? .unavailable
+        }
+
+        func requestAuthorization() async throws -> Bool {
+            await authorizationState() == .authorized
+        }
+
+        func pendingIdentifiers() async -> [String] {
+            []
+        }
+
+        func remove(identifiers _: [String]) async {}
+        func add(_: SleepReminderPlan) async throws {}
+
+        @MainActor
+        func recordSettingsOpen(_ url: URL) throws {
+            let log = directory.appending(path: "settings-opens")
+            let previous: String
+            do {
+                previous = try String(contentsOf: log, encoding: .utf8)
+            } catch CocoaError.fileReadNoSuchFile {
+                previous = ""
+            }
+            try (previous + url.absoluteString + "\n").write(to: log, atomically: true, encoding: .utf8)
         }
     }
 #endif

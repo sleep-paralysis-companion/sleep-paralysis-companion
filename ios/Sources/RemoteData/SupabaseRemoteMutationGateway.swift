@@ -89,6 +89,14 @@ actor SupabaseRemoteMutationGateway: RemoteMutationGateway {
             entityRevision: request.operation.localRevision,
             payload: request.payload
         )
-        return try await executor.execute(parameters)
+        do {
+            return try await executor.execute(parameters)
+        } catch let error as PostgrestError where
+            request.operation.entityType == .settings &&
+            request.operation.operation == .upsert &&
+            error.code == "40001" && error.message == "settings revision conflict"
+        {
+            throw RemoteMutationError.conflict(remoteRevision: nil)
+        }
     }
 }

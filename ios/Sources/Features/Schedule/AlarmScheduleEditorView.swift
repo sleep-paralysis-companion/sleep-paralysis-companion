@@ -33,6 +33,9 @@ struct AlarmScheduleEditorView: View {
         self.onSave = onSave
         self.onDelete = onDelete
         var initialDraft = schedule ?? .newSleep
+        if schedule == nil {
+            initialDraft.name = ""
+        }
         if initialDraft.gentleWakeLeadMinutes == nil {
             initialDraft.gentleWakeLeadMinutes = 15
         }
@@ -581,7 +584,6 @@ struct AlarmScheduleEditorView: View {
             return
         }
         AppHaptics.primaryCTA(hapticsEnabled: hapticsEnabled)
-        AppHaptics.success(hapticsEnabled: hapticsEnabled)
         onSave(draft)
     }
 }

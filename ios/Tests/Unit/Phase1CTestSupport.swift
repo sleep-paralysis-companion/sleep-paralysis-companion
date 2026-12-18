@@ -186,12 +186,14 @@ func makeTestAppModel(
     authService: any OAuthSessionServicing = UnavailableOAuthSessionService(),
     store: IntegratedPhase1Store? = nil,
     reminders: SleepReminderService? = nil,
+    wakeAlarms: WakeAlarmService? = nil,
     subscriptionService: (any SubscriptionServiceProtocol)? = nil,
     catalogAudioService: (any CatalogAudioLibraryServicing)? = nil,
     analytics: (any UsageAnalyticsRecording)? = nil
 ) -> AppModel {
     let resolvedStore = store ?? makeTestPhase1Store(namespace: "test-auth-\(UUID().uuidString)")
     let resolvedReminders = reminders ?? SleepReminderService(scheduler: NoOpReminderScheduler())
+    let resolvedWakeAlarms = wakeAlarms ?? WakeAlarmService()
     let resolvedSubscription = subscriptionService ?? MockSubscriptionService()
     return AppModel(
         environment: .development,
@@ -200,6 +202,7 @@ func makeTestAppModel(
         authentication: authService,
         subscriptionService: resolvedSubscription,
         reminders: resolvedReminders,
+        wakeAlarms: resolvedWakeAlarms,
         catalogAudioService: catalogAudioService,
         logger: NoOpPrivacySafeLogger(),
         analytics: analytics ?? NoOpUsageAnalyticsRecorder()

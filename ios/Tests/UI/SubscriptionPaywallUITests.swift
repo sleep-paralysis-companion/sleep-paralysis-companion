@@ -176,11 +176,19 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
             let entry = app.buttons[identifier]
             XCTAssertTrue(entry.waitForExistence(timeout: 8), app.debugDescription)
             makeHittable(entry, in: app)
-            entry.tap()
-            XCTAssertTrue(app.staticTexts["paywall.plan.title"].waitForExistence(timeout: 8), app.debugDescription)
-            capture(screenshotName, app: app)
-            app.buttons["paywall.dismiss"].tap()
-            XCTAssertTrue(entry.waitForExistence(timeout: 8), "Close should return to (identifier).")
+            let tabTop = app.buttons["Home"].frame.minY
+            XCTAssertLessThan(entry.frame.maxY, tabTop)
+            XCTAssertTrue(entry.isHittable)
+            for offset in [0.28, 0.70] {
+                entry.coordinate(withNormalizedOffset: CGVector(dx: offset, dy: 0.5)).tap()
+                XCTAssertTrue(app.staticTexts["paywall.plan.title"].waitForExistence(timeout: 8), app.debugDescription)
+                capture(screenshotName, app: app)
+                app.buttons["paywall.dismiss"].tap()
+                XCTAssertTrue(app.buttons["me.upgrade"].waitForExistence(timeout: 8), "Close should return to Me.")
+                XCTAssertTrue(entry.waitForExistence(timeout: 8), "Close should return to \(identifier).")
+                makeHittable(entry, in: app)
+                XCTAssertLessThan(entry.frame.maxY, app.buttons["Home"].frame.minY)
+            }
         }
         app.terminate()
     }

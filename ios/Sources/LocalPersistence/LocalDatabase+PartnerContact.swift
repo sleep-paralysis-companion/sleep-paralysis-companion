@@ -7,6 +7,26 @@ extension LocalDatabase {
         }
     }
 
+    func savePartnerCallPreferences(
+        _ settings: AppSettings,
+        contact: PartnerContact?,
+        userID: UUID,
+        operation: SynchronizationOperation
+    ) throws {
+        let profileID = settings.profileID
+        try write { database in
+            let profile = try LocalProfileRecord.fetchOne(database, key: profileID.uuidString)?.domainValue()
+            guard profile?.accountUserID == userID else { throw AuthenticationError.wrongAccount }
+            if let contact {
+                try PartnerContactRecord(contact, profileID: profileID, updatedAt: settings.updatedAt).save(database)
+            } else {
+                try PartnerContactRecord.deleteOne(database, key: profileID.uuidString)
+            }
+            try AppSettingsRecord(settings).update(database)
+            try enqueueLatestUpsert(operation, in: database)
+        }
+    }
+
     func savePartnerContact(
         _ contact: PartnerContact,
         profileID: UUID,

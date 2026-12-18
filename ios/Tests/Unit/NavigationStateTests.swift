@@ -180,3 +180,111 @@ final class NavigationStateTests: XCTestCase {
         XCTAssertNil(model.userID)
     }
 }
+
+@MainActor
+extension NavigationStateTests {
+    private func returningModel(premium: Bool = false) async throws -> AppModel {
+        let store = makeTestPhase1Store()
+        let session = AuthenticationSessionMaterial(
+            userID: UUID(),
+            provider: .apple,
+            accessToken: "synthetic",
+            refreshToken: "synthetic",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let profile = try await store.resume(session: session).profile
+        try await store.saveDraft(QuestionnaireDraft(
+            id: UUID(),
+            profileID: profile.id,
+            accountUserID: session.userID,
+            episodeFrequency: .weekly,
+            postEpisodeFeeling: .awakeScared,
+            calmingPersonContext: .alone,
+            createdAt: Date(),
+            updatedAt: Date()
+        ))
+        _ = try await store.completeQuestionnaire(profileID: profile.id, userID: session.userID)
+        var schedule = SleepSchedule.defaultValue
+        schedule.isEnabled = false
+        _ = try await store.saveSchedule(schedule, profileID: profile.id, userID: session.userID)
+        return makeTestAppModel(
+            authService: ScriptedOAuthSessionService(restoreResult: .fresh(session)),
+            store: store,
+            subscriptionService: MockSubscriptionService(initialStatus: premium ? .active : .inactive)
+        )
+    }
+
+    func testWarmScheduleAndActiveSessionPresentation() async throws {
+        let model = try await returningModel()
+        model.activate()
+        await waitForAppModel { model.launchDestination == .home }
+        try model.openDeepLink(XCTUnwrap(URL(string: "spc://schedule")))
+        XCTAssertEqual(model.path, [.alarmHistory])
+        model.setPath([])
+        model.startSleepSession()
+        defer { model.endSleepSession() }
+        try model.openDeepLink(XCTUnwrap(URL(string: "spc://help")))
+        XCTAssertTrue(model.isSleepSessionPresented)
+        XCTAssertEqual(model.path, [.helpLegal])
+        model.minimizeSleepSession()
+        XCTAssertEqual(model.path, [.helpLegal])
+    }
+
+    func testColdNavigationOnceAfterRestoration() async throws {
+        for (host, expected) in [
+            ("schedule", AppRoute.alarmHistory),
+            ("privacy", .dataPrivacy),
+            ("account", .account),
+            ("help", .helpLegal),
+        ] {
+            let model = try await returningModel()
+            model.activate()
+            XCTAssertEqual(model.launchDestination, .loading)
+            try model.openDeepLink(XCTUnwrap(URL(string: "spc://" + host)))
+            XCTAssertEqual(model.path, [])
+            await waitForAppModel { model.launchDestination == .home }
+            XCTAssertEqual(model.path, [expected])
+            model.setPath([])
+            model.activate()
+            await waitForAppModel { model.launchDestination == .home }
+            XCTAssertEqual(model.path, [])
+        }
+    }
+
+    func testColdCheckInUsesAccessPolicyEvenBeforeActivation() async throws {
+        for premium in [false, true] {
+            let model = try await returningModel(premium: premium)
+            try model.openDeepLink(XCTUnwrap(URL(string: "spc://checkin")))
+            model.activate()
+            await waitForAppModel { model.launchDestination == .home }
+            XCTAssertEqual(model.isPaywallPresented, !premium)
+            XCTAssertEqual(model.isMorningCheckInPresented, premium)
+            XCTAssertEqual(model.path, premium ? [.morningCheckIn] : [])
+        }
+    }
+
+    func testReplacedActivationDropsRouteAndIgnoresUnrelatedURLs() async throws {
+        let model = try await returningModel()
+        model.activate()
+        try model.openDeepLink(XCTUnwrap(URL(string: "spc://privacy")))
+        model.activate()
+        for value in ["spc://auth/callback?code=synthetic", "spc://unknown", "https://example.invalid"] {
+            try model.openDeepLink(XCTUnwrap(URL(string: value)))
+        }
+        await waitForAppModel { model.launchDestination == .home }
+        XCTAssertEqual(model.path, [])
+        XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertNil(model.feedbackMessage)
+    }
+
+    func testColdRouteBoundToPreviousIdentityCannotReachDifferentProfile() async throws {
+        let model = try await returningModel()
+        let previous = UUID()
+        model.setSessionForTesting(profileID: previous, userID: UUID())
+        model.activate()
+        try model.openDeepLink(XCTUnwrap(URL(string: "spc://account")))
+        await waitForAppModel { model.launchDestination == .home }
+        XCTAssertNotEqual(model.profileID, previous)
+        XCTAssertEqual(model.path, [])
+    }
+}

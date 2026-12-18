@@ -161,7 +161,7 @@ struct PersonalAudioSetupView: View {
                 .padding(.top, 14)
                 .accessibilityAddTraits(.isHeader)
 
-            Text("This voice will play automatically during an\nepisode to calm and guide you back.")
+            Text("Choose Partner Voice in Default Settings to use this recording when you start grounding.")
                 .font(AppFont.inter(size: 16, relativeTo: .callout, weight: .regular))
                 .lineSpacing(3)
                 .foregroundStyle(ComfortVoiceStyle.secondaryText)

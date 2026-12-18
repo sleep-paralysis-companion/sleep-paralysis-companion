@@ -83,8 +83,8 @@ extension SPCUITestHelper where Self: XCTestCase {
 
     @MainActor
     func makeHittable(_ element: XCUIElement, in app: XCUIApplication) {
-        let tabs = app.buttons.matching(NSPredicate(format: "identifier == 'app.tab.shell' AND label IN %@", [
-            "Sleep", "Home", "Me",
+        let tabs = app.buttons.matching(NSPredicate(format: "label IN %@", [
+            "Sleep", "Journal", "Home", "Activity", "Me",
         ]))
         for _ in 0 ..< 8 {
             guard element.exists else {

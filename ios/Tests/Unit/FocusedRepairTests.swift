@@ -315,7 +315,7 @@ final class ReminderRepairTests: XCTestCase {
 }
 
 private actor RecordingReminderScheduler: ReminderNotificationScheduling {
-    private let pending: [String]
+    private var pending: [String]
     private(set) var removed: [String] = []
     private(set) var added: [SleepReminderPlan] = []
 
@@ -337,10 +337,12 @@ private actor RecordingReminderScheduler: ReminderNotificationScheduling {
 
     func remove(identifiers: [String]) async {
         removed.append(contentsOf: identifiers)
+        pending.removeAll { identifiers.contains($0) }
     }
 
     func add(_ plan: SleepReminderPlan) async throws {
         added.append(plan)
+        pending.append(plan.identifier)
     }
 }
 
@@ -595,5 +597,35 @@ final class AlarmAndLockScreenCompanionFlowTests: XCTestCase {
         model.alarmSnoozeTask?.cancel()
         model.alarmSnoozeTask = nil
         model.stopAlarm()
+    }
+
+    @MainActor
+    func testFreeUserStopAlarmSilencesPlaybackWithoutPaywallOrCheckIn() {
+        let model = makeTestAppModel()
+        model.subscriptionEntitlement = .inactive
+        model.setLaunchDestinationForTesting(.home)
+        model.selectedTab = .home
+
+        let view = AlarmRingingView(model: model)
+        XCTAssertNotNil(view.body)
+
+        model.triggerAlarmRinging()
+        XCTAssertTrue(model.isAlarmRinging)
+
+        model.stopAlarm()
+        XCTAssertFalse(model.isAlarmRinging)
+        XCTAssertFalse(model.isMorningCheckInPresented)
+        XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertEqual(model.playbackState, .idle)
+        XCTAssertEqual(model.selectedTab, .home)
+    }
+
+    @MainActor
+    func testAudioPlayerFeedbackClearResetsBothBannerSources() {
+        let model = makeTestAppModel()
+        model.feedbackMessage = "\"Sleep schedule\" was saved, but alarm authorization is not granted."
+        model.clearSleepPlayerFeedback()
+        XCTAssertNil(model.feedbackMessage)
+        XCTAssertNil(model.sleepPlayerDownloadError)
     }
 }

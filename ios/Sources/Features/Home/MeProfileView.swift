@@ -394,8 +394,25 @@ struct MeProfileView: View {
                 .padding(.bottom, 10)
             row("person.fill", "Account", accessibilityIdentifier: "me.row.account") { model.open(.account) }
             row("pencil", "Edit Profile") { model.open(.editProfile) }
-            row("bell.fill", "Notifications", detail: model.reminderAuthorization == .authorized ? "On" : "Off") {
-                model.manageNotifications()
+            Toggle("Bedtime reminders", isOn: Binding(
+                get: { model.settings?.bedtimeRemindersEnabled ?? true },
+                set: { model.setBedtimeRemindersEnabled($0) }
+            ))
+            .tint(HomeScreenPalette.accent)
+            .accessibilityIdentifier("me.bedtimeReminders.toggle")
+            Text(model.reminderAuthorization == .denied
+                ? "Notifications are blocked in iOS Settings."
+                : "iOS notification permission is separate from this preference.")
+                .font(AppTypographyRole.caption)
+                .foregroundStyle(HomeScreenPalette.textSecondary)
+                .accessibilityIdentifier("me.bedtimeReminders.authorization")
+            if model.reminderAuthorization == .denied {
+                Button("Open iOS Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        openURL(url)
+                    }
+                }
+                .accessibilityIdentifier("me.bedtimeReminders.openSettings")
             }
             row("lock.shield.fill", "Privacy & Data", accessibilityIdentifier: "me.row.privacyData") {
                 model.open(.dataPrivacy)
@@ -433,7 +450,7 @@ struct MeProfileView: View {
             ) {
                 model.open(.checkInHistory)
             }
-            row("gearshape.fill", "Default Settings") { model.open(.defaultSettings) }
+            row("gearshape.fill", "Default Settings", fullHitArea: true) { model.open(.defaultSettings) }
 
             logoutRow { confirmLogOut = true }
         }
@@ -531,6 +548,7 @@ struct MeProfileView: View {
         detail: String? = nil,
         isLocked: Bool = false,
         accessibilityIdentifier: String? = nil,
+        fullHitArea: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button {
@@ -577,9 +595,22 @@ struct MeProfileView: View {
                     .accessibilityHidden(true)
             }
             .padding(.vertical, 10)
+            .modifier(FullRowHitAreaModifier(enabled: fullHitArea))
         }
         .buttonStyle(.plain)
         .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
+    }
+}
+
+private struct FullRowHitAreaModifier: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.contentShape(Rectangle())
+        } else {
+            content
+        }
     }
 }
 
