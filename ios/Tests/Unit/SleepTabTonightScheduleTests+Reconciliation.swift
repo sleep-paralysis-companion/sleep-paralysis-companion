@@ -313,7 +313,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, _ in
-                if phase == .beforeSQLiteWrite, fault.shouldFailBeforeWrite {
+                if case .beforeSQLiteWrite = phase, fault.shouldFailBeforeWrite {
                     throw NSError(domain: "TestSQLiteWrite", code: 1)
                 }
             }
@@ -394,7 +394,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, _ in
-                if phase == .afterSQLiteCommitBeforeQueue {
+                if case .afterSQLiteCommitBeforeQueue = phase {
                     throw NSError(domain: "TestSyncQueue", code: 503)
                 }
             }
@@ -466,7 +466,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, schedule in
-                if phase == .beforeSQLiteWrite, schedule.isEnabled {
+                if case .beforeSQLiteWrite = phase, schedule.isEnabled {
                     await gate.suspendOnce()
                 }
             }
@@ -579,7 +579,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, schedule in
-                if phase == .beforeSQLiteWrite, schedule.id == scheduleA.id, toggle.blockAndFailA {
+                if case .beforeSQLiteWrite = phase, schedule.id == scheduleA.id, toggle.blockAndFailA {
                     await gate.wait()
                     throw NSError(domain: "TestDelayedFailureA", code: 1)
                 }
@@ -668,7 +668,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, _ in
-                if phase == .beforeSQLiteWrite, toggle.shouldSuspend {
+                if case .beforeSQLiteWrite = phase, toggle.shouldSuspend {
                     toggle.shouldSuspend = false
                     await gate.wait()
                 }

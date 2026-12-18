@@ -37,7 +37,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, schedule in
-                if phase == .beforeSQLiteWrite, control.suspendSaveForID == schedule.id {
+                if case .beforeSQLiteWrite = phase, control.suspendSaveForID == schedule.id {
                     control.suspendSaveForID = nil
                     await saveGate.wait()
                 }
@@ -197,7 +197,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, _ in
-                if phase == .afterSQLiteCommitBeforeQueue, control.failQueue {
+                if case .afterSQLiteCommitBeforeQueue = phase, control.failQueue {
                     throw NSError(domain: "TestQueue", code: 12)
                 }
             }
@@ -287,7 +287,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, _ in
-                if phase == .beforeSQLiteWrite, control.suspendWrites {
+                if case .beforeSQLiteWrite = phase, control.suspendWrites {
                     await writeGate.wait()
                 }
             }

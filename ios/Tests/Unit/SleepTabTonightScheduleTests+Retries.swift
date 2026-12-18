@@ -99,7 +99,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, _ in
-                if phase == .afterSQLiteCommitBeforeQueue, toggle.shouldFailQueue {
+                if case .afterSQLiteCommitBeforeQueue = phase, toggle.shouldFailQueue {
                     throw NSError(domain: "TestSyncQueue", code: 55)
                 }
             }
@@ -223,7 +223,7 @@ extension SleepTabTonightScheduleTests {
             location: location,
             preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
             alarmSaveHook: { phase, _ in
-                if phase == .beforeSQLiteWrite {
+                if case .beforeSQLiteWrite = phase {
                     if control.shouldSuspend {
                         control.shouldSuspend = false
                         await gate.wait()
