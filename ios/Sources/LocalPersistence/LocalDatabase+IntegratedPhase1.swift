@@ -105,8 +105,32 @@ extension LocalDatabase {
             else {
                 throw AuthenticationError.wrongAccount
             }
-            profile.onboardingCompletedAt = completedAt.timeIntervalSince1970
-            try profile.update(database)
+            if profile.onboardingCompletedAt == nil {
+                profile.onboardingCompletedAt = completedAt.timeIntervalSince1970
+                try profile.update(database)
+            }
         }
+    }
+
+    func updateProfileDisplayName(
+        _ displayName: String,
+        profileID: UUID,
+        userID: UUID
+    ) throws -> LocalProfile {
+        var updated: LocalProfile?
+        try write { database in
+            guard var record = try LocalProfileRecord.fetchOne(database, key: profileID.uuidString) else {
+                throw LocalDatabaseError.corruptOrUnreadable
+            }
+            guard record.accountUserID == userID.uuidString else {
+                throw AuthenticationError.wrongAccount
+            }
+            record.displayName = displayName
+            record.revision += 1
+            try record.update(database)
+            updated = try record.domainValue()
+        }
+        guard let updated else { throw LocalDatabaseError.writeFailed }
+        return updated
     }
 }

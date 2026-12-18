@@ -153,7 +153,7 @@ nonisolated struct LocalExportService: Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
 
-        let settingsData = try encoder.encode(snapshot.settings)
+        let settingsData = try encoder.encode(SettingsExport(snapshot.settings))
         let alarmData = try encoder.encode(snapshot.alarm)
         let visibleCheckIns = snapshot.checkIns.filter { $0.deletedAt == nil }
         let checkInsData = try encoder.encode(visibleCheckIns.map(CheckInExport.init))
@@ -238,6 +238,32 @@ private nonisolated struct CheckInExport: Codable {
         updatedAt = value.updatedAt
         revision = value.revision
         deletedAt = value.deletedAt
+    }
+}
+
+private nonisolated struct SettingsExport: Encodable {
+    let profileID: UUID
+    let preferredGroundingAssetID: String?
+    let preferredModality: GroundingModality
+    let hapticsEnabled: Bool
+    let lastSelectedHistoryPeriod: HistoryPeriod
+    let diagnosticsEnabled: Bool
+    let defaultSleepSupport: DefaultEpisodeSupport
+    let defaultPostEpisodeSupport: DefaultEpisodeSupport
+    let updatedAt: Date
+    let revision: Int64
+
+    init(_ value: AppSettings) {
+        profileID = value.profileID
+        preferredGroundingAssetID = value.preferredGroundingAssetID
+        preferredModality = value.preferredModality
+        hapticsEnabled = value.hapticsEnabled
+        lastSelectedHistoryPeriod = value.lastSelectedHistoryPeriod
+        diagnosticsEnabled = value.diagnosticsEnabled
+        defaultSleepSupport = value.defaultSleepSupport
+        defaultPostEpisodeSupport = value.defaultPostEpisodeSupport
+        updatedAt = value.updatedAt
+        revision = value.revision
     }
 }
 

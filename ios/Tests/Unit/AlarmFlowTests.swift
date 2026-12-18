@@ -6,6 +6,7 @@ final class AlarmFlowTests: XCTestCase {
     @MainActor
     func testStopAlarmRedirectsDirectlyToMorningCheckIn() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         model.triggerAlarmRinging()
@@ -209,6 +210,7 @@ final class AlarmFlowTests: XCTestCase {
     @MainActor
     func testStrictManualStopRequirement() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         model.triggerAlarmRinging()
@@ -325,6 +327,7 @@ final class AlarmFlowTests: XCTestCase {
     @MainActor
     func testSnoozeCalculationAndMultipleSnoozeCancellationOnStop() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         model.triggerAlarmRinging()
@@ -365,6 +368,7 @@ final class AlarmFlowTests: XCTestCase {
     @MainActor
     func testStopAlarmEndsActiveSleepSession() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         model.startSleepSession()
@@ -384,6 +388,7 @@ final class AlarmFlowTests: XCTestCase {
     @MainActor
     func testTriggerAlarmRingingClearsModalOverlaysAndPreservesSleepSession() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         model.startSleepSession()
@@ -487,6 +492,7 @@ final class AlarmFlowTests: XCTestCase {
     @MainActor
     func testStopAlarmEndsMinimizedSleepSession() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         model.startSleepSession()
@@ -595,6 +601,7 @@ final class AlarmFlowTests: XCTestCase {
     @MainActor
     func testCompleteMorningCheckInNavigatesToHomeAndDismissesPresentation() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         model.triggerAlarmRinging()
@@ -615,6 +622,7 @@ final class AlarmFlowTests: XCTestCase {
     @MainActor
     func testMorningCheckInCloseActionDismissesToHome() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         // Case 1: Post-alarm presentation
@@ -690,6 +698,7 @@ final class AlarmFlowTests: XCTestCase {
     @MainActor
     func testStopAlarmCancelsSnoozeDateAndBackup() {
         let model = makeTestAppModel()
+        model.subscriptionEntitlement = .active
         model.setLaunchDestinationForTesting(.home)
 
         model.triggerAlarmRinging()

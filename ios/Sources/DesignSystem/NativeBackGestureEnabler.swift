@@ -6,23 +6,31 @@ import UIKit
 /// or back button is hidden.
 @MainActor
 public struct NativeBackGestureEnabler: UIViewControllerRepresentable {
-    public init() {}
+    let shouldBegin: (@MainActor () -> Bool)?
+
+    public init(shouldBegin: (@MainActor () -> Bool)? = nil) {
+        self.shouldBegin = shouldBegin
+    }
 
     public func makeUIViewController(context: Context) -> NativeBackGestureController {
         NativeBackGestureController(coordinator: context.coordinator)
     }
 
-    public func updateUIViewController(_ uiViewController: NativeBackGestureController, context _: Context) {
+    public func updateUIViewController(_ uiViewController: NativeBackGestureController, context: Context) {
+        context.coordinator.shouldBegin = shouldBegin
         uiViewController.configureNavigationController()
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator()
+        let coordinator = Coordinator()
+        coordinator.shouldBegin = shouldBegin
+        return coordinator
     }
 
     @MainActor
     public final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var navigationController: UINavigationController?
+        var shouldBegin: (@MainActor () -> Bool)?
 
         var isTransitioning: Bool {
             guard let navigationController else { return false }
@@ -52,7 +60,7 @@ public struct NativeBackGestureEnabler: UIViewControllerRepresentable {
                 return false
             }
 
-            return true
+            return shouldBegin?() ?? true
         }
 
         public func gestureRecognizer(
@@ -125,16 +133,20 @@ public final class NativeBackGestureController: UIViewController {
 }
 
 public struct NativeBackGestureModifier: ViewModifier {
-    public init() {}
+    let shouldBegin: (@MainActor () -> Bool)?
+
+    public init(shouldBegin: (@MainActor () -> Bool)? = nil) {
+        self.shouldBegin = shouldBegin
+    }
 
     public func body(content: Content) -> some View {
         content
-            .background(NativeBackGestureEnabler())
+            .background(NativeBackGestureEnabler(shouldBegin: shouldBegin))
     }
 }
 
 public extension View {
-    func enableNativeBackGesture() -> some View {
-        modifier(NativeBackGestureModifier())
+    func enableNativeBackGesture(shouldBegin: (@MainActor () -> Bool)? = nil) -> some View {
+        modifier(NativeBackGestureModifier(shouldBegin: shouldBegin))
     }
 }

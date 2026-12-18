@@ -57,6 +57,7 @@ nonisolated struct AppSettings: Equatable, Codable, Sendable {
     var hapticsEnabled: Bool
     var lastSelectedHistoryPeriod: HistoryPeriod
     var diagnosticsEnabled: Bool
+    var bedtimeRemindersEnabled: Bool = true
     var defaultSleepSupport: DefaultEpisodeSupport = .quickSleep
     var defaultPostEpisodeSupport: DefaultEpisodeSupport = .calmingAudio
     var updatedAt: Date

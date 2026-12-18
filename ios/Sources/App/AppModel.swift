@@ -8,6 +8,30 @@ import UserNotifications
 // AppModel is the single observable integration boundary for the active app shell.
 // swiftlint:disable file_length
 
+enum ScheduleSaveOutcome: Equatable {
+    case idle
+    case pending(scheduleID: UUID)
+    case savedLocally(scheduleID: UUID, isEnabled: Bool)
+    case failedLocally(scheduleID: UUID, message: String)
+}
+
+enum ScheduleWarningService: Equatable {
+    case wakeAlarmCancellation
+    case wakeAlarmScheduling
+    case wakeAlarmPermission
+    case wakeAlarmAudioFallback
+    case wakeAlarmAudioUnavailable
+    case reminders
+    case syncQueue
+}
+
+struct ScheduleReconciliationWarning: Equatable {
+    let scheduleID: UUID?
+    let scheduleName: String?
+    let service: ScheduleWarningService
+    let message: String
+}
+
 @MainActor
 @Observable
 // swiftlint:disable:next type_body_length
@@ -17,7 +41,26 @@ final class AppModel {
     var selectedTab = AppTab.sleep
     var isMorningCheckInPresented = false
     var presentedSheet: AppSheet?
-    var feedbackMessage: String?
+    var feedbackMessage: String? {
+        didSet { feedbackIsSuccess = false }
+    }
+
+    var feedbackIsSuccess = false
+    var subscriptionEntitlement: SubscriptionEntitlementStatus = .inactive
+    var isPaywallPresented: Bool = false
+    private(set) var paywallSessionID: UUID?
+    private(set) var paywallSource = "manual"
+    var hasPresentedOnboardingPaywall: Bool {
+        guard let profileID else { return false }
+        return UserDefaults.standard.bool(forKey: Self.onboardingPaywallKey(for: profileID))
+    }
+
+    var isPurchasing: Bool = false
+    var isRestoring: Bool = false
+    var availableProducts: [SubscriptionProductTier] = []
+    private(set) var subscriptionGroupID: String?
+    var purchaseErrorMessage: String?
+    var purchasePendingMessage: String?
     private(set) var authenticationState = AuthenticationPresentationState.ready
     private(set) var accountAccessState = AccountAccessState.signedOut
     private(set) var profileID: UUID?
@@ -32,6 +75,19 @@ final class AppModel {
     private(set) var accountDeletionState = AccountDeletionState.idle
     var reminderAuthorization = ReminderAuthorizationState.notDetermined
     private(set) var wakeAlarmOutcome = WakeAlarmSchedulingOutcome.notRequested
+    private(set) var tonightScheduleSaveState = ScheduleSaveOutcome.idle
+    private(set) var scheduleEditorSaveState = ScheduleSaveOutcome.idle
+    @ObservationIgnored private(set) var wakeReconciliationWarnings: [UUID: ScheduleReconciliationWarning] = [:]
+    @ObservationIgnored private(set) var syncQueueReconciliationWarnings: [UUID: ScheduleReconciliationWarning] = [:]
+    var scheduleReconciliationWarnings: [UUID: ScheduleReconciliationWarning] {
+        var merged = syncQueueReconciliationWarnings
+        for (id, warning) in wakeReconciliationWarnings {
+            merged[id] = warning
+        }
+        return merged
+    }
+
+    @ObservationIgnored private(set) var reminderReconciliationWarning: ScheduleReconciliationWarning?
     private(set) var checkIns: [SubmittedCheckIn] = []
     private(set) var partnerContact: PartnerContact?
     private(set) var playbackState = GroundingPlaybackState.idle
@@ -60,8 +116,12 @@ final class AppModel {
     @ObservationIgnored var snoozeFireDate: Date?
     @ObservationIgnored var foregroundAlarmMonitorTask: Task<Void, Never>?
     @ObservationIgnored var firedAlarmMinuteKeys: Set<String> = []
+    @ObservationIgnored private var reminderAuthorizationRefreshGeneration = 0
+    @ObservationIgnored private(set) var reminderAuthorizationRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var tonightScheduleSaveTask: Task<Void, Never>?
     @ObservationIgnored private var fallbackTonightScheduleID = UUID()
+    @ObservationIgnored var sleepTabDraft: ScheduleUIModel?
+    @ObservationIgnored var sleepTabLastSyncedSchedule: ScheduleUIModel?
     private(set) var tonightScheduleID: UUID?
     var profile: LocalProfile?
     var settings: AppSettings?
@@ -225,6 +285,7 @@ final class AppModel {
 
     let store: IntegratedPhase1Store
     let authentication: any OAuthSessionServicing
+    let subscriptionService: any SubscriptionServiceProtocol
     private let accountDeletionGateway: (any AccountDeletionGateway)?
     private let accountDeletionIdentifier: any IdentifierGenerating
     private let accountDeletionClock: any Phase1BClock
@@ -242,7 +303,16 @@ final class AppModel {
     @ObservationIgnored private var session: AuthenticationSessionMaterial?
     @ObservationIgnored private var accountDeletionCoordinator: AccountDeletionCoordinator?
     @ObservationIgnored private var pendingAccountDeletionSession: ReauthenticatedSession?
+
+    private struct PendingLaunchRoute {
+        let route: AppRoute
+        let profileID: UUID?
+        let userID: UUID?
+    }
+
+    @ObservationIgnored private var pendingLaunchRoute: PendingLaunchRoute?
     @ObservationIgnored private var activationTask: Task<Void, Never>?
+    @ObservationIgnored private var entitlementUpdatesTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var catalogPlaybackTask: Task<Void, Never>?
     @ObservationIgnored private var catalogNetworkMonitor: NWPathMonitor?
@@ -251,7 +321,11 @@ final class AppModel {
         @ObservationIgnored var allowsRealCatalogPlaybackInTests = false
     #endif
     @ObservationIgnored private var pendingRecordingClipID: UUID?
-    @ObservationIgnored private var alarmSchedulingStates: [UUID: AlarmScheduleSchedulingState] = [:]
+    @ObservationIgnored private(set) var alarmSchedulingStates: [UUID: AlarmScheduleSchedulingState] = [:]
+    @ObservationIgnored private var scheduleSaveTokens: [UUID: UUID] = [:]
+    @ObservationIgnored private var scheduleSaveTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var tonightScheduleSaveToken: UUID?
+    @ObservationIgnored private var isShowingScheduleWarning = false
     @ObservationIgnored private var sleepSessionSourceTab: AppTab = .sleep
     let analytics: any UsageAnalyticsRecording
     @ObservationIgnored private var hasEnteredBackgroundSinceLaunch = false
@@ -262,6 +336,7 @@ final class AppModel {
         accessPolicy: AccessPolicy,
         store: IntegratedPhase1Store,
         authentication: any OAuthSessionServicing,
+        subscriptionService: any SubscriptionServiceProtocol = MockSubscriptionService(),
         accountDeletionGateway: (any AccountDeletionGateway)? = nil,
         accountDeletionIdentifier: any IdentifierGenerating = SystemIdentifierGenerator(),
         accountDeletionClock: any Phase1BClock = SystemPhase1BClock(),
@@ -281,6 +356,7 @@ final class AppModel {
         self.accessPolicy = accessPolicy
         self.store = store
         self.authentication = authentication
+        self.subscriptionService = subscriptionService
         self.accountDeletionGateway = accountDeletionGateway
         self.accountDeletionIdentifier = accountDeletionIdentifier
         self.accountDeletionClock = accountDeletionClock
@@ -345,6 +421,7 @@ final class AppModel {
     }
 
     deinit {
+        entitlementUpdatesTask?.cancel()
         catalogNetworkMonitor?.cancel()
         foregroundAlarmMonitorTask?.cancel()
         alarmSnoozeTask?.cancel()
@@ -377,16 +454,20 @@ final class AppModel {
     }
 
     func activate(restoredState: String = "") {
-        activationTask?.cancel()
+        // onOpenURL can precede the first .task. Only a replacement invalidates that launch.
+        if activationTask != nil {
+            activationTask?.cancel()
+            pendingLaunchRoute = nil
+        }
+        entitlementUpdatesTask?.cancel()
         backgroundRefreshTask?.cancel()
         backgroundRefreshTask = nil
 
+        observeEntitlementUpdates()
+
         #if DEBUG
-            if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_AUDIO_LIBRARY"] == "1" {
-                launchDestination = .home
-                selectedTab = .me
-                path = [.curatedAudioLibrary]
-                trackColdOpenIfNeeded()
+            if applyUITestActivationOverrideIfRequested() {
+                pendingLaunchRoute = nil
                 return
             }
         #endif
@@ -394,52 +475,129 @@ final class AppModel {
         launchDestination = .loading
         activationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.trackColdOpenIfNeeded() }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                try? await self.store.cleanupStructuredExports(
-                    in: self.structuredExportDirectory,
-                    maximumEntries: 64
-                )
-            }
-            await configureCatalogAudioServiceIfAvailable()
-            reminderAuthorization = await reminders.authorizationState()
-            do {
-                guard let restoreResult = try await authentication.restore() else {
-                    launchDestination = .splash
-                    authenticationState = authentication.isConfigured ? .ready : .configurationRequired
-                    accountAccessState = .signedOut
-                    return
-                }
-                try await resume(session: restoreResult.session, restoredState: restoredState)
-                #if DEBUG
-                    applyUITestShowcaseRouteIfRequested()
-                #endif
-            } catch AuthenticationError.expired {
-                session = nil
-                authenticationState = .sessionExpired
-                accountAccessState = .expired
-                launchDestination = .authentication
-            } catch AuthenticationError.keychainFailure {
-                feedbackMessage = "Your protected session is temporarily locked. Unlock your device and tap Try again."
-                launchDestination = .recoverableError
-            } catch AuthenticationError.wrongAccount {
-                session = nil
-                authenticationState = .failed
-                accountAccessState = .wrongAccount
-                feedbackMessage = "This account does not match the protected profile on this device."
-                launchDestination = .authentication
-            } catch is AuthenticationError {
-                session = nil
-                authenticationState = .failed
-                accountAccessState = .signedOut
-                feedbackMessage = "Authentication failed. Please sign in again."
-                launchDestination = .authentication
-            } catch {
-                feedbackMessage = "Your protected local data could not be opened. Nothing was replaced."
-                launchDestination = .recoverableError
+            await self.performActivation(restoredState: restoredState)
+        }
+    }
+
+    private func observeEntitlementUpdates() {
+        entitlementUpdatesTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let stream = await self.subscriptionService.entitlementUpdates
+            for await update in stream {
+                guard !Task.isCancelled else { break }
+                self.applySubscriptionEntitlement(update)
             }
         }
+    }
+
+    #if DEBUG
+        private func applyUITestActivationOverrideIfRequested() -> Bool {
+            let environment = ProcessInfo.processInfo.environment
+            if environment["SPC_UI_TEST_SUBSCRIPTION_FIXTURE"] != nil,
+               environment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] != nil
+            {
+                launchDestination = .home
+                selectedTab = .me
+                path = []
+                availableProducts = SubscriptionProductTier.allCases
+                return true
+            }
+            if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_AUDIO_LIBRARY"] == "1" {
+                launchDestination = .home
+                selectedTab = .me
+                path = [.curatedAudioLibrary]
+                trackColdOpenIfNeeded()
+                return true
+            }
+            if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_ME"] == "1" {
+                launchDestination = .home
+                selectedTab = .me
+                path = []
+                availableProducts = SubscriptionProductTier.allCases
+                return true
+            }
+            return false
+        }
+    #endif
+
+    private func performActivation(restoredState: String) async {
+        defer {
+            if !Task.isCancelled {
+                pendingLaunchRoute = nil
+                trackColdOpenIfNeeded()
+            }
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.store.cleanupStructuredExports(
+                in: self.structuredExportDirectory,
+                maximumEntries: 64
+            )
+        }
+        await configureCatalogAudioServiceIfAvailable()
+        reminderAuthorization = await reminders.authorizationState()
+        await loadSubscriptionsAndRefreshEntitlements()
+        do {
+            try Task.checkCancellation()
+            let restored = try await authentication.restore()
+            try Task.checkCancellation()
+            guard let restoreResult = restored else {
+                launchDestination = .splash
+                authenticationState = authentication.isConfigured ? .ready : .configurationRequired
+                accountAccessState = .signedOut
+                return
+            }
+            try await resume(session: restoreResult.session, restoredState: restoredState)
+            #if DEBUG
+                applyUITestShowcaseRouteIfRequested()
+            #endif
+            if let pending = pendingLaunchRoute,
+               launchDestination == .home,
+               accountAccessState == .signedInMatching,
+               pending.profileID == nil || pending.profileID == profileID,
+               pending.userID == nil || pending.userID == userID
+            {
+                pendingLaunchRoute = nil
+                open(pending.route)
+            }
+        } catch where Task.isCancelled {
+            return
+        } catch AuthenticationError.expired {
+            session = nil
+            authenticationState = .sessionExpired
+            accountAccessState = .expired
+            launchDestination = .authentication
+        } catch AuthenticationError.keychainFailure {
+            feedbackMessage = "Your protected session is temporarily locked. Unlock your device and tap Try again."
+            launchDestination = .recoverableError
+        } catch AuthenticationError.wrongAccount {
+            session = nil
+            authenticationState = .failed
+            accountAccessState = .wrongAccount
+            feedbackMessage = "This account does not match the protected profile on this device."
+            launchDestination = .authentication
+        } catch is AuthenticationError {
+            session = nil
+            authenticationState = .failed
+            accountAccessState = .signedOut
+            feedbackMessage = "Authentication failed. Please sign in again."
+            launchDestination = .authentication
+        } catch {
+            feedbackMessage = "Your protected local data could not be opened. Nothing was replaced."
+            launchDestination = .recoverableError
+        }
+    }
+
+    private func loadSubscriptionsAndRefreshEntitlements() async {
+        do {
+            let products = try await subscriptionService.loadProducts()
+            let tiers = products.compactMap { SubscriptionProductTier(productID: $0.id) }
+            availableProducts = tiers.isEmpty ? SubscriptionProductTier.allCases : tiers
+            subscriptionGroupID = await subscriptionService.subscriptionGroupID
+        } catch {
+            availableProducts = SubscriptionProductTier.allCases
+        }
+        await refreshSubscriptionStatus()
     }
 
     private func trackColdOpenIfNeeded() {
@@ -495,6 +653,9 @@ final class AppModel {
             case "morning-check-in":
                 selectedTab = .sleep
                 isMorningCheckInPresented = true
+            case "check-in-history":
+                selectedTab = .sleep
+                path = [.checkInHistory]
             case "check-in-detail":
                 selectedTab = .sleep
                 selectedCheckInID = checkIns.first?.id
@@ -530,6 +691,22 @@ final class AppModel {
         }
 
         func setSessionForTesting(profileID: UUID?, userID: UUID?, settings: AppSettings? = nil) {
+            tonightScheduleSaveTask?.cancel()
+            tonightScheduleSaveTask = nil
+            tonightScheduleSaveToken = nil
+            for task in scheduleSaveTasks.values {
+                task.cancel()
+            }
+            scheduleSaveTasks = [:]
+            scheduleSaveTokens = [:]
+            wakeReconciliationWarnings = [:]
+            syncQueueReconciliationWarnings = [:]
+            reminderReconciliationWarning = nil
+            tonightScheduleSaveState = .idle
+            scheduleEditorSaveState = .idle
+            isShowingScheduleWarning = false
+            sleepSessionStartedAt = nil
+            isSleepSessionPresented = false
             self.profileID = profileID
             self.userID = userID
             if let profileID {
@@ -548,6 +725,10 @@ final class AppModel {
             } else {
                 self.settings = settings
             }
+        }
+
+        func setAlarmSchedulesForTesting(_ schedules: [AlarmSchedule]) {
+            alarmSchedules = schedules
         }
 
         func setPlaybackStateForTesting(_ state: GroundingPlaybackState) {
@@ -597,6 +778,7 @@ final class AppModel {
     }
 
     func signIn(provider: AuthenticationProvider) {
+        pendingLaunchRoute = nil
         guard authentication.isConfigured else {
             authenticationState = .configurationRequired
             return
@@ -698,6 +880,7 @@ final class AppModel {
             feedbackMessage = "Choose a valid sleep and wake time."
             return
         }
+        let isCompletingOnboarding = launchDestination == .sleepSchedule
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -706,6 +889,12 @@ final class AppModel {
                     profileID: profileID,
                     userID: userID
                 )
+                guard self.userID == userID, self.profileID == profileID else { return }
+                if self.profile?.id == profileID,
+                   self.profile?.onboardingCompletedAt == nil
+                {
+                    self.profile?.onboardingCompletedAt = wakePreference.updatedAt
+                }
                 sleepSchedule = schedule
                 let namedSchedule = AlarmSchedule(
                     legacy: schedule,
@@ -715,17 +904,31 @@ final class AppModel {
                     updatedAt: wakePreference.updatedAt
                 )
                 alarmSchedules = [namedSchedule]
-                launchDestination = .home
-                resetNavigation()
-                selectedTab = .home
-                do {
-                    try await refreshScheduleDeviceArtifacts(requestPermission: requestPermission)
-                } catch {
-                    wakeAlarmOutcome = .failed
-                    feedbackMessage =
-                        "Your schedule was saved, but reminders are unavailable on this device."
+                if isCompletingOnboarding, launchDestination == .sleepSchedule {
+                    resetNavigation()
+                    selectedTab = .home
+                    if subscriptionEntitlement.isActive {
+                        launchDestination = .home
+                    } else if !hasShownOnboardingPaywall(for: profileID) {
+                        markOnboardingPaywallShown(for: profileID)
+                        launchDestination = .chooseYourPlan
+                        trackPaywallImpression(source: "onboarding")
+                    } else {
+                        launchDestination = .home
+                    }
+                } else if !isCompletingOnboarding {
+                    launchDestination = .home
+                    resetNavigation()
+                    selectedTab = .home
                 }
+                await refreshScheduleDeviceArtifacts(
+                    requestPermission: requestPermission,
+                    userID: userID,
+                    profileID: profileID,
+                    surfaceWakeAlarmWarnings: true
+                )
             } catch {
+                guard self.userID == userID, self.profileID == profileID else { return }
                 feedbackMessage =
                     "The schedule could not be saved. You can continue using Sleep Paralysis Companion " +
                     "without reminders."
@@ -746,13 +949,7 @@ final class AppModel {
     }
 
     func openAlarmScheduleSummary() {
-        if !alarmSchedules.isEmpty {
-            selectedAlarmScheduleID = tonightScheduleID ?? tonightSchedule?.id ?? alarmSchedules.first?.id
-            open(.alarmScheduleEditor)
-        } else {
-            beginNewSchedule()
-            open(.alarmScheduleEditor)
-        }
+        selectTab(.sleep)
     }
 
     private func scheduleValidationFeedback(proposed: [AlarmSchedule]) -> String? {
@@ -768,6 +965,45 @@ final class AppModel {
         }
     }
 
+    private struct ScheduleSaveContext {
+        let token: UUID
+        let profileID: UUID
+        let userID: UUID
+    }
+
+    private func isCurrentScheduleSave(_ scheduleID: UUID, context: ScheduleSaveContext) -> Bool {
+        !Task.isCancelled && matchesScheduleEdit(scheduleID, context: context)
+    }
+
+    private func matchesScheduleEdit(_ scheduleID: UUID, context: ScheduleSaveContext) -> Bool {
+        userID == context.userID && profileID == context.profileID && scheduleSaveTokens[scheduleID] == context.token
+    }
+
+    private func replaceScheduleInMemory(_ schedule: AlarmSchedule) {
+        if let index = alarmSchedules.firstIndex(where: { $0.id == schedule.id }) {
+            alarmSchedules[index] = schedule
+        }
+    }
+
+    private func prepareScheduleForSave(
+        _ schedule: AlarmSchedule,
+        context: ScheduleSaveContext
+    ) async throws -> AlarmSchedule? {
+        guard case let .personal(clipID)? = schedule.wakeAudio?.reference else { return schedule }
+        var candidate = schedule
+        if let clip = personalClips.first(where: { $0.id == clipID }) {
+            let prepared = try await personalAlarmAudioPreparer.prepare(clip: clip)
+            candidate.wakeAudio?.localFileName = prepared.fileName
+            candidate.wakeAudio?.availability = .available
+        } else {
+            candidate.wakeAudio?.localFileName = nil
+            candidate.wakeAudio?.availability = .unavailableOnThisDevice
+        }
+        guard isCurrentScheduleSave(schedule.id, context: context) else { return nil }
+        replaceScheduleInMemory(candidate)
+        return candidate
+    }
+
     @discardableResult
     func saveScheduleUI(_ value: ScheduleUIModel, autoStartUnwind: Bool = false) -> Bool {
         guard let profileID, let userID else { return false }
@@ -781,79 +1017,116 @@ final class AppModel {
         proposed.append(schedule)
         if let message = scheduleValidationFeedback(proposed: proposed) {
             feedbackMessage = message
+            scheduleEditorSaveState = .failedLocally(scheduleID: schedule.id, message: message)
             return false
         }
 
-        analytics.track(.alarmSaved, parameters: ["enabled": schedule.isEnabled ? "true" : "false"])
+        scheduleSaveTasks[schedule.id]?.cancel()
+        if tonightScheduleID == schedule.id {
+            tonightScheduleSaveTask?.cancel()
+            tonightScheduleSaveToken = nil
+        }
 
-        let previous = alarmSchedules
+        let token = UUID()
+        scheduleSaveTokens[schedule.id] = token
+        let context = ScheduleSaveContext(token: token, profileID: profileID, userID: userID)
+        scheduleEditorSaveState = .pending(scheduleID: schedule.id)
         alarmSchedules = proposed.sorted { ($0.sortOrder, $0.createdAt) < ($1.sortOrder, $1.createdAt) }
         selectedAlarmScheduleID = schedule.id
-        selectedTab = .sleep
         updateLegacyScheduleSummary()
-        Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            do {
-                var storedSchedule = schedule
-                if case let .personal(clipID)? = storedSchedule.wakeAudio?.reference {
-                    if let clip = personalClips.first(where: { $0.id == clipID }) {
-                        let prepared = try await personalAlarmAudioPreparer.prepare(clip: clip)
-                        storedSchedule.wakeAudio?.localFileName = prepared.fileName
-                        storedSchedule.wakeAudio?.availability = .available
-                    } else {
-                        storedSchedule.wakeAudio?.localFileName = nil
-                        storedSchedule.wakeAudio?.availability = .unavailableOnThisDevice
-                    }
-                    if let index = alarmSchedules.firstIndex(where: { $0.id == storedSchedule.id }) {
-                        alarmSchedules[index] = storedSchedule
-                    }
+            defer {
+                if self.scheduleSaveTokens[schedule.id] == token {
+                    self.scheduleSaveTasks[schedule.id] = nil
                 }
-                let persisted = try await store.saveAlarmSchedule(
-                    storedSchedule,
-                    profileID: profileID,
-                    userID: userID
-                )
-                if let index = alarmSchedules.firstIndex(where: { $0.id == persisted.id }) {
-                    alarmSchedules[index] = persisted
-                }
-                try await refreshScheduleDeviceArtifacts(requestPermission: false)
-                if storedSchedule.isEnabled {
-                    applyWakeAlarmOutcomeFeedback(
-                        outcome: wakeAlarmOutcome,
-                        isUnavailable: storedSchedule.wakeAudioIsUnavailableOnThisDevice
-                    )
-                }
-            } catch {
-                alarmSchedules = previous
-                updateLegacyScheduleSummary()
-                feedbackMessage = "The schedule could not be saved. Nothing was replaced."
             }
+            await self.persistScheduleEditorSave(
+                schedule,
+                context: context,
+                previousSchedule: existing,
+                autoStartUnwind: autoStartUnwind
+            )
         }
-        if autoStartUnwind {
-            clearIntermediateScheduleRoutes()
-            startUnwindSession()
-        }
+        scheduleSaveTasks[schedule.id] = task
         return true
     }
 
-    private func applyWakeAlarmOutcomeFeedback(
-        outcome: WakeAlarmSchedulingOutcome,
-        isUnavailable: Bool
-    ) {
-        feedbackMessage = if outcome == .denied {
-            "Alarm authorization is not granted. Enable permissions in Settings so alarms can ring."
-        } else if outcome == .fallbackScheduled || isUnavailable {
-            "The selected audio is unavailable on this device. Your alarm was scheduled with the default wake sound."
-        } else if outcome == .failed {
-            "The system could not schedule this alarm. Please verify permissions and settings."
-        } else {
-            feedbackMessage
+    private func persistScheduleEditorSave(
+        _ schedule: AlarmSchedule,
+        context: ScheduleSaveContext,
+        previousSchedule: AlarmSchedule?,
+        autoStartUnwind: Bool
+    ) async {
+        do {
+            guard let candidate = try await prepareScheduleForSave(schedule, context: context) else { return }
+            let persisted = try await store.saveAlarmSchedule(
+                candidate,
+                profileID: context.profileID,
+                userID: context.userID
+            )
+            guard isCurrentScheduleSave(schedule.id, context: context) else { return }
+            if self.profile?.id == context.profileID,
+               self.profile?.onboardingCompletedAt == nil
+            {
+                self.profile?.onboardingCompletedAt = persisted.updatedAt
+            }
+            replaceScheduleInMemory(persisted)
+            updateLegacyScheduleSummary()
+            analytics.track(.alarmSaved, parameters: ["enabled": persisted.isEnabled ? "true" : "false"])
+            clearSyncQueueWarning(for: persisted.id)
+            scheduleEditorSaveState = .savedLocally(
+                scheduleID: persisted.id,
+                isEnabled: persisted.isEnabled
+            )
+        } catch let AlarmScheduleSaveError.postCommitSyncQueueFailed(committed, _) {
+            guard isCurrentScheduleSave(schedule.id, context: context) else { return }
+            replaceScheduleInMemory(committed)
+            updateLegacyScheduleSummary()
+            analytics.track(.alarmSaved, parameters: ["enabled": committed.isEnabled ? "true" : "false"])
+            syncQueueReconciliationWarnings[committed.id] = ScheduleReconciliationWarning(
+                scheduleID: committed.id,
+                scheduleName: committed.name,
+                service: .syncQueue,
+                message: "\"\(committed.name)\" was saved locally, but sync queuing failed."
+            )
+            scheduleEditorSaveState = .savedLocally(
+                scheduleID: committed.id,
+                isEnabled: committed.isEnabled
+            )
+            feedbackMessage = composedScheduleWarningMessage()
+            isShowingScheduleWarning = true
+        } catch {
+            guard isCurrentScheduleSave(schedule.id, context: context) else { return }
+            rollbackScheduleEdit(scheduleID: schedule.id, previousSchedule: previousSchedule)
+            updateLegacyScheduleSummary()
+            let errorMessage = "The schedule could not be saved. Nothing was replaced."
+            scheduleEditorSaveState = .failedLocally(scheduleID: schedule.id, message: errorMessage)
+            feedbackMessage = errorMessage
+            return
         }
+
+        if autoStartUnwind {
+            selectedTab = .sleep
+            clearIntermediateScheduleRoutes()
+            startUnwindSession()
+        } else if path.last == .alarmScheduleEditor {
+            setPath(Array(path.dropLast()))
+        }
+
+        await refreshScheduleDeviceArtifacts(
+            requestPermission: false,
+            userID: context.userID,
+            profileID: context.profileID
+        )
     }
 
     func toggleScheduleUI(_ value: ScheduleUIModel, enabled: Bool) {
         var draft = value
         draft.isEnabled = enabled
+        if enabled, draft.isWakeOnly {
+            draft.updateWakeOnlyNextOccurrence()
+        }
         analytics.track(.alarmToggled, parameters: ["enabled": enabled ? "true" : "false"])
         _ = saveScheduleUI(draft)
     }
@@ -876,11 +1149,17 @@ final class AppModel {
         proposed.append(schedule)
         if let message = scheduleValidationFeedback(proposed: proposed) {
             feedbackMessage = message
+            tonightScheduleSaveState = .failedLocally(scheduleID: schedule.id, message: message)
             return false
         }
 
-        analytics.track(.alarmSaved, parameters: ["enabled": schedule.isEnabled ? "true" : "false"])
+        scheduleSaveTasks[schedule.id]?.cancel()
+        let token = UUID()
+        tonightScheduleSaveToken = token
+        scheduleSaveTokens[schedule.id] = token
+        tonightScheduleSaveState = .pending(scheduleID: schedule.id)
 
+        let previousTonightID = tonightScheduleID
         tonightScheduleID = schedule.id
         alarmSchedules = proposed.sorted { ($0.sortOrder, $0.createdAt) < ($1.sortOrder, $1.createdAt) }
         updateLegacyScheduleSummary()
@@ -890,10 +1169,107 @@ final class AppModel {
             if !immediate {
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
-            guard let self, !Task.isCancelled else { return }
-            defer { self.tonightScheduleSaveTask = nil }
-            await self.persistTonightSchedule(schedule, profileID: profileID, userID: userID)
+            guard let self else { return }
+            defer {
+                if self.tonightScheduleSaveToken == token {
+                    self.tonightScheduleSaveTask = nil
+                    self.tonightScheduleSaveToken = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await self.persistTonightSchedule(
+                schedule,
+                context: ScheduleSaveContext(token: token, profileID: profileID, userID: userID),
+                previousSchedule: existing,
+                previousTonightID: previousTonightID,
+                autoStartSleepSession: autoStartSleepSession,
+                autoStartUnwind: autoStartUnwind
+            )
         }
+        return true
+    }
+
+    private func persistTonightSchedule(
+        _ schedule: AlarmSchedule,
+        context: ScheduleSaveContext,
+        previousSchedule: AlarmSchedule?,
+        previousTonightID: UUID?,
+        autoStartSleepSession: Bool = false,
+        autoStartUnwind: Bool = false
+    ) async {
+        let storedSchedule: AlarmSchedule
+        do {
+            guard let candidate = try await prepareScheduleForSave(schedule, context: context) else { return }
+            let persisted = try await store.saveAlarmSchedule(
+                candidate,
+                profileID: context.profileID,
+                userID: context.userID
+            )
+            guard isCurrentScheduleSave(schedule.id, context: context) else { return }
+            if self.profile?.id == context.profileID,
+               self.profile?.onboardingCompletedAt == nil
+            {
+                self.profile?.onboardingCompletedAt = persisted.updatedAt
+            }
+            replaceScheduleInMemory(persisted)
+            updateLegacyScheduleSummary()
+            analytics.track(.alarmSaved, parameters: ["enabled": persisted.isEnabled ? "true" : "false"])
+            clearSyncQueueWarning(for: persisted.id)
+            tonightScheduleSaveState = .savedLocally(
+                scheduleID: persisted.id,
+                isEnabled: persisted.isEnabled
+            )
+            setScheduleSuccessBannerIfClear(
+                persisted.isEnabled ? "Tonight's alarm saved" : "Tonight's alarm saved (off)"
+            )
+            storedSchedule = persisted
+        } catch let AlarmScheduleSaveError.postCommitSyncQueueFailed(committed, _) {
+            guard isCurrentScheduleSave(schedule.id, context: context) else { return }
+            replaceScheduleInMemory(committed)
+            updateLegacyScheduleSummary()
+            analytics.track(.alarmSaved, parameters: ["enabled": committed.isEnabled ? "true" : "false"])
+            syncQueueReconciliationWarnings[committed.id] = ScheduleReconciliationWarning(
+                scheduleID: committed.id,
+                scheduleName: committed.name,
+                service: .syncQueue,
+                message: "\"\(committed.name)\" was saved locally, but sync queuing failed."
+            )
+            tonightScheduleSaveState = .savedLocally(
+                scheduleID: committed.id,
+                isEnabled: committed.isEnabled
+            )
+            feedbackMessage = composedScheduleWarningMessage()
+            isShowingScheduleWarning = true
+            storedSchedule = committed
+        } catch {
+            guard isCurrentScheduleSave(schedule.id, context: context) else { return }
+            rollbackScheduleEdit(scheduleID: schedule.id, previousSchedule: previousSchedule)
+            if previousSchedule == nil, tonightScheduleID == schedule.id {
+                tonightScheduleID = previousTonightID
+            }
+            updateLegacyScheduleSummary()
+            let errorMessage = "The schedule could not be saved. Nothing was replaced."
+            tonightScheduleSaveState = .failedLocally(scheduleID: schedule.id, message: errorMessage)
+            feedbackMessage = errorMessage
+            return
+        }
+
+        guard isCurrentScheduleSave(schedule.id, context: context) else { return }
+
+        await completeTonightScheduleSave(
+            storedSchedule,
+            context: context,
+            autoStartSleepSession: autoStartSleepSession,
+            autoStartUnwind: autoStartUnwind
+        )
+    }
+
+    private func completeTonightScheduleSave(
+        _ storedSchedule: AlarmSchedule,
+        context: ScheduleSaveContext,
+        autoStartSleepSession: Bool,
+        autoStartUnwind: Bool
+    ) async {
         if autoStartSleepSession {
             clearIntermediateScheduleRoutes()
             startSleepSession(startAudio: true)
@@ -901,52 +1277,26 @@ final class AppModel {
             clearIntermediateScheduleRoutes()
             startUnwindSession()
         }
-        return true
-    }
 
-    private func persistTonightSchedule(
-        _ schedule: AlarmSchedule,
-        profileID: UUID,
-        userID: UUID
-    ) async {
-        do {
-            var storedSchedule = schedule
-            if case let .personal(clipID)? = storedSchedule.wakeAudio?.reference {
-                if let clip = personalClips.first(where: { $0.id == clipID }) {
-                    let prepared = try await personalAlarmAudioPreparer.prepare(clip: clip)
-                    storedSchedule.wakeAudio?.localFileName = prepared.fileName
-                    storedSchedule.wakeAudio?.availability = .available
-                } else {
-                    storedSchedule.wakeAudio?.localFileName = nil
-                    storedSchedule.wakeAudio?.availability = .unavailableOnThisDevice
-                }
-                if let index = alarmSchedules.firstIndex(where: { $0.id == storedSchedule.id }) {
-                    alarmSchedules[index] = storedSchedule
-                }
-            }
-            let persisted = try await store.saveAlarmSchedule(
-                storedSchedule,
-                profileID: profileID,
-                userID: userID
+        await refreshScheduleDeviceArtifacts(
+            requestPermission: false,
+            userID: context.userID,
+            profileID: context.profileID
+        )
+        guard isCurrentScheduleSave(storedSchedule.id, context: context) else { return }
+        if !hasOutstandingScheduleWarning {
+            setScheduleSuccessBannerIfClear(
+                storedSchedule.isEnabled ? "Tonight's alarm saved" : "Tonight's alarm saved (off)"
             )
-            if let index = alarmSchedules.firstIndex(where: { $0.id == persisted.id }) {
-                alarmSchedules[index] = persisted
-            }
-            try await refreshScheduleDeviceArtifacts(requestPermission: false)
-            if storedSchedule.isEnabled {
-                applyWakeAlarmOutcomeFeedback(
-                    outcome: wakeAlarmOutcome,
-                    isUnavailable: storedSchedule.wakeAudioIsUnavailableOnThisDevice
-                )
-            }
-        } catch {
-            feedbackMessage = "The schedule could not be saved. Nothing was replaced."
         }
     }
 
     func toggleTonightSchedule(enabled: Bool) {
         var draft = tonightScheduleUIModel
         draft.isEnabled = enabled
+        if enabled, draft.isWakeOnly {
+            draft.updateWakeOnlyNextOccurrence()
+        }
         analytics.track(.alarmToggled, parameters: ["enabled": enabled ? "true" : "false"])
         saveTonightScheduleDraft(draft, immediate: true)
     }
@@ -962,7 +1312,7 @@ final class AppModel {
             updateLegacyScheduleSummary()
         }
         tonightScheduleID = schedule.id
-        feedbackMessage = "\"\(schedule.name)\" set for tonight"
+        setScheduleSuccessBannerIfClear("\"\(schedule.name)\" set for tonight")
     }
 
     func flushTonightScheduleSave() {
@@ -972,57 +1322,193 @@ final class AppModel {
 
     func deleteScheduleUI(_ value: ScheduleUIModel) {
         guard let profileID, let userID,
-              alarmSchedules.contains(where: { $0.id == value.id })
+              let targetSchedule = alarmSchedules.first(where: { $0.id == value.id })
         else { return }
-        let previous = alarmSchedules
-        let deletedSchedule = alarmSchedules.first { $0.id == value.id }
-        alarmSchedules.removeAll { $0.id == value.id }
-        if selectedAlarmScheduleID == value.id {
-            selectedAlarmScheduleID = nil
+
+        let previousSaveTask = scheduleSaveTasks[value.id]
+        previousSaveTask?.cancel()
+        if case let .pending(pendingID) = tonightScheduleSaveState, pendingID == value.id {
+            tonightScheduleSaveTask?.cancel()
+            tonightScheduleSaveToken = nil
         }
-        if tonightScheduleID == value.id {
-            tonightScheduleID = nil
-        }
-        updateLegacyScheduleSummary()
+
+        let deleteToken = UUID()
+        scheduleSaveTokens[value.id] = deleteToken
+        let context = ScheduleSaveContext(token: deleteToken, profileID: profileID, userID: userID)
+
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                if let deletedSchedule {
-                    let currentState = alarmSchedulingStates[deletedSchedule.id]
-                        ?? AlarmScheduleSchedulingState(scheduleID: deletedSchedule.id)
-                    alarmSchedulingStates[deletedSchedule.id] = await wakeAlarms.cancel(
-                        schedule: deletedSchedule,
-                        state: currentState
-                    )
-                }
-                try await store.deleteAlarmSchedule(id: value.id, profileID: profileID, userID: userID)
-                try await refreshScheduleDeviceArtifacts(requestPermission: false)
-                alarmSchedulingStates[value.id] = nil
-            } catch {
-                alarmSchedules = previous
-                updateLegacyScheduleSummary()
-                try? await refreshScheduleDeviceArtifacts(requestPermission: false)
-                feedbackMessage = "The schedule could not be deleted."
+            if let previousSaveTask {
+                _ = await previousSaveTask.value
             }
+            guard let self,
+                  self.matchesScheduleEdit(value.id, context: context)
+            else { return }
+
+            let currentSchedule = self.alarmSchedules.first(where: { $0.id == value.id }) ?? targetSchedule
+            let currentState = self.alarmSchedulingStates[currentSchedule.id]
+                ?? AlarmScheduleSchedulingState(scheduleID: currentSchedule.id)
+            let cancelState = await self.wakeAlarms.cancel(
+                schedule: currentSchedule,
+                state: currentState
+            )
+            guard self.matchesScheduleEdit(value.id, context: context)
+            else { return }
+
+            self.alarmSchedulingStates[currentSchedule.id] = cancelState
+
+            if cancelState.systemState == .failed {
+                if currentSchedule.isEnabled {
+                    await self.persistDisabledScheduleAfterFailedCancellation(currentSchedule, context: context)
+                    guard self.matchesScheduleEdit(value.id, context: context)
+                    else { return }
+                }
+
+                let ringDescription = Self.remainingAlarmRingDescription(for: cancelState)
+                self.wakeReconciliationWarnings[currentSchedule.id] = ScheduleReconciliationWarning(
+                    scheduleID: currentSchedule.id,
+                    scheduleName: currentSchedule.name,
+                    service: .wakeAlarmCancellation,
+                    message: "\"\(currentSchedule.name)\" could not be deleted because \(ringDescription)"
+                        + " could not be cancelled and may still ring. Retry deleting to confirm cancellation."
+                )
+                self.updateLegacyScheduleSummary()
+                self.feedbackMessage = self.composedScheduleWarningMessage()
+                self.isShowingScheduleWarning = true
+                return
+            }
+
+            await self.deleteCancelledSchedule(value.id, context: context)
+        }
+    }
+
+    private func deleteCancelledSchedule(_ scheduleID: UUID, context: ScheduleSaveContext) async {
+        do {
+            try await store.deleteAlarmSchedule(id: scheduleID, profileID: context.profileID, userID: context.userID)
+            guard matchesScheduleEdit(scheduleID, context: context)
+            else { return }
+            alarmSchedules.removeAll { $0.id == scheduleID }
+            wakeReconciliationWarnings[scheduleID] = nil
+            syncQueueReconciliationWarnings[scheduleID] = nil
+            alarmSchedulingStates[scheduleID] = nil
+            if selectedAlarmScheduleID == scheduleID {
+                selectedAlarmScheduleID = nil
+            }
+            if tonightScheduleID == scheduleID {
+                tonightScheduleID = nil
+            }
+            updateLegacyScheduleSummary()
+            await refreshScheduleDeviceArtifacts(
+                requestPermission: false,
+                userID: context.userID,
+                profileID: context.profileID
+            )
+        } catch {
+            guard matchesScheduleEdit(scheduleID, context: context)
+            else { return }
+            updateLegacyScheduleSummary()
+            feedbackMessage = "The schedule could not be deleted."
+        }
+    }
+
+    private func persistDisabledScheduleAfterFailedCancellation(
+        _ schedule: AlarmSchedule,
+        context: ScheduleSaveContext
+    ) async {
+        var disabledSchedule = schedule
+        disabledSchedule.isEnabled = false
+        disabledSchedule.updatedAt = Date()
+        disabledSchedule.revision += 1
+
+        let replacement: AlarmSchedule
+        do {
+            replacement = try await store.saveAlarmSchedule(
+                disabledSchedule,
+                profileID: context.profileID,
+                userID: context.userID
+            )
+        } catch let AlarmScheduleSaveError.postCommitSyncQueueFailed(committed, _) {
+            replacement = committed
+        } catch {
+            replacement = disabledSchedule
+        }
+        guard matchesScheduleEdit(schedule.id, context: context) else { return }
+        replaceScheduleInMemory(replacement)
+    }
+
+    private static func remainingAlarmRingDescription(for state: AlarmScheduleSchedulingState) -> String {
+        switch (state.gentleAlarmID != nil, state.finalAlarmID != nil) {
+        case (true, false):
+            "its gentle wake alarm"
+        case (false, true):
+            "its final wake alarm"
+        default:
+            "its gentle and final wake alarms"
         }
     }
 
     private func refreshScheduleReminders(requestPermission: Bool) async throws {
+        guard settings?.bedtimeRemindersEnabled ?? true else {
+            try await reminders.removeAllAppCreatedAlarms()
+            return
+        }
         reminderAuthorization = requestPermission
             ? try await reminders.requestPermissionAndSchedule(alarmSchedules)
             : try await reminders.updateWithoutPrompt(alarmSchedules)
     }
 
-    private func refreshScheduleDeviceArtifacts(requestPermission: Bool) async throws {
-        try await refreshScheduleReminders(requestPermission: requestPermission)
+    private func refreshScheduleDeviceArtifacts(
+        requestPermission: Bool,
+        userID: UUID? = nil,
+        profileID: UUID? = nil,
+        surfaceWakeAlarmWarnings: Bool = true
+    ) async {
+        let expectedUserID = userID ?? self.userID
+        let expectedProfileID = profileID ?? self.profileID
+
+        do {
+            try await refreshScheduleReminders(requestPermission: requestPermission)
+            if self.userID == expectedUserID, self.profileID == expectedProfileID {
+                reminderReconciliationWarning = nil
+            }
+        } catch {
+            if self.userID == expectedUserID, self.profileID == expectedProfileID {
+                reminderReconciliationWarning = ScheduleReconciliationWarning(
+                    scheduleID: nil,
+                    scheduleName: nil,
+                    service: .reminders,
+                    message: "Bedtime reminders are unavailable on this device."
+                )
+            }
+        }
+
+        guard self.userID == expectedUserID, self.profileID == expectedProfileID else { return }
+
+        let currentSchedules = alarmSchedules
         var outcomes: [WakeAlarmSchedulingOutcome] = []
-        for schedule in alarmSchedules {
+        for schedule in currentSchedules {
             let current = alarmSchedulingStates[schedule.id]
                 ?? AlarmScheduleSchedulingState(scheduleID: schedule.id)
             let reconciled = await wakeAlarms.reconcile(schedule: schedule, state: current)
+            guard self.userID == expectedUserID, self.profileID == expectedProfileID else { return }
             alarmSchedulingStates[schedule.id] = reconciled.0
             outcomes.append(reconciled.1)
+            updateWakeAlarmWarning(for: schedule, outcome: reconciled.1)
         }
+
+        updateWakeAlarmOutcome(from: outcomes)
+
+        if hasOutstandingScheduleWarning {
+            if surfaceWakeAlarmWarnings, launchDestination != .chooseYourPlan {
+                feedbackMessage = composedScheduleWarningMessage()
+                isShowingScheduleWarning = true
+            }
+        } else if isShowingScheduleWarning {
+            feedbackMessage = nil
+            isShowingScheduleWarning = false
+        }
+    }
+
+    private func updateWakeAlarmOutcome(from outcomes: [WakeAlarmSchedulingOutcome]) {
         if outcomes.contains(.failed) || outcomes.contains(.audioAssetUnavailable) {
             wakeAlarmOutcome = .failed
         } else if outcomes.contains(.denied) {
@@ -1033,6 +1519,115 @@ final class AppModel {
             wakeAlarmOutcome = .scheduled
         } else {
             wakeAlarmOutcome = .notRequested
+        }
+    }
+
+    private var hasOutstandingScheduleWarning: Bool {
+        !wakeReconciliationWarnings.isEmpty
+            || !syncQueueReconciliationWarnings.isEmpty
+            || reminderReconciliationWarning != nil
+    }
+
+    private func clearSyncQueueWarning(for scheduleID: UUID) {
+        syncQueueReconciliationWarnings[scheduleID] = nil
+    }
+
+    private func setScheduleSuccessBannerIfClear(_ message: String) {
+        guard !hasOutstandingScheduleWarning else {
+            if launchDestination != .chooseYourPlan {
+                feedbackMessage = composedScheduleWarningMessage()
+                isShowingScheduleWarning = true
+            }
+            return
+        }
+        isShowingScheduleWarning = false
+        feedbackMessage = message
+    }
+
+    private func updateWakeAlarmWarning(for schedule: AlarmSchedule, outcome: WakeAlarmSchedulingOutcome) {
+        switch outcome {
+        case .failed:
+            let service: ScheduleWarningService = schedule.isEnabled ? .wakeAlarmScheduling : .wakeAlarmCancellation
+            let message: String
+            if schedule.isEnabled {
+                message = "\"\(schedule.name)\" was saved, but the system could not schedule its wake alarm."
+                    + " Please verify permissions and settings."
+            } else if let state = alarmSchedulingStates[schedule.id],
+                      state.gentleAlarmID != nil || state.finalAlarmID != nil
+            {
+                let ringDescription = Self.remainingAlarmRingDescription(for: state)
+                message = "\"\(schedule.name)\" was saved as Off, but \(ringDescription) could not be cancelled"
+                    + " and may still ring."
+                    + " Retry saving to confirm cancellation."
+            } else {
+                message = "\"\(schedule.name)\" was saved as Off, but its system wake alarm could not be cancelled."
+                    + " Retry saving to confirm cancellation."
+            }
+            wakeReconciliationWarnings[schedule.id] = ScheduleReconciliationWarning(
+                scheduleID: schedule.id,
+                scheduleName: schedule.name,
+                service: service,
+                message: message
+            )
+        case .denied:
+            wakeReconciliationWarnings[schedule.id] = ScheduleReconciliationWarning(
+                scheduleID: schedule.id,
+                scheduleName: schedule.name,
+                service: .wakeAlarmPermission,
+                message: "\"\(schedule.name)\" was saved, but alarm authorization is not granted."
+                    + " Enable permissions in Settings so alarms can ring."
+            )
+        case .fallbackScheduled:
+            if schedule.isEnabled {
+                wakeReconciliationWarnings[schedule.id] = ScheduleReconciliationWarning(
+                    scheduleID: schedule.id,
+                    scheduleName: schedule.name,
+                    service: .wakeAlarmAudioFallback,
+                    message: "\"\(schedule.name)\" was saved, but the selected audio is unavailable on this device."
+                        + " Your alarm was scheduled with the default wake sound."
+                )
+            } else {
+                wakeReconciliationWarnings[schedule.id] = nil
+            }
+        case .audioAssetUnavailable:
+            if schedule.isEnabled {
+                wakeReconciliationWarnings[schedule.id] = ScheduleReconciliationWarning(
+                    scheduleID: schedule.id,
+                    scheduleName: schedule.name,
+                    service: .wakeAlarmAudioUnavailable,
+                    message: "\"\(schedule.name)\" was saved, but no compatible wake alarm sound is available"
+                        + " on this device, so no wake alarm was scheduled. Choose an available wake sound"
+                        + " in the schedule editor and save again."
+                )
+            } else {
+                wakeReconciliationWarnings[schedule.id] = nil
+            }
+        case .scheduled, .notRequested:
+            wakeReconciliationWarnings[schedule.id] = nil
+        }
+    }
+
+    private func composedScheduleWarningMessage() -> String? {
+        let allScheduleWarnings =
+            (Array(wakeReconciliationWarnings.values) + Array(syncQueueReconciliationWarnings.values))
+                .sorted { ($0.scheduleName ?? "", $0.message) < ($1.scheduleName ?? "", $1.message) }
+        var parts = allScheduleWarnings.map(\.message)
+        if let reminderMessage = reminderReconciliationWarning?.message {
+            parts.append(reminderMessage)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    private func rollbackScheduleEdit(scheduleID: UUID, previousSchedule: AlarmSchedule?) {
+        if let previousSchedule {
+            if let index = alarmSchedules.firstIndex(where: { $0.id == scheduleID }) {
+                alarmSchedules[index] = previousSchedule
+            } else {
+                alarmSchedules.append(previousSchedule)
+                alarmSchedules.sort { ($0.sortOrder, $0.createdAt) < ($1.sortOrder, $1.createdAt) }
+            }
+        } else {
+            alarmSchedules.removeAll { $0.id == scheduleID }
         }
     }
 
@@ -1156,14 +1751,63 @@ final class AppModel {
     }
 
     private func handleActiveScenePhase() {
+        refreshBedtimeReminderAuthorization()
         if hasEnteredBackgroundSinceLaunch {
             hasEnteredBackgroundSinceLaunch = false
             analytics.track(.appOpened, parameters: ["open_type": "foreground"])
+        }
+        if launchDestination != .loading {
+            Task { await refreshSubscriptionStatus() }
         }
         startForegroundAlarmMonitoring()
         checkForegroundAlarmTriggers()
         cancelPendingSnoozeBackupNotification()
         resumeOrTriggerPendingSnooze()
+    }
+
+    static let bedtimeReminderDeniedFeedback =
+        "Bedtime reminders are off. Allow notifications in iOS Settings, then turn them on here."
+
+    private func refreshBedtimeReminderAuthorization() {
+        reminderAuthorizationRefreshGeneration &+= 1
+        let generation = reminderAuthorizationRefreshGeneration
+        let activeProfileID = profileID
+        let activeUserID = userID
+
+        reminderAuthorizationRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let authorization = await reminders.authorizationState()
+            guard generation == reminderAuthorizationRefreshGeneration else { return }
+            reminderAuthorization = authorization
+
+            guard authorization == .authorized || authorization == .provisional,
+                  let activeProfileID,
+                  self.profileID == activeProfileID,
+                  self.userID == activeUserID,
+                  let currentSettings = settings,
+                  currentSettings.profileID == activeProfileID
+            else { return }
+
+            if feedbackMessage == Self.bedtimeReminderDeniedFeedback {
+                feedbackMessage = nil
+            }
+            guard currentSettings.bedtimeRemindersEnabled else { return }
+
+            let currentSchedules = alarmSchedules.filter { $0.profileID == activeProfileID }
+            do {
+                _ = try await reminders.updateWithoutPrompt(currentSchedules) { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return self.reminderAuthorizationRefreshGeneration == generation
+                            && self.profileID == activeProfileID && self.userID == activeUserID
+                            && self.settings?.profileID == activeProfileID
+                            && self.settings?.bedtimeRemindersEnabled == true
+                    }
+                }
+            } catch {
+                // Keep the saved preference and retry on the next active scene.
+            }
+        }
     }
 
     private func resumeOrTriggerPendingSnooze() {
@@ -1260,7 +1904,7 @@ final class AppModel {
                     )
                     alarmSchedules[index] = saved
                 }
-                try await refreshScheduleDeviceArtifacts(requestPermission: false)
+                await refreshScheduleDeviceArtifacts(requestPermission: false, userID: userID, profileID: profileID)
                 if recoveryAudioDefault == .personalClip(clip.id) {
                     recoveryAudioDefault = nil
                 }
@@ -1922,7 +2566,9 @@ final class AppModel {
         let startedAt = sleepSessionStartedAt ?? Date()
         sleepSessionStartedAt = startedAt
         isSleepSessionPresented = true
-        UserDefaults.standard.set(startedAt, forKey: Self.sleepSessionStartedAtKey)
+        if let profileID {
+            UserDefaults.standard.set(startedAt, forKey: Self.sleepSessionStartedAtKey(for: profileID))
+        }
         UIApplication.shared.isIdleTimerDisabled = true
         startForegroundAlarmMonitoring()
         if isNewSession {
@@ -1964,6 +2610,9 @@ final class AppModel {
         sleepSessionStartedAt = nil
         isSleepSessionPresented = false
         selectedTab = sleepSessionSourceTab
+        if let profileID {
+            UserDefaults.standard.removeObject(forKey: Self.sleepSessionStartedAtKey(for: profileID))
+        }
         UserDefaults.standard.removeObject(forKey: Self.sleepSessionStartedAtKey)
         UIApplication.shared.isIdleTimerDisabled = false
         stopForegroundAlarmMonitoring()
@@ -2239,9 +2888,10 @@ final class AppModel {
         cancelPendingSnoozeBackupNotification()
         audioController.stopPlayback()
         playbackState = .idle
+        let canPresentCheckIn = checkAccess(for: .checkInHistory)
         withAnimation(.easeInOut(duration: 0.35)) {
             isAlarmRinging = false
-            isMorningCheckInPresented = true
+            isMorningCheckInPresented = canPresentCheckIn
         }
         ringingAlarmSchedule = nil
         analytics.track(.alarmStopped, parameters: [:])
@@ -2249,8 +2899,10 @@ final class AppModel {
             endSleepSession()
         }
 
-        // Stopping alarm immediately presents the morning questionnaire
-        selectedTab = .sleep
+        if canPresentCheckIn {
+            // Stopping alarm immediately presents the morning questionnaire for entitled users
+            selectedTab = .sleep
+        }
     }
 
     func startForegroundAlarmMonitoring() {
@@ -2315,7 +2967,9 @@ final class AppModel {
         isSleepSessionPresented = false
         let startedAt = sleepSessionStartedAt ?? Date()
         sleepSessionStartedAt = startedAt
-        UserDefaults.standard.set(startedAt, forKey: Self.sleepSessionStartedAtKey)
+        if let profileID {
+            UserDefaults.standard.set(startedAt, forKey: Self.sleepSessionStartedAtKey(for: profileID))
+        }
         startForegroundAlarmMonitoring()
         if isNewSession {
             analytics.track(.sleepSessionStarted, parameters: ["entry": "unwind_player"])
@@ -2421,6 +3075,15 @@ final class AppModel {
         return performSleepSessionAudioAction(action, presentSession: false)
     }
 
+    var todayCheckIn: SubmittedCheckIn? {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = formatter.string(from: Date())
+        return checkIns.first { $0.reportedForLocalDate == today && $0.deletedAt == nil }
+    }
+
     @discardableResult
     func submitCheckIn(_ form: MorningCheckInForm, editing: SubmittedCheckIn? = nil) async -> Bool {
         guard let profileID, let occurrence = form.occurrence, form.canSubmit else {
@@ -2432,10 +3095,17 @@ final class AppModel {
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
+        let localDate = editing?.reportedForLocalDate ?? formatter.string(from: now)
+        if editing == nil,
+           checkIns.contains(where: { $0.reportedForLocalDate == localDate && $0.deletedAt == nil })
+        {
+            feedbackMessage = "You already logged a check-in today. Edit today's check-in instead."
+            return false
+        }
         let value = SubmittedCheckIn(
             id: editing?.id ?? UUID(),
             profileID: profileID,
-            reportedForLocalDate: editing?.reportedForLocalDate ?? formatter.string(from: now),
+            reportedForLocalDate: localDate,
             reportedTimezoneID: TimeZone.current.identifier,
             occurrence: occurrence,
             perceivedIntensity: nil,
@@ -2465,8 +3135,10 @@ final class AppModel {
     }
 
     func selectCheckIn(_ value: SubmittedCheckIn) {
-        selectedCheckInID = value.id
-        open(.checkInDetail)
+        executeGated(capability: .checkInHistory) {
+            selectedCheckInID = value.id
+            performOpen(.checkInDetail)
+        }
     }
 
     func deleteCheckIn(_ value: SubmittedCheckIn) {
@@ -2548,17 +3220,36 @@ final class AppModel {
     }
 
     func signOut() {
+        pendingLaunchRoute = nil
         Task { @MainActor [weak self] in
             guard let self else { return }
+            let signingOutProfileID = profileID
+            let signingOutUserID = userID
             do {
                 try await authentication.signOut()
             } catch {
                 feedbackMessage = "The remote session may still be active. Try signing out again."
                 return
             }
+            guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
+            var reminderCleanupFailed = false
+            do {
+                try await reminders.removeForSigningOut { [weak self] in
+                    await MainActor.run {
+                        self?.profileID == signingOutProfileID && self?.userID == signingOutUserID
+                    }
+                }
+            } catch {
+                reminderCleanupFailed = true
+            }
+            guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
             await cleanupAllStructuredExports()
+            guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
             clearSessionState()
             launchDestination = .authentication
+            if reminderCleanupFailed {
+                feedbackMessage = "Signed out, but some bedtime reminders could not be removed. Try again later."
+            }
         }
     }
 
@@ -2571,10 +3262,14 @@ final class AppModel {
                 try await audioFiles.deleteAll(profileID: profileID)
                 await cleanupAllStructuredExports()
                 try await store.deleteAllLocalData(userID: userID)
+                guard self.userID == userID, self.profileID == profileID else { return }
+                clearOnboardingPaywallShown(for: profileID)
                 try? await authentication.signOut()
+                guard self.userID == userID, self.profileID == profileID else { return }
                 clearSessionState()
                 launchDestination = .splash
             } catch {
+                guard self.userID == userID, self.profileID == profileID else { return }
                 feedbackMessage = "Local deletion did not complete. No completion was reported."
             }
         }
@@ -2632,14 +3327,17 @@ final class AppModel {
                     reauthentication: reauthenticated.proof,
                     removeLocalData: true
                 )
+                guard self.userID == userID, self.profileID == profileID else { return }
                 accountDeletionState = .completed
                 clearSessionState()
                 launchDestination = .splash
                 feedbackMessage = AccountDeletionFeedback.completed
             } catch let error as AuthenticationError {
+                guard self.userID == userID, self.profileID == profileID else { return }
                 accountDeletionState = await coordinator.state
                 feedbackMessage = deletionFeedback(for: error)
             } catch let error as DeletionError {
+                guard self.userID == userID, self.profileID == profileID else { return }
                 if case .remoteDeletionRejected = error {
                     accountDeletionCoordinator = nil
                     pendingAccountDeletionSession = nil
@@ -2647,6 +3345,7 @@ final class AppModel {
                 accountDeletionState = await coordinator.state
                 feedbackMessage = deletionFeedback(for: error)
             } catch {
+                guard self.userID == userID, self.profileID == profileID else { return }
                 accountDeletionState = await coordinator.state
                 feedbackMessage = AccountDeletionFeedback.recoverable
             }
@@ -2655,6 +3354,29 @@ final class AppModel {
 
     func open(_ route: AppRoute) {
         guard launchDestination == .home else { return }
+        if let capability = requiredCapability(for: route) {
+            executeGated(capability: capability) {
+                performOpen(route)
+            }
+            return
+        }
+        performOpen(route)
+    }
+
+    private func requiredCapability(for route: AppRoute) -> ProductCapability? {
+        switch route {
+        case .curatedAudioLibrary:
+            .curatedAudio
+        case .audioLibrary:
+            .personalAudio
+        case .morningCheckIn, .checkInHistory, .checkInDetail:
+            .checkInHistory
+        default:
+            nil
+        }
+    }
+
+    private func performOpen(_ route: AppRoute) {
         if route == .morningCheckIn {
             isMorningCheckInPresented = true
             selectedTab = .sleep
@@ -2685,18 +3407,15 @@ final class AppModel {
                 snoozeAlarm()
                 return
             }
-            if host == "checkin" {
-                selectedTab = .sleep
-                isMorningCheckInPresented = true
-                open(.morningCheckIn)
-                return
-            }
         }
         // ASWebAuthenticationSession consumes OAuth callbacks (e.g. spc://auth/callback);
         // unrouted URLs are ignored safely (verified in
         // NavigationStateTests.testOAuthCallbackDeepLinkProducesNoNavigationOrFeedback).
         guard let route = deepLinkResolver.route(for: url) else { return }
-        if launchDestination == .home {
+        if launchDestination == .loading {
+            // Only the latest resolved destination belongs to this activation. Never retain the URL.
+            pendingLaunchRoute = PendingLaunchRoute(route: route, profileID: profileID, userID: userID)
+        } else {
             open(route)
         }
     }
@@ -2735,6 +3454,7 @@ final class AppModel {
         restoredState: String
     ) async throws {
         let snapshot = try await store.resume(session: session)
+        try Task.checkCancellation()
         self.session = session
         userID = session.userID
         profileID = snapshot.profile.id
@@ -2769,17 +3489,13 @@ final class AppModel {
         backgroundRefreshTask?.cancel()
         backgroundRefreshTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
-            do {
-                try await self.refreshScheduleDeviceArtifacts(requestPermission: false)
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.wakeAlarmOutcome = .failed
-            }
+            await self.refreshScheduleDeviceArtifacts(requestPermission: false)
         }
     }
 
     private func restoreSleepSessionIfNeeded() {
-        let persisted = UserDefaults.standard.object(forKey: Self.sleepSessionStartedAtKey) as? Date
+        guard let profileID else { return }
+        let persisted = UserDefaults.standard.object(forKey: Self.sleepSessionStartedAtKey(for: profileID)) as? Date
         guard let startedAt = sleepSessionLiveActivities.activeStartedAt ?? persisted else { return }
         sleepSessionStartedAt = startedAt
         isSleepSessionPresented = true
@@ -2827,7 +3543,12 @@ final class AppModel {
 
     static let sleepSessionStartedAtKey = "spc.sleepSession.startedAt.v1"
 
+    static func sleepSessionStartedAtKey(for profileID: UUID) -> String {
+        "\(sleepSessionStartedAtKey).\(profileID.uuidString)"
+    }
+
     private func clearSessionState() {
+        pendingLaunchRoute = nil
         analytics.identify(userID: nil)
         backgroundRefreshTask?.cancel()
         backgroundRefreshTask = nil
@@ -2848,7 +3569,24 @@ final class AppModel {
         recoveryAudioDefault = nil
         alarmSchedules = []
         selectedAlarmScheduleID = nil
+        tonightScheduleID = nil
+        sleepTabDraft = nil
+        sleepTabLastSyncedSchedule = nil
         alarmSchedulingStates = [:]
+        tonightScheduleSaveTask?.cancel()
+        tonightScheduleSaveTask = nil
+        tonightScheduleSaveToken = nil
+        for task in scheduleSaveTasks.values {
+            task.cancel()
+        }
+        scheduleSaveTasks = [:]
+        scheduleSaveTokens = [:]
+        wakeReconciliationWarnings = [:]
+        syncQueueReconciliationWarnings = [:]
+        reminderReconciliationWarning = nil
+        tonightScheduleSaveState = .idle
+        scheduleEditorSaveState = .idle
+        isShowingScheduleWarning = false
         checkIns = []
         partnerContact = nil
         audioExportURL = nil
@@ -2896,6 +3634,465 @@ final class AppModel {
     private func cleanupAllStructuredExports() async {
         cleanupStructuredExport()
         try? FileManager.default.removeItem(at: structuredExportDirectory)
+    }
+
+    // MARK: - Subscriptions & Access Gating
+
+    private static func onboardingPaywallKey(for profileID: UUID) -> String {
+        "spc.onboardingPaywallPresented.\(profileID.uuidString)"
+    }
+
+    private func hasShownOnboardingPaywall(for profileID: UUID) -> Bool {
+        UserDefaults.standard.bool(forKey: Self.onboardingPaywallKey(for: profileID))
+    }
+
+    private func markOnboardingPaywallShown(for profileID: UUID) {
+        UserDefaults.standard.set(true, forKey: Self.onboardingPaywallKey(for: profileID))
+    }
+
+    private func clearOnboardingPaywallShown(for profileID: UUID) {
+        UserDefaults.standard.removeObject(forKey: Self.onboardingPaywallKey(for: profileID))
+    }
+
+    func presentPaywall(source: String = "manual") {
+        guard !isPaywallPresented else { return }
+        purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+        paywallSessionID = UUID()
+        paywallSource = source
+        isPaywallPresented = true
+        trackPaywallImpression(source: source)
+    }
+
+    private func trackPaywallImpression(source: String) {
+        analytics.track(.paywallViewed, parameters: ["source": source])
+    }
+
+    func skipOnboardingPlan() {
+        guard launchDestination == .chooseYourPlan else { return }
+        launchDestination = .home
+        resetNavigation()
+        selectedTab = .home
+        purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+        surfaceDeferredScheduleWarningsIfNeeded()
+    }
+
+    private func finishOnboardingPlanIfPresented() {
+        guard launchDestination == .chooseYourPlan else { return }
+        launchDestination = .home
+        resetNavigation()
+        selectedTab = .home
+        surfaceDeferredScheduleWarningsIfNeeded()
+    }
+
+    private func surfaceDeferredScheduleWarningsIfNeeded() {
+        guard launchDestination == .home, hasOutstandingScheduleWarning else { return }
+        feedbackMessage = composedScheduleWarningMessage()
+        isShowingScheduleWarning = true
+    }
+
+    func dismissPaywall() {
+        guard isPaywallPresented else { return }
+        isPaywallPresented = false
+        paywallSessionID = nil
+        purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+    }
+
+    func refreshSubscriptionStatus() async {
+        await applySubscriptionEntitlement(subscriptionService.refreshEntitlements())
+    }
+
+    private func applySubscriptionEntitlement(_ status: SubscriptionEntitlementStatus) {
+        let previous = subscriptionEntitlement
+        subscriptionEntitlement = status
+        if status.isActive {
+            if status.activeTier != previous.activeTier {
+                purchasePendingMessage = nil
+                purchaseErrorMessage = nil
+            }
+            finishOnboardingPlanIfPresented()
+        }
+    }
+
+    func resolveSubscriptionGroupID() async -> String? {
+        if let subscriptionGroupID, !subscriptionGroupID.isEmpty {
+            return subscriptionGroupID
+        }
+        if let existing = await subscriptionService.subscriptionGroupID, !existing.isEmpty {
+            subscriptionGroupID = existing
+            return existing
+        }
+        do {
+            let products = try await subscriptionService.loadProducts()
+            let tiers = products.compactMap { SubscriptionProductTier(productID: $0.id) }
+            if !tiers.isEmpty {
+                availableProducts = tiers
+            }
+            if let loadedGroupID = await subscriptionService.subscriptionGroupID, !loadedGroupID.isEmpty {
+                subscriptionGroupID = loadedGroupID
+                return loadedGroupID
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+
+    private func userFacingErrorMessage(for error: SubscriptionError) -> String {
+        switch error {
+        case .productNotFound:
+            return "The selected subscription option is currently unavailable. Please try again later."
+        case .unverifiedTransaction:
+            return "We could not verify this transaction with the App Store. Please try again."
+        case .purchaseFailed:
+            return "The purchase could not be completed. Please try again."
+        case let .restoreFailed(message):
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.contains("0x") || trimmed.contains("eyJ") || trimmed.contains("Token") {
+                return "We were unable to restore your purchases. Please try again later."
+            }
+            return trimmed
+        case .networkError:
+            return "A connection error occurred. Please check your internet connection and try again."
+        case .userCancelled:
+            return "The purchase was cancelled."
+        case .unknown:
+            return "An unexpected error occurred. Please try again."
+        }
+    }
+
+    func purchase(tier: SubscriptionProductTier) async {
+        await performPurchase(tier: tier, reviewedProduct: nil, requiresOnboarding: false)
+    }
+
+    func purchaseOnboarding(tier: SubscriptionProductTier, reviewedProduct: ReviewedSubscriptionProduct) async {
+        guard launchDestination == .chooseYourPlan,
+              !subscriptionEntitlement.isActive,
+              reviewedProduct.tier == tier,
+              reviewedProduct.productID == tier.productID
+        else {
+            return
+        }
+        await performPurchase(tier: tier, reviewedProduct: reviewedProduct, requiresOnboarding: true)
+    }
+
+    func purchaseCheckout(
+        tier: SubscriptionProductTier,
+        reviewedProduct: ReviewedSubscriptionProduct,
+        sessionID: UUID
+    ) async {
+        guard isPaywallPresented,
+              paywallSessionID == sessionID,
+              reviewedProduct.tier == tier,
+              reviewedProduct.productID == tier.productID,
+              !subscriptionEntitlement.hasLifetimeAccess,
+              !(subscriptionEntitlement.isActive && subscriptionEntitlement.activeTier == tier)
+        else { return }
+        await performPurchase(
+            tier: tier,
+            reviewedProduct: reviewedProduct,
+            requiresOnboarding: false,
+            requiredPaywallSessionID: sessionID
+        )
+    }
+
+    private func performPurchase(
+        tier: SubscriptionProductTier,
+        reviewedProduct: ReviewedSubscriptionProduct?,
+        requiresOnboarding: Bool,
+        requiredPaywallSessionID: UUID? = nil
+    ) async {
+        guard !isPurchasing, !isRestoring, !subscriptionEntitlement.hasLifetimeAccess,
+              reviewedProduct == nil || (reviewedProduct?.tier == tier && reviewedProduct?.productID == tier.productID),
+              !requiresOnboarding || (launchDestination == .chooseYourPlan && !subscriptionEntitlement.isActive),
+              requiredPaywallSessionID == nil || (
+                  isPaywallPresented
+                      && paywallSessionID == requiredPaywallSessionID
+                      && !subscriptionEntitlement.hasLifetimeAccess
+                      && !(subscriptionEntitlement.isActive && subscriptionEntitlement.activeTier == tier)
+              )
+        else {
+            return
+        }
+        isPurchasing = true
+        purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+        let isOnboardingPlan = launchDestination == .chooseYourPlan
+        let checkoutSession = paywallSessionID
+        let checkoutIsCurrent = {
+            self.paywallSessionID == checkoutSession &&
+                (isOnboardingPlan || self.launchDestination != .chooseYourPlan)
+        }
+        let showFeedback = { (message: String, isPending: Bool) in
+            self.setPurchaseFeedback(message, isPending: isPending, checkoutIsCurrent: checkoutIsCurrent())
+        }
+        let analyticsSource = isOnboardingPlan ? "onboarding" : (requiredPaywallSessionID == nil ? nil : paywallSource)
+        let purchaseParameters = purchaseAnalyticsParameters(tier: tier, source: analyticsSource)
+        analytics.track(.purchaseStarted, parameters: purchaseParameters)
+        defer { isPurchasing = false }
+
+        do {
+            let outcome = try await submitPurchase(tier: tier, reviewedProduct: reviewedProduct)
+            if outcome.isSuccess {
+                await refreshSubscriptionStatus()
+                if subscriptionEntitlement.isActive {
+                    if checkoutIsCurrent() {
+                        dismissPaywall()
+                    }
+                    analytics.track(.purchaseSucceeded, parameters: purchaseParameters)
+                } else {
+                    showFeedback("We couldn't confirm Premium access yet. Try restoring your purchases.", false)
+                    analytics.track(
+                        .purchaseFailed,
+                        parameters: purchaseParameters.merging(["reason": "entitlement_unavailable"]) { _, new in new }
+                    )
+                }
+            } else {
+                switch outcome {
+                case .pending:
+                    showFeedback(
+                        "Your purchase is pending approval. Premium access will unlock automatically once approved.",
+                        true
+                    )
+                case .userCancelled:
+                    break
+                case let .failed(error):
+                    showFeedback(userFacingErrorMessage(for: error), false)
+                    analytics.track(
+                        .purchaseFailed,
+                        parameters: purchaseParameters.merging(["reason": error.analyticsReason]) { _, new in new }
+                    )
+                case .success, .mockSuccess:
+                    break
+                }
+            }
+        } catch let error as SubscriptionError {
+            showFeedback(userFacingErrorMessage(for: error), false)
+            analytics.track(
+                .purchaseFailed,
+                parameters: purchaseParameters.merging(["reason": error.analyticsReason]) { _, new in new }
+            )
+        } catch {
+            showFeedback("The purchase could not be completed. Please try again.", false)
+            analytics.track(
+                .purchaseFailed,
+                parameters: purchaseParameters.merging(["reason": "unknown"]) { _, new in new }
+            )
+        }
+    }
+
+    private func setPurchaseFeedback(_ message: String, isPending: Bool, checkoutIsCurrent: Bool) {
+        guard checkoutIsCurrent else { return }
+        if isPending {
+            guard !subscriptionEntitlement.hasLifetimeAccess else { return }
+            purchaseErrorMessage = nil
+            purchasePendingMessage = message
+        } else {
+            purchaseErrorMessage = message
+        }
+    }
+
+    private func submitPurchase(
+        tier: SubscriptionProductTier,
+        reviewedProduct: ReviewedSubscriptionProduct?
+    ) async throws -> PurchaseOutcome {
+        if let reviewedProduct {
+            return try await subscriptionService.purchase(reviewedProduct)
+        }
+        return try await subscriptionService.purchase(tier: tier)
+    }
+
+    private func purchaseAnalyticsParameters(tier: SubscriptionProductTier, source: String?) -> [String: String] {
+        var parameters = ["tier": tier.rawValue]
+        if let source {
+            parameters["source"] = source
+        }
+        return parameters
+    }
+
+    func restorePurchases() async {
+        guard !isPurchasing, !isRestoring else { return }
+        isRestoring = true
+        purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+        let wasPaywallPresented = isPaywallPresented
+        let checkoutSessionID = paywallSessionID
+        let isOnboardingPlanPresented = launchDestination == .chooseYourPlan
+        let wasCheckoutPresented = wasPaywallPresented || isOnboardingPlanPresented
+        let source = isOnboardingPlanPresented ? "onboarding" : (wasPaywallPresented ? "paywall" : "settings")
+        analytics.track(.restoreTapped, parameters: ["source": source])
+        defer { isRestoring = false }
+
+        do {
+            let status = try await subscriptionService.restorePurchases()
+            applySubscriptionEntitlement(status)
+            if status.isActive {
+                let checkoutIsCurrent = isRestoreContextCurrent(
+                    wasPaywallPresented: wasPaywallPresented,
+                    sessionID: checkoutSessionID,
+                    wasOnboardingPresented: isOnboardingPlanPresented
+                )
+                if wasPaywallPresented, checkoutIsCurrent {
+                    dismissPaywall()
+                }
+                if checkoutIsCurrent {
+                    purchaseErrorMessage = nil
+                    purchasePendingMessage = nil
+                    finishOnboardingPlanIfPresented()
+                }
+                if !wasPaywallPresented, !isOnboardingPlanPresented {
+                    feedbackMessage = "Your purchases were restored."
+                }
+            } else {
+                presentRestoreFeedback(
+                    "No active subscription found to restore.",
+                    wasCheckoutPresented: wasCheckoutPresented,
+                    wasPaywallPresented: wasPaywallPresented,
+                    sessionID: checkoutSessionID,
+                    wasOnboardingPresented: isOnboardingPlanPresented
+                )
+            }
+        } catch let error as SubscriptionError {
+            presentRestoreFeedback(
+                userFacingErrorMessage(for: error),
+                wasCheckoutPresented: wasCheckoutPresented,
+                wasPaywallPresented: wasPaywallPresented,
+                sessionID: checkoutSessionID,
+                wasOnboardingPresented: isOnboardingPlanPresented
+            )
+        } catch {
+            presentRestoreFeedback(
+                "We were unable to restore your purchases. Please try again later.",
+                wasCheckoutPresented: wasCheckoutPresented,
+                wasPaywallPresented: wasPaywallPresented,
+                sessionID: checkoutSessionID,
+                wasOnboardingPresented: isOnboardingPlanPresented
+            )
+        }
+    }
+
+    private func isRestoreContextCurrent(
+        wasPaywallPresented: Bool,
+        sessionID: UUID?,
+        wasOnboardingPresented: Bool
+    ) -> Bool {
+        if wasPaywallPresented {
+            return isPaywallPresented && paywallSessionID == sessionID
+        }
+        return wasOnboardingPresented && launchDestination == .chooseYourPlan
+    }
+
+    private func presentRestoreFeedback(
+        _ message: String,
+        wasCheckoutPresented: Bool,
+        wasPaywallPresented: Bool,
+        sessionID: UUID?,
+        wasOnboardingPresented: Bool
+    ) {
+        let isCurrent = isRestoreContextCurrent(
+            wasPaywallPresented: wasPaywallPresented,
+            sessionID: sessionID,
+            wasOnboardingPresented: wasOnboardingPresented
+        )
+        if wasCheckoutPresented, isCurrent {
+            purchaseErrorMessage = message
+        } else if !wasCheckoutPresented {
+            feedbackMessage = message
+        }
+    }
+
+    func accessDecision(
+        for capability: ProductCapability,
+        platform: PlatformCapabilities = .all,
+        release: ReleaseGates = .all,
+        external: ExternalAvailability = .all
+    ) -> AccessDecision {
+        accessPolicy.decision(
+            for: capability,
+            platform: platform,
+            release: release,
+            premium: subscriptionEntitlement.premiumAccess,
+            external: external
+        )
+    }
+
+    func checkAccess(
+        for capability: ProductCapability,
+        platform: PlatformCapabilities = .all,
+        release: ReleaseGates = .all,
+        external: ExternalAvailability = .all
+    ) -> Bool {
+        accessDecision(
+            for: capability,
+            platform: platform,
+            release: release,
+            external: external
+        ) == .allowed
+    }
+
+    func checkAccess(for utility: AppUtility) -> Bool {
+        accessPolicy.decision(
+            for: utility,
+            premium: subscriptionEntitlement.premiumAccess
+        ) == .allowed
+    }
+
+    func executeGated(
+        capability: ProductCapability,
+        platform: PlatformCapabilities = .all,
+        release: ReleaseGates = .all,
+        external: ExternalAvailability = .all,
+        action: () -> Void
+    ) {
+        switch accessDecision(
+            for: capability,
+            platform: platform,
+            release: release,
+            external: external
+        ) {
+        case .allowed:
+            action()
+        case .premiumRequired:
+            presentPaywall(source: "gate_\(capability.analyticsName)")
+        case .unavailable:
+            feedbackMessage = "This feature is currently unavailable."
+        }
+    }
+}
+
+private extension ProductCapability {
+    var analyticsName: String {
+        switch self {
+        case .curatedAudio:
+            "curated_audio"
+        case .personalAudio:
+            "personal_audio"
+        case .checkInHistory:
+            "checkin_history"
+        }
+    }
+}
+
+private extension SubscriptionError {
+    var analyticsReason: String {
+        switch self {
+        case .productNotFound:
+            "product_not_found"
+        case .unverifiedTransaction:
+            "unverified_transaction"
+        case .purchaseFailed:
+            "purchase_failed"
+        case .restoreFailed:
+            "restore_failed"
+        case .networkError:
+            "network_error"
+        case .userCancelled:
+            "user_cancelled"
+        case .unknown:
+            "unknown"
+        }
     }
 }
 

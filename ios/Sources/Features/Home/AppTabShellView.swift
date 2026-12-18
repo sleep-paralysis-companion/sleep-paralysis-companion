@@ -15,6 +15,13 @@ struct AppTabShellView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let feedback = model.feedbackMessage, model.path.isEmpty {
+                AppDismissibleFeedbackBanner(message: feedback, isSuccess: model.feedbackIsSuccess) {
+                    model.clearFeedback()
+                }
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             AppTabBar(selection: Binding(
                 get: { model.selectedTab },
@@ -23,7 +30,10 @@ struct AppTabShellView: View {
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 8)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("app.tab.shell")
         .fullScreenCover(
             isPresented: Binding(

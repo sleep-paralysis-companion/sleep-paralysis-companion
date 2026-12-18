@@ -29,17 +29,34 @@ final class SleepSessionNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testSaveTonightScheduleDraftFromSleepTabPresentsSleepSessionAndStartsAudio() {
-        let model = makeTestAppModel()
-        model.setLaunchDestinationForTesting(.home)
-        let profileID = UUID()
+    func testSaveTonightScheduleDraftFromSleepTabPresentsSleepSessionAndStartsAudio() async throws {
+        let namespace = "ssn-unwind-\(UUID().uuidString)"
+        let location = LocalStoreLocation(namespace: namespace)
+        defer {
+            if let dbURL = try? location.databaseURL() {
+                try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
+            }
+        }
+        let store = makeTestPhase1Store(namespace: namespace)
+        let db = try LocalDatabase(path: location.databaseURL().path)
         let userID = UUID()
-        model.setSessionForTesting(profileID: profileID, userID: userID)
+        let profile = try await db.activateAuthenticatedProfile(
+            userID: userID,
+            provider: .apple,
+            sessionExpiresAt: Date().addingTimeInterval(3600),
+            now: Date()
+        )
+        let model = makeTestAppModel(store: store)
+        model.setLaunchDestinationForTesting(.home)
+        model.setSessionForTesting(profileID: profile.id, userID: userID)
 
         var draft = ScheduleUIModel.newSleep
         draft.name = "Tonight Bedtime"
         let saved = model.saveTonightScheduleDraft(draft, immediate: true, autoStartUnwind: true)
         XCTAssertTrue(saved)
+        for _ in 0 ..< 100 where !model.path.contains(.audioPlayer) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         XCTAssertFalse(model.isSleepSessionPresented)
         XCTAssertNotNil(model.sleepSessionStartedAt)
         XCTAssertEqual(model.activeTrackTitle, "Quick Unwind")

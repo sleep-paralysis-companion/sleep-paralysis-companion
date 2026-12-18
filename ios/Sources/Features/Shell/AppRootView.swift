@@ -16,6 +16,17 @@ struct AppRootView: View {
             )
         ) {
             launchContent
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if let feedback = model.feedbackMessage,
+                       model.launchDestination != .home,
+                       model.launchDestination != .authentication,
+                       model.path.isEmpty
+                    {
+                        AppDismissibleFeedbackBanner(message: feedback) {
+                            model.clearFeedback()
+                        }
+                    }
+                }
                 .enableNativeBackGesture()
                 .navigationDestination(for: AppRoute.self, destination: destination)
         }
@@ -38,6 +49,19 @@ struct AppRootView: View {
         ) {
             MorningAlarmFlowContainerView(model: model)
         }
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { model.isPaywallPresented },
+                set: {
+                    if !$0 {
+                        model.dismissPaywall()
+                    }
+                }
+            )
+        ) {
+            PaywallView(model: model, presentation: .inApp, sessionID: model.paywallSessionID)
+                .id(model.paywallSessionID)
+        }
         .task {
             model.activate(restoredState: restoredNavigation)
             attemptManualEpisodeHandoff()
@@ -56,22 +80,6 @@ struct AppRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             attemptManualEpisodeHandoff()
-        }
-        .safeAreaInset(edge: .top) {
-            if let feedback = model.feedbackMessage,
-               model.launchDestination != .authentication
-            {
-                HStack {
-                    AppFeedbackBanner(message: feedback)
-                    Button {
-                        model.clearFeedback()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                    }
-                    .accessibilityLabel("Dismiss message")
-                }
-                .padding(.horizontal)
-            }
         }
     }
 
@@ -128,6 +136,12 @@ struct AppRootView: View {
             PersonalAudioSetupView(model: model, isOnboarding: true)
         case .sleepSchedule:
             SleepScheduleView(model: model, isOnboarding: true)
+        case .chooseYourPlan:
+            PaywallView(model: model, presentation: .onboarding) {
+                model.skipOnboardingPlan()
+            }
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationBarBackButtonHidden(true)
         case .home:
             AppTabShellView(model: model)
         case .recoverableError:
@@ -141,9 +155,14 @@ struct AppRootView: View {
         }
     }
 
+    @ViewBuilder
     private func destination(_ route: AppRoute) -> some View {
-        AppRouteDestinationView(model: model, route: route)
-            .enableNativeBackGesture()
+        if route == .defaultSettings {
+            AppRouteDestinationView(model: model, route: route)
+        } else {
+            AppRouteDestinationView(model: model, route: route)
+                .enableNativeBackGesture()
+        }
     }
 }
 
@@ -153,6 +172,22 @@ private struct AppRouteDestinationView: View {
     let route: AppRoute
 
     var body: some View {
+        destinationBody
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let feedback = model.feedbackMessage,
+                   model.path.last == route,
+                   route != .audioPlayer,
+                   route != .alarmHistory
+                {
+                    AppDismissibleFeedbackBanner(message: feedback, isSuccess: model.feedbackIsSuccess) {
+                        model.clearFeedback()
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var destinationBody: some View {
         switch route {
         case .audioLibrary:
             PersonalAudioSetupView(model: model)
@@ -188,6 +223,10 @@ private struct AppRouteDestinationView: View {
                 },
                 onSelectTonight: { schedule in
                     model.setTonightSchedule(schedule)
+                },
+                feedbackMessage: model.feedbackMessage,
+                onDismissFeedback: {
+                    model.clearFeedback()
                 }
             )
             .toolbar(.hidden, for: .navigationBar)
@@ -199,22 +238,29 @@ private struct AppRouteDestinationView: View {
                 hapticsEnabled: model.settings?.hapticsEnabled != false,
                 onCancel: dismissScheduleRoute,
                 onSave: { schedule in
-                    let currentPath = model.path
-                    let saved = model.saveScheduleUI(schedule, autoStartUnwind: true)
-                    if !saved {
-                        model.setPath(currentPath)
-                        AppHaptics.warning(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                    }
+                    model.saveScheduleUI(schedule, autoStartUnwind: false)
                 },
                 onDelete: { schedule in
                     model.deleteScheduleUI(schedule)
                     dismissScheduleRoute()
                 }
             )
+            .onChange(of: model.scheduleEditorSaveState) { _, newState in
+                switch newState {
+                case .savedLocally:
+                    AppHaptics.success(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                case .failedLocally:
+                    AppHaptics.warning(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                default:
+                    break
+                }
+            }
             .toolbar(.hidden, for: .navigationBar)
             .navigationBarBackButtonHidden(true)
         case .morningCheckIn:
             MorningCheckInView(model: model)
+        case .checkInHistory:
+            HistoryView(model: model)
         case .checkInDetail:
             CheckInDetailView(model: model)
         case .editQuestionnaire:

@@ -12,6 +12,11 @@ nonisolated enum UsageAnalyticsEvent: String, CaseIterable, Sendable {
     case alarmTriggered = "alarm_triggered"
     case alarmSnoozed = "alarm_snoozed"
     case alarmStopped = "alarm_stopped"
+    case paywallViewed = "paywall_viewed"
+    case purchaseStarted = "purchase_started"
+    case purchaseSucceeded = "purchase_succeeded"
+    case purchaseFailed = "purchase_failed"
+    case restoreTapped = "restore_tapped"
 }
 
 nonisolated protocol UsageAnalyticsRecording: Sendable {

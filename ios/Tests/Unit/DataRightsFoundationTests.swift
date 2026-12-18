@@ -232,6 +232,125 @@ final class DataRightsFoundationTests: XCTestCase {
         )
     }
 
+    func testSettingsExportExcludesBedtimeReminderPreference() throws {
+        let service = LocalExportService(
+            clock: FixedClock(value: Phase1BFixture.now),
+            identifier: FixedIdentifierGenerator(value: Phase1BFixture.key),
+            protection: RecordingProtection()
+        )
+        let expectedTimestamp = ISO8601DateFormatter().string(from: Phase1BFixture.now)
+        let expectedPopulatedKeys: Set = [
+            "profileID",
+            "preferredGroundingAssetID",
+            "preferredModality",
+            "hapticsEnabled",
+            "lastSelectedHistoryPeriod",
+            "diagnosticsEnabled",
+            "defaultSleepSupport",
+            "defaultPostEpisodeSupport",
+            "updatedAt",
+            "revision",
+        ]
+
+        for scope in [ExportScope.localOnly, .lastSyncedLocalSnapshot] {
+            var onSettings = Phase1BFixture.settings()
+            onSettings.preferredGroundingAssetID = "curated-asset-1"
+            onSettings.bedtimeRemindersEnabled = true
+
+            var offSettings = onSettings
+            offSettings.bedtimeRemindersEnabled = false
+
+            let onArtifact = try service.create(
+                snapshot: LocalExportSnapshot(
+                    appVersion: "0.1.0",
+                    profileCreatedAt: Phase1BFixture.now,
+                    policyVersions: [:],
+                    settings: onSettings,
+                    alarm: nil,
+                    checkIns: [],
+                    persona: nil,
+                    scope: scope
+                ),
+                profileID: Phase1BFixture.profileID,
+                in: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let onSettingsData = try XCTUnwrap(
+                uncompressedZIPEntry(named: "settings.json", in: Data(contentsOf: onArtifact.archiveURL))
+            )
+
+            let offArtifact = try service.create(
+                snapshot: LocalExportSnapshot(
+                    appVersion: "0.1.0",
+                    profileCreatedAt: Phase1BFixture.now,
+                    policyVersions: [:],
+                    settings: offSettings,
+                    alarm: nil,
+                    checkIns: [],
+                    persona: nil,
+                    scope: scope
+                ),
+                profileID: Phase1BFixture.profileID,
+                in: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let offSettingsData = try XCTUnwrap(
+                uncompressedZIPEntry(named: "settings.json", in: Data(contentsOf: offArtifact.archiveURL))
+            )
+
+            let onJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: onSettingsData) as? [String: Any]
+            )
+            let offJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: offSettingsData) as? [String: Any]
+            )
+
+            XCTAssertNil(onJSON["bedtimeRemindersEnabled"])
+            XCTAssertNil(offJSON["bedtimeRemindersEnabled"])
+            XCTAssertEqual(onSettingsData, offSettingsData)
+            XCTAssertEqual(Set(onJSON.keys), expectedPopulatedKeys)
+            XCTAssertEqual(Set(offJSON.keys), expectedPopulatedKeys)
+            XCTAssertEqual(onJSON["profileID"] as? String, Phase1BFixture.profileID.uuidString)
+            XCTAssertEqual(onJSON["preferredGroundingAssetID"] as? String, "curated-asset-1")
+            XCTAssertEqual(onJSON["preferredModality"] as? String, "silent")
+            XCTAssertEqual(onJSON["hapticsEnabled"] as? Bool, false)
+            XCTAssertEqual(onJSON["lastSelectedHistoryPeriod"] as? String, "sevenDays")
+            XCTAssertEqual(onJSON["diagnosticsEnabled"] as? Bool, false)
+            XCTAssertEqual(onJSON["defaultSleepSupport"] as? String, "quickSleep")
+            XCTAssertEqual(onJSON["defaultPostEpisodeSupport"] as? String, "calmingAudio")
+            XCTAssertEqual(onJSON["updatedAt"] as? String, expectedTimestamp)
+            XCTAssertEqual(onJSON["revision"] as? Int, 1)
+        }
+
+        var nilAssetSettings = Phase1BFixture.settings()
+        nilAssetSettings.preferredGroundingAssetID = nil
+        nilAssetSettings.bedtimeRemindersEnabled = false
+        let nilAssetArtifact = try service.create(
+            snapshot: LocalExportSnapshot(
+                appVersion: "0.1.0",
+                profileCreatedAt: Phase1BFixture.now,
+                policyVersions: [:],
+                settings: nilAssetSettings,
+                alarm: nil,
+                checkIns: [],
+                persona: nil,
+                scope: .localOnly
+            ),
+            profileID: Phase1BFixture.profileID,
+            in: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        let nilAssetData = try XCTUnwrap(
+            uncompressedZIPEntry(named: "settings.json", in: Data(contentsOf: nilAssetArtifact.archiveURL))
+        )
+        let nilAssetJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: nilAssetData) as? [String: Any]
+        )
+        XCTAssertNil(nilAssetJSON["bedtimeRemindersEnabled"])
+        XCTAssertFalse(nilAssetJSON.keys.contains("preferredGroundingAssetID"))
+        XCTAssertEqual(
+            Set(nilAssetJSON.keys),
+            expectedPopulatedKeys.subtracting(["preferredGroundingAssetID"])
+        )
+    }
+
     func testLocalDeletionReconcilesDatabaseKeychainAlarmsAndFiles() async throws {
         let database = try LocalDatabase(path: temporaryDatabasePath())
         try await database.createProfile(Phase1BFixture.profile(), settings: Phase1BFixture.settings())

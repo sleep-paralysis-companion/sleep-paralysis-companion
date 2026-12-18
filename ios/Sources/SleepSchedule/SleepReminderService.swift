@@ -160,6 +160,8 @@ actor SystemReminderNotificationScheduler: ReminderNotificationScheduling {
 
 actor SleepReminderService: AppCreatedAlarmRemoving {
     private let scheduler: any ReminderNotificationScheduling
+    private var mutationActive = false
+    private var mutationWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
         scheduler: any ReminderNotificationScheduling = SystemReminderNotificationScheduler()
@@ -213,18 +215,19 @@ actor SleepReminderService: AppCreatedAlarmRemoving {
     }
 
     func updateWithoutPrompt(
-        _ schedules: [AlarmSchedule]
+        _ schedules: [AlarmSchedule],
+        ifCurrent: @Sendable () async -> Bool = { true }
     ) async throws -> ReminderAuthorizationState {
         try AlarmScheduleValidator.validate(schedules)
         let state = await authorizationState()
         guard state == .authorized || state == .provisional else {
             // Disabling or deleting schedules must still cancel their owned requests.
             if schedules.allSatisfy({ !$0.isEnabled }) {
-                try await replaceRequests(schedules)
+                try await replaceRequests(schedules, ifCurrent: ifCurrent)
             }
             return state
         }
-        try await replaceRequests(schedules)
+        try await replaceRequests(schedules, ifCurrent: ifCurrent)
         return state
     }
 
@@ -240,21 +243,69 @@ actor SleepReminderService: AppCreatedAlarmRemoving {
     }
 
     func removeAllAppCreatedAlarms() async throws {
+        await acquireMutation()
+        defer { releaseMutation() }
+        try await removeOwnedRequests()
+    }
+
+    func removeForSigningOut(ifCurrent: @Sendable () async -> Bool) async throws {
+        await acquireMutation()
+        defer { releaseMutation() }
+        guard await ifCurrent() else { return }
+        let identifiers = await ownedPendingIdentifiers()
+        guard await ifCurrent() else { return }
+        await scheduler.remove(identifiers: identifiers)
+        guard await ownedPendingIdentifiers().isEmpty else {
+            throw Phase1ActionError.persistenceFailed
+        }
+    }
+
+    private func acquireMutation() async {
+        if !mutationActive {
+            mutationActive = true
+            return
+        }
+        await withCheckedContinuation { mutationWaiters.append($0) }
+    }
+
+    private func releaseMutation() {
+        if mutationWaiters.isEmpty {
+            mutationActive = false
+        } else {
+            mutationWaiters.removeFirst().resume()
+        }
+    }
+
+    private func removeOwnedRequests() async throws {
         let identifiers = await scheduler.pendingIdentifiers().filter {
             SleepReminderPlanner.owns(identifier: $0)
         }
         await scheduler.remove(identifiers: identifiers)
+        guard await ownedPendingIdentifiers().isEmpty else {
+            throw Phase1ActionError.persistenceFailed
+        }
+    }
+
+    func ownedPendingIdentifiers() async -> [String] {
+        await scheduler.pendingIdentifiers().filter { SleepReminderPlanner.owns(identifier: $0) }
     }
 
     private func replaceRequests(_ schedule: SleepSchedule) async throws {
-        try await removeAllAppCreatedAlarms()
+        await acquireMutation()
+        defer { releaseMutation() }
+        try await removeOwnedRequests()
         for plan in SleepReminderPlanner.plans(for: schedule) {
             try await scheduler.add(plan)
         }
     }
 
-    private func replaceRequests(_ schedules: [AlarmSchedule]) async throws {
-        try await removeAllAppCreatedAlarms()
+    private func replaceRequests(
+        _ schedules: [AlarmSchedule], ifCurrent: @Sendable () async -> Bool = { true }
+    ) async throws {
+        await acquireMutation()
+        defer { releaseMutation() }
+        guard await ifCurrent() else { return }
+        try await removeOwnedRequests()
         for schedule in schedules {
             for plan in SleepReminderPlanner.plans(for: schedule) {
                 try await scheduler.add(plan)

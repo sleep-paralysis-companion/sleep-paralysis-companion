@@ -4,7 +4,9 @@ struct HistoryView: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        Group {
+        ZStack {
+            NightBackground()
+
             if model.checkIns.isEmpty {
                 ContentUnavailableView {
                     Label("No history yet", systemImage: "clock")
@@ -12,6 +14,7 @@ struct HistoryView: View {
                     Text("Optional check-ins appear here only after you submit them.")
                 } actions: {
                     Button("Add check-in") { model.open(.morningCheckIn) }
+                        .buttonStyle(.borderedProminent)
                 }
             } else {
                 List {
@@ -36,6 +39,7 @@ struct HistoryView: View {
                                 }
                             }
                             .foregroundStyle(.primary)
+                            .listRowBackground(HomeScreenPalette.card)
                             .swipeActions {
                                 Button("Delete", role: .destructive) {
                                     model.deleteCheckIn(value)
@@ -49,9 +53,13 @@ struct HistoryView: View {
                         )
                     }
                 }
+                .scrollContentBackground(.hidden)
             }
         }
+        .foregroundStyle(.white)
+        .preferredColorScheme(.dark)
         .navigationTitle("History")
         .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("checkInHistory.screen")
     }
 }

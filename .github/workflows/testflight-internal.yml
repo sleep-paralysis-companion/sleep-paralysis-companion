@@ -32,7 +32,7 @@ concurrency:
 jobs:
   validate-repository-configuration:
     name: Validate TestFlight repository configuration
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 10
     steps:
       - name: Check out the release candidate

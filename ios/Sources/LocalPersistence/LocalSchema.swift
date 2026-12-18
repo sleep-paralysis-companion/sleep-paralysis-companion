@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 
 nonisolated enum LocalSchema {
-    static let currentVersion = 10
+    static let currentVersion = 12
 
     static func migrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -16,6 +16,8 @@ nonisolated enum LocalSchema {
         registerAudioCacheRepair(on: &migrator)
         registerAlarmSoundSelection(on: &migrator)
         registerAlarmSchedules(on: &migrator)
+        registerBedtimeReminderPreference(on: &migrator)
+        registerSettingsReplay(on: &migrator)
         return migrator
     }
 
@@ -589,6 +591,32 @@ nonisolated enum LocalSchema {
               AND sleepMinute IS NULL;
 
             UPDATE spc_schema_metadata SET schema_version = 10 WHERE singleton = 1;
+            """)
+        }
+    }
+
+    private static func registerBedtimeReminderPreference(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v11_bedtime_reminder_preference") { database in
+            try database.execute(sql: """
+            ALTER TABLE app_settings ADD COLUMN bedtimeRemindersEnabled INTEGER NOT NULL DEFAULT 1
+                CHECK (bedtimeRemindersEnabled IN (0, 1));
+            UPDATE spc_schema_metadata SET schema_version = 11 WHERE singleton = 1;
+            """)
+        }
+    }
+
+    private static func registerSettingsReplay(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v12_settings_replay") { database in
+            try database.execute(sql: """
+            CREATE TABLE settings_outbound_requests (
+                operationID TEXT PRIMARY KEY NOT NULL REFERENCES sync_operations(id) ON DELETE CASCADE,
+                request BLOB NOT NULL
+            );
+            UPDATE sync_operations
+            SET state = 'conflicted', lastErrorCategory = 'conflict', nextAttemptAt = NULL
+            WHERE entityType = 'settings' AND operation = 'upsert' AND attemptCount > 0
+              AND state IN ('pending', 'syncing', 'failedRecoverable', 'deleted');
+            UPDATE spc_schema_metadata SET schema_version = 12 WHERE singleton = 1;
             """)
         }
     }

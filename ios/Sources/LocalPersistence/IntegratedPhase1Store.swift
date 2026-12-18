@@ -13,24 +13,37 @@ nonisolated struct Phase1ResumeSnapshot: Sendable {
     let partnerContact: PartnerContact?
 }
 
+enum AlarmScheduleSavePhase: Sendable {
+    case beforeSQLiteWrite
+    case afterSQLiteCommitBeforeQueue
+}
+
+enum AlarmScheduleSaveError: Error {
+    case postCommitSyncQueueFailed(committed: AlarmSchedule, underlying: Error)
+}
+
 actor IntegratedPhase1Store {
     private let location: LocalStoreLocation
     private let protection: any ProtectedFileApplying
     private let preferences: AccountBoundPreferencesStore
     private let remote: (any RemoteMutationGateway)?
+    private let alarmSaveHook: (@Sendable (AlarmScheduleSavePhase, AlarmSchedule) async throws -> Void)?
     private var database: LocalDatabase?
     private var pendingSyncTask: Task<Void, Never>?
+    private var needsAdditionalSyncPass = false
 
     init(
         location: LocalStoreLocation,
         protection: any ProtectedFileApplying = SystemProtectedFileApplicator(),
         preferences: AccountBoundPreferencesStore = AccountBoundPreferencesStore(),
-        remote: (any RemoteMutationGateway)? = nil
+        remote: (any RemoteMutationGateway)? = nil,
+        alarmSaveHook: (@Sendable (AlarmScheduleSavePhase, AlarmSchedule) async throws -> Void)? = nil
     ) {
         self.location = location
         self.protection = protection
         self.preferences = preferences
         self.remote = remote
+        self.alarmSaveHook = alarmSaveHook
     }
 
     func resume(session: AuthenticationSessionMaterial) async throws -> Phase1ResumeSnapshot {
@@ -141,17 +154,16 @@ actor IntegratedPhase1Store {
             ),
             profileID: profileID
         )
-        let wakePlan = WakeAlarmPlanner.plan(for: schedule)
         let preference = AlarmPreference(
             id: alarmID,
             profileID: profileID,
             systemAlarmID: nil,
             alarmSoundFileName: AlarmSoundSelectionStore.selectedAlarmSoundFileName(),
-            localHour: wakePlan?.hour ?? schedule.wakeHour,
-            localMinute: wakePlan?.minute ?? schedule.wakeMinute,
-            weekdaysMask: wakePlan.map { weekdaysMask(for: $0) } ?? schedule.weekdaysMask,
+            localHour: schedule.wakeHour,
+            localMinute: schedule.wakeMinute,
+            weekdaysMask: schedule.weekdaysMask,
             snoozeMinutes: nil,
-            enabledIntent: schedule.wakeAlarmIsRequested,
+            enabledIntent: schedule.isEnabled,
             systemState: .notScheduled,
             lastScheduleResult: .none,
             createdAt: existing?.createdAt ?? now,
@@ -186,22 +198,32 @@ actor IntegratedPhase1Store {
         else {
             throw Phase1ActionError.invalidSchedule
         }
+        try await alarmSaveHook?(.beforeSQLiteWrite, schedule)
+        try Task.checkCancellation()
         let database = try databaseInstance()
         let stored = try await database.saveAlarmSchedule(schedule, profileID: profileID)
-        try await preferences.delete(userID: userID)
-        try await enqueueLatestUpsert(
-            database: database,
-            profileID: profileID,
-            entityType: .alarm,
-            entityID: stored.id,
-            revision: stored.revision
-        )
-        try await database.markIntegratedOnboardingComplete(
-            profileID: profileID,
-            userID: userID,
-            completedAt: stored.updatedAt
-        )
-        await synchronizePending(profileID: profileID, userID: userID)
+        do {
+            try await alarmSaveHook?(.afterSQLiteCommitBeforeQueue, stored)
+            try await preferences.delete(userID: userID)
+            try await enqueueLatestUpsert(
+                database: database,
+                profileID: profileID,
+                entityType: .alarm,
+                entityID: stored.id,
+                revision: stored.revision
+            )
+            try await database.markIntegratedOnboardingComplete(
+                profileID: profileID,
+                userID: userID,
+                completedAt: stored.updatedAt
+            )
+        } catch {
+            throw AlarmScheduleSaveError.postCommitSyncQueueFailed(
+                committed: stored,
+                underlying: error
+            )
+        }
+        launchBackgroundSync(profileID: profileID, userID: userID)
         return stored
     }
 
@@ -270,6 +292,28 @@ actor IntegratedPhase1Store {
         await synchronizePending(profileID: profile.id, userID: userID)
     }
 
+    func updateDisplayName(
+        _ displayName: String,
+        profileID: UUID,
+        userID: UUID
+    ) async throws -> LocalProfile {
+        let database = try databaseInstance()
+        let updated = try await database.updateProfileDisplayName(
+            displayName,
+            profileID: profileID,
+            userID: userID
+        )
+        try await enqueueLatestUpsert(
+            database: database,
+            profileID: updated.id,
+            entityType: .profile,
+            entityID: updated.id,
+            revision: updated.revision
+        )
+        await synchronizePending(profileID: updated.id, userID: userID)
+        return updated
+    }
+
     func saveSettings(_ settings: AppSettings, userID: UUID) async throws {
         let database = try databaseInstance()
         try await database.saveSettings(settings)
@@ -283,27 +327,33 @@ actor IntegratedPhase1Store {
         await synchronizePending(profileID: settings.profileID, userID: userID)
     }
 
+    func saveLocalSettings(_ settings: AppSettings) async throws {
+        try await databaseInstance().saveSettings(settings)
+    }
+
+    func updateBedtimeRemindersEnabled(_ enabled: Bool, profileID: UUID) async throws {
+        try await databaseInstance().updateBedtimeRemindersEnabled(enabled, profileID: profileID)
+    }
+
     func partnerContact(profileID: UUID) async throws -> PartnerContact? {
         try await databaseInstance().partnerContact(profileID: profileID)
     }
 
-    func savePartnerContact(
-        _ contact: PartnerContact,
-        profileID: UUID,
-        userID: UUID
-    ) async throws {
-        try await databaseInstance().savePartnerContact(
-            contact,
-            profileID: profileID,
-            authenticatedUserID: userID
+    func savePartnerCallPreferences(_ settings: AppSettings, contact: PartnerContact?, userID: UUID) async throws {
+        let operation = makeUpsert(
+            profileID: settings.profileID,
+            entityType: .settings,
+            entityID: settings.profileID,
+            revision: settings.revision,
+            at: settings.updatedAt
         )
-    }
-
-    func deletePartnerContact(profileID: UUID, userID: UUID) async throws {
-        try await databaseInstance().deletePartnerContact(
-            profileID: profileID,
-            authenticatedUserID: userID
+        try await databaseInstance().savePartnerCallPreferences(
+            settings,
+            contact: contact,
+            userID: userID,
+            operation: operation
         )
+        launchBackgroundSync(profileID: settings.profileID, userID: userID)
     }
 
     func deleteCheckIn(_ value: SubmittedCheckIn, userID: UUID) async throws {
@@ -457,12 +507,6 @@ actor IntegratedPhase1Store {
         )
     }
 
-    private func weekdaysMask(for plan: WakeAlarmPlan) -> Int {
-        plan.weekdays.reduce(into: 0) { mask, weekday in
-            mask |= 1 << (weekday - 1)
-        }
-    }
-
     private func makeUpsert(
         profileID: UUID,
         entityType: SyncEntityType,
@@ -489,11 +533,28 @@ actor IntegratedPhase1Store {
     }
 
     private func launchBackgroundSync(profileID: UUID, userID: UUID) {
-        guard pendingSyncTask == nil else { return }
-        pendingSyncTask = Task { [weak self] in
-            await self?.synchronizePending(profileID: profileID, userID: userID)
-            await self?.clearPendingSyncTask()
+        if pendingSyncTask != nil {
+            needsAdditionalSyncPass = true
+            return
         }
+        pendingSyncTask = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                await self.clearAdditionalSyncPassFlag()
+                await self.synchronizePending(profileID: profileID, userID: userID)
+            } while await self.consumeAdditionalSyncPassFlag()
+            await self.clearPendingSyncTask()
+        }
+    }
+
+    private func clearAdditionalSyncPassFlag() {
+        needsAdditionalSyncPass = false
+    }
+
+    private func consumeAdditionalSyncPassFlag() -> Bool {
+        let value = needsAdditionalSyncPass
+        needsAdditionalSyncPass = false
+        return value
     }
 
     private func clearPendingSyncTask() {

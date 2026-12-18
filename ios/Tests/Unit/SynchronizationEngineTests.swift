@@ -1,117 +1,8 @@
 import Foundation
+import GRDB
 @testable import SleepParalysisCompanion
+import Supabase
 import XCTest
-
-struct FixedPayloadProvider: OutboundPayloadProviding {
-    let ownerUserID: UUID
-
-    func payload(
-        for operation: SynchronizationOperation,
-        authenticatedUserID: UUID
-    ) async throws -> RemoteMutationPayload {
-        guard ownerUserID == authenticatedUserID else {
-            throw AuthenticationError.wrongAccount
-        }
-        return .checkIn(
-            RemoteCheckInDTO(
-                id: operation.entityID,
-                ownerUserID: ownerUserID,
-                reportedForLocalDate: "2026-07-27",
-                reportedTimezoneID: "UTC",
-                occurrence: "no",
-                perceivedIntensity: nil,
-                presentState: nil,
-                note: nil,
-                createdAt: Phase1BFixture.now,
-                updatedAt: Phase1BFixture.now,
-                revision: operation.localRevision,
-                deletedAt: nil
-            )
-        )
-    }
-}
-
-actor ScriptedRemoteMutationGateway: RemoteMutationGateway {
-    enum Behavior {
-        case acknowledge
-        case stale
-        case failure(RemoteMutationError)
-        case suspend
-    }
-
-    private let behavior: Behavior
-    private(set) var callCount = 0
-
-    init(_ behavior: Behavior) {
-        self.behavior = behavior
-    }
-
-    func apply(_ request: RemoteMutationRequest) async throws -> RemoteMutationAcknowledgment {
-        callCount += 1
-        switch behavior {
-        case .acknowledge:
-            return RemoteMutationAcknowledgment(
-                idempotencyKey: request.operation.idempotencyKey,
-                entityID: request.operation.entityID,
-                acceptedRevision: request.operation.localRevision,
-                serverMutationID: Phase1BFixture.uuid("77777777-7777-4777-8777-777777777777"),
-                acknowledgedAt: nil,
-                purgeAfter: nil
-            )
-        case .stale:
-            return RemoteMutationAcknowledgment(
-                idempotencyKey: request.operation.idempotencyKey,
-                entityID: request.operation.entityID,
-                acceptedRevision: request.operation.localRevision + 1,
-                serverMutationID: Phase1BFixture.uuid("77777777-7777-4777-8777-777777777777"),
-                acknowledgedAt: nil,
-                purgeAfter: nil
-            )
-        case let .failure(error):
-            throw error
-        case .suspend:
-            try await Task.sleep(for: .seconds(60))
-            throw RemoteMutationError.network
-        }
-    }
-}
-
-actor TombstoneContractRPCExecutor: RemoteMutationRPCExecuting {
-    private(set) var callCount = 0
-    private(set) var receiptCount = 0
-    private(set) var remoteTombstoneCount = 0
-    private(set) var lastParameters: RemoteMutationRPCParameters?
-    private var acceptedIdempotencyKeys: Set<UUID> = []
-
-    func execute(_ parameters: RemoteMutationRPCParameters) async throws -> RemoteMutationRPCResult {
-        callCount += 1
-        guard parameters.entityType == "tombstone",
-              parameters.operation == SyncOperationKind.delete.rawValue,
-              parameters.baseRevision == 1,
-              parameters.entityRevision == 2,
-              case let .tombstone(payload) = parameters.payload,
-              payload.id == parameters.entityID,
-              payload.ownerUserID == Phase1BFixture.userID,
-              payload.entityType == "checkin",
-              payload.entityID == Phase1BFixture.entityID,
-              payload.deletedRevision == parameters.entityRevision
-        else {
-            throw RemoteMutationError.validation
-        }
-
-        lastParameters = parameters
-        if acceptedIdempotencyKeys.insert(parameters.idempotencyKey).inserted {
-            receiptCount += 1
-            remoteTombstoneCount += 1
-        }
-        return RemoteMutationRPCResult(
-            serverMutationID: parameters.receiptID,
-            acceptedRevision: parameters.entityRevision,
-            acknowledgedAt: Phase1BFixture.now.addingTimeInterval(120),
-            purgeAfter: Phase1BFixture.now.addingTimeInterval(31 * 86400)
-        )
-    }
-}
 
 final class SynchronizationEngineTests: XCTestCase {
     func testOfflineGuestHasNoOutboundWork() async throws {
@@ -419,13 +310,13 @@ final class SynchronizationEngineTests: XCTestCase {
         )
     }
 
-    private func seededDatabase() async throws -> LocalDatabase {
+    func seededDatabase() async throws -> LocalDatabase {
         let database = try LocalDatabase(path: temporaryDatabasePath())
         try await database.createProfile(Phase1BFixture.profile(), settings: Phase1BFixture.settings())
         return database
     }
 
-    private func linkedDatabase() async throws -> LocalDatabase {
+    func linkedDatabase() async throws -> LocalDatabase {
         let database = try LocalDatabase(path: temporaryDatabasePath())
         var profile = Phase1BFixture.profile()
         profile.ownership = .accountLinked
@@ -439,5 +330,118 @@ final class SynchronizationEngineTests: XCTestCase {
         let database = try await seededDatabase()
         try await database.enqueue(Phase1BFixture.operation())
         return database
+    }
+}
+
+struct FixedPayloadProvider: OutboundPayloadProviding {
+    let ownerUserID: UUID
+
+    func payload(
+        for operation: SynchronizationOperation,
+        authenticatedUserID: UUID
+    ) async throws -> RemoteMutationPayload {
+        guard ownerUserID == authenticatedUserID else {
+            throw AuthenticationError.wrongAccount
+        }
+        return .checkIn(
+            RemoteCheckInDTO(
+                id: operation.entityID,
+                ownerUserID: ownerUserID,
+                reportedForLocalDate: "2026-07-27",
+                reportedTimezoneID: "UTC",
+                occurrence: "no",
+                perceivedIntensity: nil,
+                presentState: nil,
+                note: nil,
+                createdAt: Phase1BFixture.now,
+                updatedAt: Phase1BFixture.now,
+                revision: operation.localRevision,
+                deletedAt: nil
+            )
+        )
+    }
+}
+
+actor ScriptedRemoteMutationGateway {
+    enum Behavior {
+        case acknowledge
+        case stale
+        case failure(RemoteMutationError)
+        case suspend
+    }
+
+    private let behavior: Behavior
+    private(set) var callCount = 0
+
+    init(_ behavior: Behavior) {
+        self.behavior = behavior
+    }
+}
+
+extension ScriptedRemoteMutationGateway: RemoteMutationGateway {
+    func apply(_ request: RemoteMutationRequest) async throws -> RemoteMutationAcknowledgment {
+        callCount += 1
+        switch behavior {
+        case .acknowledge:
+            return RemoteMutationAcknowledgment(
+                idempotencyKey: request.operation.idempotencyKey,
+                entityID: request.operation.entityID,
+                acceptedRevision: request.operation.localRevision,
+                serverMutationID: Phase1BFixture.uuid("77777777-7777-4777-8777-777777777777"),
+                acknowledgedAt: nil,
+                purgeAfter: nil
+            )
+        case .stale:
+            return RemoteMutationAcknowledgment(
+                idempotencyKey: request.operation.idempotencyKey,
+                entityID: request.operation.entityID,
+                acceptedRevision: request.operation.localRevision + 1,
+                serverMutationID: Phase1BFixture.uuid("77777777-7777-4777-8777-777777777777"),
+                acknowledgedAt: nil,
+                purgeAfter: nil
+            )
+        case let .failure(error):
+            throw error
+        case .suspend:
+            try await Task.sleep(for: .seconds(60))
+            throw RemoteMutationError.network
+        }
+    }
+}
+
+private actor TombstoneContractRPCExecutor: RemoteMutationRPCExecuting {
+    private(set) var callCount = 0
+    private(set) var receiptCount = 0
+    private(set) var remoteTombstoneCount = 0
+    private(set) var lastParameters: RemoteMutationRPCParameters?
+    private var acceptedIdempotencyKeys: Set<UUID> = []
+
+    func execute(_ parameters: RemoteMutationRPCParameters) async throws -> RemoteMutationRPCResult {
+        callCount += 1
+        guard parameters.entityType == "tombstone",
+              parameters.operation == SyncOperationKind.delete.rawValue,
+              parameters.baseRevision == 1,
+              parameters.entityRevision == 2,
+              case let .tombstone(payload) = parameters.payload,
+              payload.id == parameters.entityID,
+              payload.ownerUserID == Phase1BFixture.userID,
+              payload.entityType == "checkin",
+              payload.entityID == Phase1BFixture.entityID,
+              payload.deletedRevision == parameters.entityRevision
+        else {
+            throw RemoteMutationError.validation
+        }
+
+        lastParameters = parameters
+        if acceptedIdempotencyKeys.insert(parameters.idempotencyKey).inserted {
+            receiptCount += 1
+            remoteTombstoneCount += 1
+        }
+        return RemoteMutationRPCResult(
+            serverMutationID: parameters.receiptID,
+            acceptedRevision: parameters.entityRevision,
+            acknowledgedAt: Phase1BFixture.now.addingTimeInterval(120),
+            purgeAfter: Phase1BFixture.now.addingTimeInterval(31 * 86400)
+        )
     }
 }
