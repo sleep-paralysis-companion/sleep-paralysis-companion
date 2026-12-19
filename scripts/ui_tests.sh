@@ -11,6 +11,7 @@ xcodebuild \
   -configuration Development \
   -destination "$SIMULATOR_DESTINATION" \
   -derivedDataPath "$REPOSITORY_ROOT/ios/.generated/DerivedData" \
+  -parallel-testing-enabled NO \
   -resultBundlePath "$REPOSITORY_ROOT/ios/TestResults/UI.xcresult" \
   GCC_TREAT_WARNINGS_AS_ERRORS=YES \
   test \

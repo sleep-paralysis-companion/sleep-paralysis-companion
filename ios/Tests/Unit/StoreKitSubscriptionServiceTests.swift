@@ -17,10 +17,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
                 products = await (try? service.loadProducts()) ?? []
             }
         }
-        try XCTSkipIf(
-            products.isEmpty,
-            "SKTestSession returned no products under headless xcodebuild on this simulator runtime."
-        )
+        XCTAssertFalse(products.isEmpty, "The StoreKit test catalog did not load.")
     }
 
     private func requireSession() async throws -> SKTestSession {

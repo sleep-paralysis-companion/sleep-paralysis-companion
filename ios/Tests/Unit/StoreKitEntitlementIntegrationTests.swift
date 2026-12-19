@@ -4,6 +4,15 @@ import StoreKitTest
 import XCTest
 
 final class StoreKitEntitlementIntegrationTests: XCTestCase {
+    func testPrepareStoreKitCatalog() async throws {
+        let session = try storeKitSession()
+        defer { session.clearTransactions() }
+
+        let lifetime = SubscriptionProductTier.lifetime.productID
+        _ = try await session.buyProduct(identifier: lifetime)
+        XCTAssertEqual(session.allTransactions().map(\.productIdentifier), [lifetime])
+    }
+
     func testVerifiedStoreKitGraceRetainsAccess() async throws {
         let session = try storeKitSession()
         defer {
