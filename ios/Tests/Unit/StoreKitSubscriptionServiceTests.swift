@@ -561,6 +561,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         let subscription = try XCTUnwrap(annual.subscription)
         let transaction = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
         try session.disableAutoRenewForTransaction(identifier: UInt(transaction.id))
+        try await AppStore.sync()
 
         // StoreKitTest can acknowledge the mutation before StoreKit publishes the new signed status.
         var observedCancellation = false

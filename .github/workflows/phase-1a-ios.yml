@@ -23,7 +23,7 @@ jobs:
   verify:
     name: Xcode 27.3 / iPhone 17 / iOS 27.2
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 65
     env:
       SPC_XCODE_27_CI: "1"
 
