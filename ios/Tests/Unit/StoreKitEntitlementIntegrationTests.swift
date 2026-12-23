@@ -19,7 +19,9 @@ final class StoreKitEntitlementIntegrationTests: XCTestCase {
             session.resetToDefaultState()
             session.clearTransactions()
         }
-        session.timeRate = .oneRenewalEveryTenSeconds
+        // A slower renewal rate keeps the simulated grace window open
+        // long enough for hosted storekitd to publish the transaction.
+        session.timeRate = .oneRenewalEveryMinute
         session.billingGracePeriodIsEnabled = true
         session.shouldEnterBillingRetryOnRenewal = true
         let service = StoreKitSubscriptionService(autoStartListener: false)
@@ -62,7 +64,7 @@ final class StoreKitEntitlementIntegrationTests: XCTestCase {
         matching predicate: (SubscriptionEntitlementStatus) -> Bool
     ) async throws -> SubscriptionEntitlementStatus {
         var status = await service.refreshEntitlements()
-        for _ in 0 ..< 160 where !predicate(status) {
+        for _ in 0 ..< 800 where !predicate(status) {
             try await Task.sleep(for: .milliseconds(150))
             status = await service.refreshEntitlements()
         }
