@@ -62,7 +62,7 @@ final class StoreKitEntitlementIntegrationTests: XCTestCase {
         matching predicate: (SubscriptionEntitlementStatus) -> Bool
     ) async throws -> SubscriptionEntitlementStatus {
         var status = await service.refreshEntitlements()
-        for _ in 0 ..< 80 where !predicate(status) {
+        for _ in 0 ..< 160 where !predicate(status) {
             try await Task.sleep(for: .milliseconds(150))
             status = await service.refreshEntitlements()
         }

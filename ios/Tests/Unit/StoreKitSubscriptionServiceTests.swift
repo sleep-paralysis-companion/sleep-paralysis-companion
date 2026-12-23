@@ -599,8 +599,16 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         try session.expireSubscription(productIdentifier: SubscriptionProductTier.monthly.productID)
         _ = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
 
+        try await AppStore.sync()
+
+        // StoreKitTest can acknowledge purchases before StoreKit publishes the new
+        // signed statuses on hosted runners; poll until the annual tier is visible.
         let freshService = StoreKitSubscriptionService(autoStartListener: false)
-        let refreshedStatus = await freshService.refreshEntitlements()
+        var refreshedStatus = await freshService.refreshEntitlements()
+        for _ in 0 ..< 80 where refreshedStatus.activeTier != .annual {
+            try await Task.sleep(for: .milliseconds(150))
+            refreshedStatus = await freshService.refreshEntitlements()
+        }
 
         XCTAssertTrue(refreshedStatus.isActive)
         XCTAssertEqual(refreshedStatus.activeTier, .annual)
