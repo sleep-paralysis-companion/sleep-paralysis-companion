@@ -20,11 +20,11 @@ final class StoreKitEntitlementIntegrationTests: XCTestCase {
             session.clearTransactions()
         }
         session.timeRate = .oneRenewalEveryTenSeconds
-        let monthly = SubscriptionProductTier.monthly.productID
-        _ = try await session.buyProduct(identifier: monthly)
         session.billingGracePeriodIsEnabled = true
         session.shouldEnterBillingRetryOnRenewal = true
         let service = StoreKitSubscriptionService(autoStartListener: false)
+        let purchase = try await service.purchase(tier: .monthly)
+        XCTAssertTrue(purchase.isSuccess)
 
         let grace = try await waitForEntitlement(from: service) { $0.recurring?.period == .grace }
         XCTAssertEqual(grace.premiumAccess, .active)
