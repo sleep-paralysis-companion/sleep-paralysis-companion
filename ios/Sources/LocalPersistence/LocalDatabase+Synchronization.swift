@@ -2,6 +2,99 @@ import Foundation
 import GRDB
 
 extension LocalDatabase {
+    /// Pre-v12 attempts have no replayable request. Only bootstrap an unacknowledged
+    /// settings entity. A new key and remote base zero allow insertion only if absent.
+    func prepareLegacySettingsRecovery(profileID: UUID, owner: UUID) throws {
+        guard let ownership = try acquireSettingsWorkerLock() else { return }
+        defer { withExtendedLifetime(ownership) {} }
+        let key = profileID.uuidString
+        try write { db in
+            guard try String.fetchOne(
+                db,
+                sql: "SELECT accountUserID FROM local_profiles WHERE id = ?",
+                arguments: [key]
+            ) == owner.uuidString else { throw AuthenticationError.wrongAccount }
+            guard try Int.fetchOne(
+                db,
+                sql: """
+                SELECT 1 FROM entity_revisions WHERE profileID = ? AND entityType = 'settings'
+                  AND entityID = ? AND acknowledgedRemoteRevision IS NOT NULL
+                """,
+                arguments: [key, key]
+            ) == nil,
+                let settings = try AppSettingsRecord.fetchOne(db, key: key),
+                settings.revision < Int64.max else { return }
+
+            let history = try SynchronizationOperationRecord.fetchAll(
+                db,
+                sql: """
+                SELECT * FROM sync_operations
+                WHERE profileID = ? AND entityType = 'settings' AND entityID = ?
+                ORDER BY localRevision
+                """,
+                arguments: [key, key]
+            )
+            guard history.contains(where: { $0.state == "conflicted" }),
+                  history.allSatisfy({ row in
+                      guard row.operation == "upsert", row.localRevision <= settings.revision else { return false }
+                      switch row.state {
+                      case "conflicted":
+                          return row.attemptCount > 0 && row.lastErrorCategory == "conflict"
+                      case "pending", "deleted":
+                          return row.attemptCount == 0
+                      default:
+                          return false
+                      }
+                  }),
+                  try Int.fetchOne(
+                      db,
+                      sql: """
+                      SELECT 1 FROM settings_outbound_requests r JOIN sync_operations s ON s.id = r.operationID
+                      WHERE s.profileID = ? LIMIT 1
+                      """,
+                      arguments: [key]
+                  ) == nil else { return }
+
+            // As with enqueueLatestUpsert, 'deleted' means superseded in the queue.
+            // Keep the original rows, keys and errors. Never delete the settings.
+            let now = Date()
+            try db.execute(
+                sql: """
+                UPDATE sync_operations SET state = 'deleted', updatedAt = ?
+                WHERE profileID = ? AND entityType = 'settings' AND entityID = ?
+                  AND (state = 'conflicted' OR (state = 'pending' AND localRevision < ?))
+                """,
+                arguments: [now.timeIntervalSince1970, key, key, settings.revision]
+            )
+            if history.last?.state == "pending", history.last?.localRevision == settings.revision {
+                return
+            }
+            // Reserve a local queue revision without rewriting any preference values.
+            try db.execute(
+                sql: "UPDATE app_settings SET revision = revision + 1 WHERE profileID = ? AND revision = ?",
+                arguments: [key, settings.revision]
+            )
+            guard db.changesCount == 1 else { throw LocalDatabaseError.writeFailed }
+            let replacement = SynchronizationOperation(
+                id: UUID(),
+                profileID: profileID,
+                entityType: .settings,
+                entityID: profileID,
+                operation: .upsert,
+                idempotencyKey: UUID(),
+                baseRevision: settings.revision,
+                localRevision: settings.revision + 1,
+                state: .pending,
+                attemptCount: 0,
+                nextAttemptAt: nil,
+                lastErrorCategory: nil,
+                createdAt: now,
+                updatedAt: now
+            )
+            try enqueueLatestUpsert(replacement, in: db)
+        }
+    }
+
     /// Call only while holding the per-store worker lock. v12 conflicts pre-v12
     /// attempted rows during migration, so a remaining syncing v12 row without a
     /// snapshot could not have been dispatched by the v12 delivery path.
@@ -119,23 +212,28 @@ extension LocalDatabase {
                     operation.entityID.uuidString,
                 ]
             )
-            let activeCount = try Int.fetchOne(
+            // A conflicted or superseded upsert still owns its revision. In particular,
+            // v12 preserves interrupted settings writes as conflicts during upgrade.
+            // Never seed revision one again over existing upsert history.
+            let hasPriorWork = try Bool.fetchOne(
                 database,
                 sql: """
-                SELECT count(*)
-                FROM sync_operations
-                WHERE profileID = ?
-                  AND entityType = ?
-                  AND entityID = ?
-                  AND state IN ('pending', 'syncing', 'failedRecoverable', 'authRequired')
+                SELECT EXISTS (
+                    SELECT 1 FROM sync_operations
+                    WHERE profileID = ?
+                      AND entityType = ?
+                      AND entityID = ?
+                      AND (operation = 'upsert'
+                           OR state IN ('pending', 'syncing', 'failedRecoverable', 'authRequired'))
+                )
                 """,
                 arguments: [
                     operation.profileID.uuidString,
                     operation.entityType.rawValue,
                     operation.entityID.uuidString,
                 ]
-            ) ?? 0
-            guard (acknowledged ?? 0) < operation.localRevision, activeCount == 0 else {
+            ) == true
+            guard (acknowledged ?? 0) < operation.localRevision, !hasPriorWork else {
                 return
             }
             try SynchronizationOperationRecord(operation).insert(database)

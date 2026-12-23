@@ -55,6 +55,11 @@ actor IntegratedPhase1Store {
             now: Date()
         )
         try await enqueueInitialRemoteState(database: database, profile: profile)
+        if remote != nil {
+            // Recovery is transactional and optional. A busy worker or a failed write
+            // leaves the original queue intact for the next launch.
+            try? await database.prepareLegacySettingsRecovery(profileID: profile.id, owner: session.userID)
+        }
         let snapshot = try await snapshot(profile: profile, userID: session.userID)
         launchBackgroundSync(profileID: profile.id, userID: session.userID)
         return snapshot
