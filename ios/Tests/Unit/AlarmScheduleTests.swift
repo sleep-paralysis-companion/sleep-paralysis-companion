@@ -303,6 +303,181 @@ final class AlarmScheduleTests: XCTestCase {
         XCTAssertEqual(uiModelDefault.snoozeMinutes, 10)
     }
 
+    @MainActor
+    func testMultipleNewSleepDraftsPersistDistinctSQLiteRowsAndSurviveEditDeleteAndLimit() async throws {
+        // 1. Each new draft must issue a fresh UUID
+        let firstDraft = ScheduleUIModel.newSleep
+        let secondDraft = ScheduleUIModel.newSleep
+        XCTAssertNotEqual(firstDraft.id, secondDraft.id, "Each new sleep draft must receive a fresh UUID")
+
+        let namespace = "b2-2-\(UUID().uuidString)"
+        let location = LocalStoreLocation(namespace: namespace)
+        defer {
+            if let dbURL = try? location.databaseURL() {
+                try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
+            }
+        }
+
+        let userID = UUID()
+        let session = AuthenticationSessionMaterial(
+            userID: userID,
+            provider: .apple,
+            accessToken: "access-token",
+            refreshToken: "refresh-token",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let auth = ScriptedOAuthSessionService(
+            result: .success(session),
+            restoreResult: .fresh(session)
+        )
+        let model = makeTestAppModel(authService: auth, store: makeTestPhase1Store(namespace: namespace))
+        model.activate()
+        try await waitUntil { model.profileID != nil && model.launchDestination != .loading }
+        model.setLaunchDestinationForTesting(.home)
+        let profileID = try XCTUnwrap(model.profileID)
+
+        // 2. Add Alpha, Beta, Gamma in one uninterrupted process
+        var alpha = ScheduleUIModel.newSleep
+        alpha.name = "Alpha"
+        alpha.bedtimeHour = 21
+        alpha.bedtimeMinute = 30
+        alpha.wakeHour = 5
+        alpha.wakeMinute = 30
+        alpha.isEnabled = true
+        XCTAssertTrue(model.saveScheduleUI(alpha))
+
+        var beta = ScheduleUIModel.newSleep
+        beta.name = "Beta"
+        beta.bedtimeHour = 22
+        beta.bedtimeMinute = 30
+        beta.wakeHour = 6
+        beta.wakeMinute = 30
+        beta.isEnabled = true
+        XCTAssertTrue(model.saveScheduleUI(beta))
+
+        var gamma = ScheduleUIModel.newSleep
+        gamma.name = "Gamma"
+        gamma.bedtimeHour = 23
+        gamma.bedtimeMinute = 30
+        gamma.wakeHour = 7
+        gamma.wakeMinute = 30
+        gamma.isEnabled = true
+        XCTAssertTrue(model.saveScheduleUI(gamma))
+
+        let db = try LocalDatabase(path: location.databaseURL().path)
+        try await waitUntil {
+            await (try? db.alarmSchedules(profileID: profileID).count) == 3
+        }
+
+        let rowsBeforeEdit = try await db.alarmSchedules(profileID: profileID)
+        XCTAssertEqual(Set(rowsBeforeEdit.map(\.id)).count, 3)
+        XCTAssertEqual(Set(rowsBeforeEdit.map(\.name)), ["Alpha", "Beta", "Gamma"])
+
+        // Verify schedule-specific reconciliation IDs are distinct per schedule
+        let alphaRow = try XCTUnwrap(rowsBeforeEdit.first { $0.name == "Alpha" })
+        let betaRow = try XCTUnwrap(rowsBeforeEdit.first { $0.name == "Beta" })
+        let gammaRow = try XCTUnwrap(rowsBeforeEdit.first { $0.name == "Gamma" })
+        let alphaWakeScheduleIDs = Set(WakeAlarmPlanner.plans(for: alphaRow).compactMap(\.scheduleID))
+        let betaWakeScheduleIDs = Set(WakeAlarmPlanner.plans(for: betaRow).compactMap(\.scheduleID))
+        let gammaWakeScheduleIDs = Set(WakeAlarmPlanner.plans(for: gammaRow).compactMap(\.scheduleID))
+        XCTAssertEqual(alphaWakeScheduleIDs, [alphaRow.id])
+        XCTAssertEqual(betaWakeScheduleIDs, [betaRow.id])
+        XCTAssertEqual(gammaWakeScheduleIDs, [gammaRow.id])
+        let alphaReminderIDs = Set(SleepReminderPlanner.plans(for: alphaRow).map(\.identifier))
+        let betaReminderIDs = Set(SleepReminderPlanner.plans(for: betaRow).map(\.identifier))
+        XCTAssertFalse(alphaReminderIDs.isEmpty)
+        XCTAssertTrue(alphaReminderIDs.isDisjoint(with: betaReminderIDs))
+
+        // 3. Edit only Beta; Alpha and Gamma remain intact with original IDs
+        let betaDomain = try XCTUnwrap(model.alarmSchedules.first { $0.name == "Beta" })
+        var editedBeta = ScheduleUIModel(betaDomain)
+        editedBeta.wakeHour = 6
+        editedBeta.wakeMinute = 45
+        XCTAssertTrue(model.saveScheduleUI(editedBeta))
+
+        try await waitUntil {
+            await (try? db.alarmSchedules(profileID: profileID).first { $0.id == editedBeta.id }?.wakeMinute) == 45
+        }
+        let rowsAfterEdit = try await db.alarmSchedules(profileID: profileID)
+        XCTAssertEqual(rowsAfterEdit.count, 3)
+        XCTAssertEqual(rowsAfterEdit.first { $0.name == "Alpha" }?.id, alpha.id)
+        XCTAssertEqual(rowsAfterEdit.first { $0.name == "Gamma" }?.id, gamma.id)
+
+        // 4. Collision rejection preserves all 3 rows
+        var colliding = ScheduleUIModel.newSleep
+        colliding.name = "Colliding"
+        colliding.bedtimeHour = 21
+        colliding.bedtimeMinute = 30
+        colliding.wakeHour = 5
+        colliding.wakeMinute = 30
+        colliding.isEnabled = true
+        XCTAssertFalse(model.saveScheduleUI(colliding))
+        XCTAssertEqual(model.alarmSchedules.count, 3)
+
+        // 5. Disabled draft at same time is allowed
+        var disabledDraft = ScheduleUIModel.newSleep
+        disabledDraft.name = "Disabled Same Time"
+        disabledDraft.bedtimeHour = 21
+        disabledDraft.bedtimeMinute = 30
+        disabledDraft.wakeHour = 5
+        disabledDraft.wakeMinute = 30
+        disabledDraft.isEnabled = false
+        XCTAssertTrue(model.saveScheduleUI(disabledDraft))
+
+        // 6. Relaunch preserves all 4 schedules
+        let relaunched = makeTestAppModel(authService: auth, store: makeTestPhase1Store(namespace: namespace))
+        relaunched.activate()
+        try await waitUntil { relaunched.profileID != nil && relaunched.alarmSchedules.count == 4 }
+        XCTAssertEqual(Set(relaunched.alarmSchedules.map(\.name)), ["Alpha", "Beta", "Gamma", "Disabled Same Time"])
+
+        // 7. Delete Beta, fill up to 8-item cap, verify 9th is rejected, delete one and re-add
+        relaunched.deleteScheduleUI(editedBeta)
+        try await waitUntil { relaunched.alarmSchedules.count == 3 }
+
+        for index in 4 ... 8 {
+            var extra = ScheduleUIModel.newSleep
+            extra.name = "Extra \(index)"
+            extra.kind = .wakeOnly
+            extra.repeatWeekdaysMask = 0
+            extra.bedtimeReminderLeadMinutes = nil
+            extra.gentleWakeLeadMinutes = nil
+            extra.oneTimeDate = Calendar.current.startOfDay(for: Date())
+            extra.wakeHour = 9 + (index - 4)
+            extra.wakeMinute = 0
+            extra.isEnabled = false
+            XCTAssertTrue(relaunched.saveScheduleUI(extra))
+        }
+        XCTAssertEqual(relaunched.alarmSchedules.count, AlarmSchedule.maximumCount)
+
+        var ninth = ScheduleUIModel.newSleep
+        ninth.name = "Ninth"
+        ninth.isEnabled = false
+        XCTAssertFalse(relaunched.saveScheduleUI(ninth))
+        XCTAssertEqual(relaunched.alarmSchedules.count, AlarmSchedule.maximumCount)
+
+        let toRemoveDomain = try XCTUnwrap(relaunched.alarmSchedules.last)
+        let toRemove = ScheduleUIModel(toRemoveDomain)
+        relaunched.deleteScheduleUI(toRemove)
+        try await waitUntil { relaunched.alarmSchedules.count == AlarmSchedule.maximumCount - 1 }
+        XCTAssertTrue(relaunched.saveScheduleUI(ninth))
+        XCTAssertEqual(relaunched.alarmSchedules.count, AlarmSchedule.maximumCount)
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeoutNanoseconds: UInt64 = 2_000_000_000,
+        condition: @escaping @MainActor () async -> Bool
+    ) async throws {
+        let start = DispatchTime.now().uptimeNanoseconds
+        while await !condition() {
+            if DispatchTime.now().uptimeNanoseconds - start > timeoutNanoseconds {
+                XCTFail("Timed out waiting for condition")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
     private func recurringWake(name: String, hour: Int, minute: Int) -> AlarmSchedule {
         AlarmSchedule(
             name: name,

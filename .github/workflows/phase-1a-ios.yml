@@ -21,9 +21,11 @@ concurrency:
 
 jobs:
   verify:
-    name: Xcode 26.6 / iPhone 17 / iOS 26.5
-    runs-on: macos-26
-    timeout-minutes: 45
+    name: Xcode 27.3 / iPhone 17 / iOS 27.2
+    runs-on: xcode-27
+    timeout-minutes: 110
+    env:
+      SPC_XCODE_27_CI: "1"
 
     steps:
       - name: Check out repository

@@ -62,11 +62,12 @@ struct AppCard<Content: View>: View {
 
 struct AppFeedbackBanner: View {
     let message: String
+    var isSuccess = false
 
     var body: some View {
         HStack(alignment: .top, spacing: AppSpacing.compact) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .foregroundStyle(AppColorRole.error)
+            Image(systemName: isSuccess ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .foregroundStyle(isSuccess ? Color.green : AppColorRole.error)
                 .accessibilityHidden(true)
             Text(message)
                 .font(AppTypographyRole.body)
@@ -77,10 +78,33 @@ struct AppFeedbackBanner: View {
         .background(AppColorRole.surface)
         .clipShape(RoundedRectangle(cornerRadius: AppShape.controlRadius))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(Text("feedback.accessibility.label"))
+        .accessibilityLabel(isSuccess ? Text("Success") : Text("feedback.accessibility.label"))
         .accessibilityValue(message)
         .accessibilityAddTraits(.updatesFrequently)
         .accessibilityIdentifier("feedback.banner")
+    }
+}
+
+struct AppDismissibleFeedbackBanner: View {
+    let message: String
+    var isSuccess = false
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: AppSpacing.compact) {
+            AppFeedbackBanner(message: message, isSuccess: isSuccess)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss message")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
     }
 }
 
@@ -154,5 +178,119 @@ struct AppFeatureCard: View {
             }
         }
         .accessibilityElement(children: .contain)
+    }
+}
+
+struct AlarmEnabledToggle: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isEnabled: Bool
+    let accessibilityIdentifier: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: isEnabled ? "bell.fill" : "bell.slash.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(foregroundColor)
+                    .accessibilityHidden(true)
+
+                Text(isEnabled ? "Alarm On" : "Alarm Off")
+                    .font(AppFont.interSemiBold(size: 16, relativeTo: .headline))
+                    .foregroundStyle(foregroundColor)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                switchTrack
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(minHeight: 50)
+            .background {
+                Capsule(style: .continuous)
+                    .fill(containerBackground)
+            }
+            .overlay {
+                Capsule(style: .continuous)
+                    .stroke(borderColor, lineWidth: 1.25)
+            }
+            .shadow(
+                color: isEnabled
+                    ? Color(red: 0.49, green: 0.28, blue: 0.96).opacity(0.38)
+                    : Color.black.opacity(0.22),
+                radius: isEnabled ? 10 : 4,
+                y: 2
+            )
+            .contentShape(Capsule(style: .continuous))
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82),
+                value: isEnabled
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(accessibilityIdentifier)
+        .accessibilityLabel("Tonight's alarm")
+        .accessibilityValue(isEnabled ? "On" : "Off")
+        .accessibilityHint("Toggles tonight's alarm on or off")
+    }
+
+    private var switchTrack: some View {
+        ZStack(alignment: isEnabled ? .trailing : .leading) {
+            Capsule(style: .continuous)
+                .fill(
+                    isEnabled
+                        ? Color(red: 0.22, green: 0.10, blue: 0.48).opacity(0.55)
+                        : Color.white.opacity(0.16)
+                )
+                .frame(width: 36, height: 22)
+                .overlay {
+                    Capsule(style: .continuous)
+                        .stroke(
+                            isEnabled
+                                ? Color.white.opacity(0.32)
+                                : Color.white.opacity(0.28),
+                            lineWidth: 1
+                        )
+                }
+
+            Circle()
+                .fill(isEnabled ? Color.white : Color.white.opacity(0.88))
+                .frame(width: 16, height: 16)
+                .padding(.horizontal, 3)
+                .shadow(color: Color.black.opacity(0.25), radius: 2, y: 1)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var foregroundColor: Color {
+        isEnabled ? .white : Color.white.opacity(0.92)
+    }
+
+    private var containerBackground: LinearGradient {
+        if isEnabled {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.56, green: 0.34, blue: 0.98),
+                    Color(red: 0.44, green: 0.23, blue: 0.90),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        } else {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.16, green: 0.15, blue: 0.31),
+                    Color(red: 0.12, green: 0.12, blue: 0.24),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+
+    private var borderColor: Color {
+        isEnabled
+            ? Color(red: 0.80, green: 0.69, blue: 1.0).opacity(0.85)
+            : Color(red: 0.42, green: 0.40, blue: 0.64).opacity(0.85)
     }
 }

@@ -4,7 +4,7 @@ import CryptoKit
 import Foundation
 import SwiftUI
 
-private nonisolated struct WakeAlarmMetadata: AlarmMetadata {
+nonisolated struct WakeAlarmMetadata: AlarmMetadata {
     let contentVersion: Int
     let scheduleID: UUID?
     let role: WakeAlarmEventRole?
@@ -20,12 +20,64 @@ private nonisolated struct WakeAlarmMetadata: AlarmMetadata {
     }
 }
 
+protocol WakeAlarmScheduling: Sendable {
+    @MainActor func authorizationState() -> AlarmManager.AuthorizationState
+    @MainActor func requestAuthorization() async throws -> AlarmManager.AuthorizationState
+    @MainActor func alarmIDs() throws -> [UUID]
+    @MainActor func schedule(
+        id: UUID,
+        configuration: AlarmManager.AlarmConfiguration<WakeAlarmMetadata>
+    ) async throws -> UUID
+    @MainActor func cancel(id: UUID) throws
+}
+
+struct SystemWakeAlarmScheduler: WakeAlarmScheduling {
+    @MainActor
+    func authorizationState() -> AlarmManager.AuthorizationState {
+        AlarmManager.shared.authorizationState
+    }
+
+    @MainActor
+    func requestAuthorization() async throws -> AlarmManager.AuthorizationState {
+        try await AlarmManager.shared.requestAuthorization()
+    }
+
+    @MainActor
+    func alarmIDs() throws -> [UUID] {
+        try AlarmManager.shared.alarms.map(\.id)
+    }
+
+    @MainActor
+    func schedule(
+        id: UUID,
+        configuration: AlarmManager.AlarmConfiguration<WakeAlarmMetadata>
+    ) async throws -> UUID {
+        try await AlarmManager.shared.schedule(id: id, configuration: configuration).id
+    }
+
+    @MainActor
+    func cancel(id: UUID) throws {
+        try AlarmManager.shared.cancel(id: id)
+    }
+}
+
 private nonisolated enum WakeAlarmReconciliationError: Error {
     case verificationFailed
 }
 
 @MainActor
-private final class WakeAlarmServiceGate {
+final class WakeAlarmServiceGate {
+    private let scheduler: any WakeAlarmScheduling
+    private let soundResolver: (@Sendable (AlarmAudioSelection?) -> SystemAudioAssetResolution?)?
+
+    nonisolated init(
+        scheduler: any WakeAlarmScheduling = SystemWakeAlarmScheduler(),
+        soundResolver: (@Sendable (AlarmAudioSelection?) -> SystemAudioAssetResolution?)? = nil
+    ) {
+        self.scheduler = scheduler
+        self.soundResolver = soundResolver
+    }
+
     // Alarm reconciliation intentionally handles several independent failure states.
     // swiftlint:disable cyclomatic_complexity
     func reconcile(
@@ -90,9 +142,9 @@ private final class WakeAlarmServiceGate {
         }
 
         do {
-            let authorization = AlarmManager.shared.authorizationState
+            let authorization = scheduler.authorizationState()
             let requestedAuth = if authorization == .notDetermined {
-                try? await AlarmManager.shared.requestAuthorization()
+                try? await scheduler.requestAuthorization()
             } else {
                 nil as AlarmManager.AuthorizationState?
             }
@@ -109,40 +161,40 @@ private final class WakeAlarmServiceGate {
                 )
             }
 
-            let existing = try AlarmManager.shared.alarms
-            let ownedAlarms = existing.filter { alarm in
+            let existingIDs = try scheduler.alarmIDs()
+            let ownedAlarms = existingIDs.filter { alarmID in
                 [effectivePreference.id.uuidString, effectivePreference.systemAlarmID]
                     .compactMap(\.self)
-                    .contains(alarm.id.uuidString)
+                    .contains(alarmID.uuidString)
             }
             if !sound.usedFallback,
                effectivePreference.systemState == .scheduled,
                let systemAlarmID = effectivePreference.systemAlarmID,
                ownedAlarms.count == 1,
-               ownedAlarms.contains(where: { $0.id.uuidString == systemAlarmID })
+               ownedAlarms.contains(where: { $0.uuidString == systemAlarmID })
             {
                 return (effectivePreference, .scheduled)
             }
 
-            try cancelOwnedAlarms(for: effectivePreference, alarms: existing)
-            let alarm = try await AlarmManager.shared.schedule(
+            try cancelOwnedAlarms(for: effectivePreference, alarmIDs: existingIDs)
+            let alarmID = try await scheduler.schedule(
                 id: effectivePreference.id,
-                configuration: configuration(for: plan, soundName: sound.fileName)
+                configuration: WakeAlarmConfiguration.make(for: plan, soundName: sound.fileName)
             )
-            var verified = (try? AlarmManager.shared.alarms.contains {
-                $0.id.uuidString == alarm.id.uuidString
+            var verified = (try? scheduler.alarmIDs().contains {
+                $0.uuidString == alarmID.uuidString
             }) ?? false
             if !verified {
                 for delay in [50_000_000, 100_000_000, 150_000_000] {
                     try? await Task.sleep(nanoseconds: UInt64(delay))
-                    if (try? AlarmManager.shared.alarms.contains { $0.id.uuidString == alarm.id.uuidString }) == true {
+                    if (try? scheduler.alarmIDs().contains { $0.uuidString == alarmID.uuidString }) == true {
                         verified = true
                         break
                     }
                 }
             }
             guard verified else {
-                try? AlarmManager.shared.cancel(id: alarm.id)
+                try? scheduler.cancel(id: alarmID)
                 return (
                     updated(
                         effectivePreference,
@@ -159,7 +211,7 @@ private final class WakeAlarmServiceGate {
                     effectivePreference,
                     systemState: .scheduled,
                     result: .success,
-                    systemAlarmID: alarm.id.uuidString
+                    systemAlarmID: alarmID.uuidString
                 ),
                 sound.usedFallback ? .fallbackScheduled : .scheduled
             )
@@ -190,41 +242,50 @@ private final class WakeAlarmServiceGate {
         let plans = WakeAlarmPlanner.plans(for: schedule)
 
         guard !plans.isEmpty else {
-            do {
-                try cancelOwnedAlarms(for: schedule, state: state)
+            let cancelResult = cancelOwnedAlarmsTrackingRemaining(for: schedule, state: state)
+            if cancelResult.hadError {
                 return (
                     updated(
                         state,
                         scheduleID: schedule.id,
-                        alarmIDs: (gentleAlarmID: nil, finalAlarmID: nil),
-                        systemState: .notScheduled,
-                        result: .none
-                    ),
-                    .notRequested
-                )
-            } catch {
-                return (
-                    updated(
-                        state,
-                        scheduleID: schedule.id,
-                        alarmIDs: (gentleAlarmID: state.gentleAlarmID, finalAlarmID: state.finalAlarmID),
+                        alarmIDs: (
+                            gentleAlarmID: cancelResult.gentleAlarmID,
+                            finalAlarmID: cancelResult.finalAlarmID
+                        ),
                         systemState: .failed,
                         result: .failed
                     ),
                     .failed
                 )
             }
+            return (
+                updated(
+                    state,
+                    scheduleID: schedule.id,
+                    alarmIDs: (gentleAlarmID: nil, finalAlarmID: nil),
+                    systemState: .notScheduled,
+                    result: .none
+                ),
+                .notRequested
+            )
         }
 
-        guard let sound = resolveAlarmSound(for: schedule.wakeAudio) else {
-            do {
-                try cancelOwnedAlarms(for: schedule, state: state)
-            } catch {
+        let resolvedSound = if let soundResolver {
+            soundResolver(schedule.wakeAudio)
+        } else {
+            resolveAlarmSound(for: schedule.wakeAudio)
+        }
+        guard let sound = resolvedSound else {
+            let cancelResult = cancelOwnedAlarmsTrackingRemaining(for: schedule, state: state)
+            if cancelResult.hadError {
                 return (
                     updated(
                         state,
                         scheduleID: schedule.id,
-                        alarmIDs: (gentleAlarmID: state.gentleAlarmID, finalAlarmID: state.finalAlarmID),
+                        alarmIDs: (
+                            gentleAlarmID: cancelResult.gentleAlarmID,
+                            finalAlarmID: cancelResult.finalAlarmID
+                        ),
                         systemState: .failed,
                         result: .failed
                     ),
@@ -245,9 +306,9 @@ private final class WakeAlarmServiceGate {
         let soundName = sound.fileName
 
         do {
-            let authorization = AlarmManager.shared.authorizationState
+            let authorization = scheduler.authorizationState()
             let requestedAuth = if authorization == .notDetermined {
-                try? await AlarmManager.shared.requestAuthorization()
+                try? await scheduler.requestAuthorization()
             } else {
                 nil as AlarmManager.AuthorizationState?
             }
@@ -265,10 +326,10 @@ private final class WakeAlarmServiceGate {
                 )
             }
 
-            let existing = try AlarmManager.shared.alarms
+            let existingIDs = try scheduler.alarmIDs()
             let ownedIDs = ownedAlarmIDs(for: schedule, state: state)
-            let externalIDs = Set(existing.map(\.id.uuidString)).subtracting(ownedIDs)
-            try cancelOwnedAlarms(for: schedule, state: state, alarms: existing)
+            let externalIDs = Set(existingIDs.map(\.uuidString)).subtracting(ownedIDs)
+            try cancelOwnedAlarms(for: schedule, state: state, alarmIDs: existingIDs)
 
             var scheduledIDs: [String: String] = [:]
             do {
@@ -276,22 +337,22 @@ private final class WakeAlarmServiceGate {
                     let preferredID = persistedAlarmID(for: plan.role, state: state)
                         ?? deterministicAlarmID(scheduleID: schedule.id, role: plan.role)
                     let alarmID = externalIDs.contains(preferredID.uuidString) ? UUID() : preferredID
-                    let alarm = try await AlarmManager.shared.schedule(
+                    let scheduledID = try await scheduler.schedule(
                         id: alarmID,
-                        configuration: configuration(
+                        configuration: WakeAlarmConfiguration.make(
                             for: plan,
                             soundName: soundName,
                             scheduleID: schedule.id
                         )
                     )
-                    var verified = (try? AlarmManager.shared.alarms.contains {
-                        $0.id.uuidString == alarm.id.uuidString
+                    var verified = (try? scheduler.alarmIDs().contains {
+                        $0.uuidString == scheduledID.uuidString
                     }) ?? false
                     if !verified {
                         for delay in [50_000_000, 100_000_000, 150_000_000] {
                             try? await Task.sleep(nanoseconds: UInt64(delay))
-                            let found = (try? AlarmManager.shared.alarms.contains {
-                                $0.id.uuidString == alarm.id.uuidString
+                            let found = (try? scheduler.alarmIDs().contains {
+                                $0.uuidString == scheduledID.uuidString
                             }) == true
                             if found {
                                 verified = true
@@ -300,15 +361,15 @@ private final class WakeAlarmServiceGate {
                         }
                     }
                     guard verified else {
-                        try? AlarmManager.shared.cancel(id: alarm.id)
+                        try? scheduler.cancel(id: scheduledID)
                         throw WakeAlarmReconciliationError.verificationFailed
                     }
-                    scheduledIDs[plan.role.rawValue] = alarm.id.uuidString
+                    scheduledIDs[plan.role.rawValue] = scheduledID.uuidString
                 }
             } catch {
                 for alarmID in scheduledIDs.values {
                     if let id = UUID(uuidString: alarmID) {
-                        try? AlarmManager.shared.cancel(id: id)
+                        try? scheduler.cancel(id: id)
                     }
                 }
                 return (
@@ -356,24 +417,26 @@ private final class WakeAlarmServiceGate {
         state: AlarmScheduleSchedulingState
     ) async -> AlarmScheduleSchedulingState {
         let state = normalizedState(for: schedule, state: state)
-        do {
-            try cancelOwnedAlarms(for: schedule, state: state)
+        let cancelResult = cancelOwnedAlarmsTrackingRemaining(for: schedule, state: state)
+        if cancelResult.hadError {
             return updated(
                 state,
                 scheduleID: schedule.id,
-                alarmIDs: (gentleAlarmID: nil, finalAlarmID: nil),
-                systemState: .notScheduled,
-                result: .none
-            )
-        } catch {
-            return updated(
-                state,
-                scheduleID: schedule.id,
-                alarmIDs: (gentleAlarmID: state.gentleAlarmID, finalAlarmID: state.finalAlarmID),
+                alarmIDs: (
+                    gentleAlarmID: cancelResult.gentleAlarmID,
+                    finalAlarmID: cancelResult.finalAlarmID
+                ),
                 systemState: .failed,
                 result: .failed
             )
         }
+        return updated(
+            state,
+            scheduleID: schedule.id,
+            alarmIDs: (gentleAlarmID: nil, finalAlarmID: nil),
+            systemState: .notScheduled,
+            result: .none
+        )
     }
 
     // swiftlint:enable cyclomatic_complexity
@@ -421,16 +484,60 @@ private final class WakeAlarmServiceGate {
     private func cancelOwnedAlarms(
         for schedule: AlarmSchedule,
         state: AlarmScheduleSchedulingState,
-        alarms: [Alarm]? = nil
+        alarmIDs: [UUID]? = nil
     ) throws {
         let ownedIDs = ownedAlarmIDs(for: schedule, state: state)
-        let current = try alarms ?? AlarmManager.shared.alarms
-        for alarm in current where ownedIDs.contains(alarm.id.uuidString) {
-            try AlarmManager.shared.cancel(id: alarm.id)
+        let current = try alarmIDs ?? scheduler.alarmIDs()
+        for alarmID in current where ownedIDs.contains(alarmID.uuidString) {
+            try scheduler.cancel(id: alarmID)
         }
     }
 
-    private func deterministicAlarmID(
+    private struct AlarmCancellation {
+        let gentleAlarmID: String?
+        let finalAlarmID: String?
+        let hadError: Bool
+    }
+
+    private func cancelOwnedAlarmsTrackingRemaining(
+        for schedule: AlarmSchedule,
+        state: AlarmScheduleSchedulingState,
+        alarmIDs: [UUID]? = nil
+    ) -> AlarmCancellation {
+        let current: [UUID]
+        do {
+            current = try alarmIDs ?? scheduler.alarmIDs()
+        } catch {
+            return AlarmCancellation(
+                gentleAlarmID: state.gentleAlarmID,
+                finalAlarmID: state.finalAlarmID,
+                hadError: true
+            )
+        }
+
+        let ownedIDs = ownedAlarmIDs(for: schedule, state: state)
+        let deterministicGentle = deterministicAlarmID(scheduleID: schedule.id, role: .gentleAudio).uuidString
+        let deterministicFinal = deterministicAlarmID(scheduleID: schedule.id, role: .finalWake).uuidString
+        let gentleIDs = Set([state.gentleAlarmID, deterministicGentle].compactMap(\.self))
+        let finalIDs = Set([state.finalAlarmID, deterministicFinal, schedule.id.uuidString].compactMap(\.self))
+
+        var failedIDs: Set<String> = []
+        var hadError = false
+        for alarmID in current where ownedIDs.contains(alarmID.uuidString) {
+            do {
+                try scheduler.cancel(id: alarmID)
+            } catch {
+                hadError = true
+                failedIDs.insert(alarmID.uuidString)
+            }
+        }
+
+        let remainingGentle = failedIDs.first(where: { gentleIDs.contains($0) })
+        let remainingFinal = failedIDs.first(where: { finalIDs.contains($0) })
+        return AlarmCancellation(gentleAlarmID: remainingGentle, finalAlarmID: remainingFinal, hadError: hadError)
+    }
+
+    nonisolated static func deterministicAlarmID(
         scheduleID: UUID,
         role: WakeAlarmEventRole
     ) -> UUID {
@@ -442,6 +549,13 @@ private final class WakeAlarmServiceGate {
             digest[8], digest[9], digest[10], digest[11],
             digest[12], digest[13], digest[14], digest[15]
         ))
+    }
+
+    private func deterministicAlarmID(
+        scheduleID: UUID,
+        role: WakeAlarmEventRole
+    ) -> UUID {
+        Self.deterministicAlarmID(scheduleID: scheduleID, role: role)
     }
 
     private func resolveAlarmSound(for selection: AlarmAudioSelection?) -> SystemAudioAssetResolution? {
@@ -489,19 +603,37 @@ private final class WakeAlarmServiceGate {
 
     private func cancelOwnedAlarms(
         for preference: AlarmPreference,
-        alarms: [Alarm]? = nil
+        alarmIDs: [UUID]? = nil
     ) throws {
         let ownedIDs = Set(
             [preference.id.uuidString, preference.systemAlarmID]
                 .compactMap(\.self)
         )
-        let current = try alarms ?? AlarmManager.shared.alarms
-        for alarm in current where ownedIDs.contains(alarm.id.uuidString) {
-            try AlarmManager.shared.cancel(id: alarm.id)
+        let current = try alarmIDs ?? scheduler.alarmIDs()
+        for alarmID in current where ownedIDs.contains(alarmID.uuidString) {
+            try scheduler.cancel(id: alarmID)
         }
     }
 
-    private func configuration(
+    private func updated(
+        _ preference: AlarmPreference,
+        systemState: AlarmSystemState,
+        result: AlarmScheduleResult,
+        systemAlarmID: String?
+    ) -> AlarmPreference {
+        var value = preference
+        value.systemAlarmID = systemAlarmID
+        value.systemState = systemState
+        value.lastScheduleResult = result
+        value.updatedAt = Date()
+        value.revision += 1
+        return value
+    }
+}
+
+@MainActor
+private enum WakeAlarmConfiguration {
+    static func make(
         for plan: WakeAlarmPlan,
         soundName: String,
         scheduleID: UUID? = nil
@@ -598,7 +730,7 @@ private final class WakeAlarmServiceGate {
         )
     }
 
-    private func fixedDate(for plan: WakeAlarmPlan) -> Date? {
+    private static func fixedDate(for plan: WakeAlarmPlan) -> Date? {
         guard let localDate = plan.date,
               let date = localDate.date()
         else {
@@ -614,22 +746,7 @@ private final class WakeAlarmServiceGate {
         return Calendar.current.date(from: components)
     }
 
-    private func updated(
-        _ preference: AlarmPreference,
-        systemState: AlarmSystemState,
-        result: AlarmScheduleResult,
-        systemAlarmID: String?
-    ) -> AlarmPreference {
-        var value = preference
-        value.systemAlarmID = systemAlarmID
-        value.systemState = systemState
-        value.lastScheduleResult = result
-        value.updatedAt = Date()
-        value.revision += 1
-        return value
-    }
-
-    private func localeWeekday(_ calendarWeekday: Int) -> Locale.Weekday {
+    private static func localeWeekday(_ calendarWeekday: Int) -> Locale.Weekday {
         switch calendarWeekday {
         case 1: .sunday
         case 2: .monday
@@ -642,31 +759,33 @@ private final class WakeAlarmServiceGate {
     }
 }
 
-nonisolated struct WakeAlarmService: Sendable {
-    private let gate: WakeAlarmServiceGate
+#if DEBUG && SPC_ENV_DEVELOPMENT && targetEnvironment(simulator)
+    @MainActor
+    final class UITestMeWakeAlarmScheduler: WakeAlarmScheduling {
+        private var scheduledIDs: Set<UUID> = []
 
-    init() {
-        self.gate = WakeAlarmServiceGate()
-    }
+        func authorizationState() -> AlarmManager.AuthorizationState {
+            .authorized
+        }
 
-    func reconcile(
-        schedule: SleepSchedule,
-        preference: AlarmPreference
-    ) async -> (AlarmPreference, WakeAlarmSchedulingOutcome) {
-        await gate.reconcile(schedule: schedule, preference: preference)
-    }
+        func requestAuthorization() async throws -> AlarmManager.AuthorizationState {
+            .authorized
+        }
 
-    func reconcile(
-        schedule: AlarmSchedule,
-        state: AlarmScheduleSchedulingState
-    ) async -> (AlarmScheduleSchedulingState, WakeAlarmSchedulingOutcome) {
-        await gate.reconcile(schedule: schedule, state: state)
-    }
+        func alarmIDs() throws -> [UUID] {
+            Array(scheduledIDs)
+        }
 
-    func cancel(
-        schedule: AlarmSchedule,
-        state: AlarmScheduleSchedulingState
-    ) async -> AlarmScheduleSchedulingState {
-        await gate.cancel(schedule: schedule, state: state)
+        func schedule(
+            id: UUID,
+            configuration _: AlarmManager.AlarmConfiguration<WakeAlarmMetadata>
+        ) async throws -> UUID {
+            scheduledIDs.insert(id)
+            return id
+        }
+
+        func cancel(id: UUID) throws {
+            scheduledIDs.remove(id)
+        }
     }
-}
+#endif

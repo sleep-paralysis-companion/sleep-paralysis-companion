@@ -4,25 +4,28 @@ import XCTest
 
 final class Batch3FeedbackTests: XCTestCase {
     @MainActor
-    func testAlarmCardCTARoutesToAlarmScheduleEditorWhenEmpty() {
+    func testAlarmCardCTARoutesToSleepTabWhenEmpty() {
         let model = makeTestAppModel()
         model.setLaunchDestinationForTesting(.home)
         let profileID = UUID()
         let userID = UUID()
         model.setSessionForTesting(profileID: profileID, userID: userID)
+        model.selectTab(.home)
 
         XCTAssertTrue(model.alarmSchedules.isEmpty)
         model.openAlarmScheduleSummary()
 
-        XCTAssertTrue(
-            model.path.contains(.alarmScheduleEditor),
-            "When no alarm schedules exist, CTA must open alarmScheduleEditor"
+        XCTAssertEqual(
+            model.selectedTab,
+            .sleep,
+            "When no alarm schedules exist, Tonight's Alarm CTA must select the Sleep tab"
         )
-        XCTAssertNil(model.selectedAlarmScheduleID)
+        XCTAssertTrue(model.path.isEmpty)
+        XCTAssertTrue(model.alarmSchedules.isEmpty)
     }
 
     @MainActor
-    func testAlarmCardCTARoutesToAlarmScheduleEditorWhenSchedulesExist() {
+    func testAlarmCardCTARoutesToSleepTabWhenSchedulesExist() {
         let model = makeTestAppModel()
         model.setLaunchDestinationForTesting(.home)
         let profileID = UUID()
@@ -47,14 +50,16 @@ final class Batch3FeedbackTests: XCTestCase {
         XCTAssertTrue(saved)
         XCTAssertFalse(model.alarmSchedules.isEmpty)
 
-        model.setPath([])
+        model.selectTab(.home)
         model.openAlarmScheduleSummary()
 
-        XCTAssertTrue(
-            model.path.contains(.alarmScheduleEditor),
-            "When alarm schedules exist, CTA must open alarmScheduleEditor directly"
+        XCTAssertEqual(
+            model.selectedTab,
+            .sleep,
+            "When alarm schedules exist, Tonight's Alarm CTA must select the Sleep tab"
         )
-        XCTAssertEqual(model.selectedAlarmScheduleID, model.tonightScheduleID)
+        XCTAssertTrue(model.path.isEmpty)
+        XCTAssertEqual(model.tonightScheduleUIModel.id, model.tonightScheduleID)
     }
 
     func testNotificationSoundSelectionPersistenceAndFallback() {

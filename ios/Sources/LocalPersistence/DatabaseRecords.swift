@@ -25,6 +25,7 @@ nonisolated struct AppSettingsRecord: Codable, FetchableRecord, PersistableRecor
     var hapticsEnabled: Bool
     var lastSelectedHistoryPeriod: String
     var diagnosticsEnabled: Bool
+    var bedtimeRemindersEnabled: Bool
     var defaultSleepSupport: String
     var defaultPostEpisodeSupport: String
     var updatedAt: Double

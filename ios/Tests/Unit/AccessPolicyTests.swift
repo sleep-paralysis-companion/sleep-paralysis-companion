@@ -4,7 +4,7 @@ import XCTest
 final class AccessPolicyTests: XCTestCase {
     private let policy = AccessPolicy()
 
-    func testMandatoryUtilitiesIncludingAlarmIgnorePremiumState() {
+    func testMandatoryUtilitiesIncludingAlarmAndEmergencyGroundingIgnorePremiumState() {
         for utility in AppUtility.allCases {
             XCTAssertEqual(
                 policy.decision(for: utility, premium: .unavailable),
@@ -16,49 +16,86 @@ final class AccessPolicyTests: XCTestCase {
                 .allowed,
                 "\(utility) must remain available when premium state is unknown."
             )
+            XCTAssertEqual(
+                policy.decision(for: utility, premium: .active),
+                .allowed,
+                "\(utility) must remain available with active premium access."
+            )
         }
+
+        XCTAssertTrue(AppUtility.allCases.contains(.alarm))
+        XCTAssertTrue(AppUtility.allCases.contains(.emergencyGrounding))
+    }
+
+    func testPremiumCapabilitiesMatchConfirmedProductBoundaries() {
+        XCTAssertEqual(
+            Set(ProductCapability.allCases),
+            [.curatedAudio, .personalAudio, .checkInHistory]
+        )
     }
 
     func testCapabilityRequiresAllAvailabilityAuthorities() {
-        let capability = ProductCapability.grounding
-        let supported = PlatformCapabilities(supported: [capability])
-        let released = ReleaseGates(enabled: [capability])
-        let available = ExternalAvailability(available: [capability])
+        for capability in ProductCapability.allCases {
+            let supported = PlatformCapabilities(supported: [capability])
+            let released = ReleaseGates(enabled: [capability])
+            let available = ExternalAvailability(available: [capability])
 
-        XCTAssertEqual(
-            policy.decision(
-                for: capability,
-                platform: supported,
-                release: released,
-                premium: .active,
-                external: available
-            ),
-            .allowed
-        )
-        XCTAssertEqual(
-            policy.decision(
-                for: capability,
-                platform: supported,
-                release: ReleaseGates(enabled: []),
-                premium: .active,
-                external: available
-            ),
-            .unavailable
-        )
+            XCTAssertEqual(
+                policy.decision(
+                    for: capability,
+                    platform: supported,
+                    release: released,
+                    premium: .active,
+                    external: available
+                ),
+                .allowed
+            )
+            XCTAssertEqual(
+                policy.decision(
+                    for: capability,
+                    platform: PlatformCapabilities(supported: []),
+                    release: released,
+                    premium: .active,
+                    external: available
+                ),
+                .unavailable
+            )
+            XCTAssertEqual(
+                policy.decision(
+                    for: capability,
+                    platform: supported,
+                    release: ReleaseGates(enabled: []),
+                    premium: .active,
+                    external: available
+                ),
+                .unavailable
+            )
+            XCTAssertEqual(
+                policy.decision(
+                    for: capability,
+                    platform: supported,
+                    release: released,
+                    premium: .active,
+                    external: ExternalAvailability(available: [])
+                ),
+                .unavailable
+            )
+        }
     }
 
     func testPremiumCapabilityNeverGuessesUnknownAccess() {
-        let capability = ProductCapability.history
-        XCTAssertEqual(
-            policy.decision(
-                for: capability,
-                platform: PlatformCapabilities(supported: [capability]),
-                release: ReleaseGates(enabled: [capability]),
-                premium: .unknown,
-                external: ExternalAvailability(available: [capability])
-            ),
-            .premiumRequired
-        )
+        for capability in ProductCapability.allCases {
+            XCTAssertEqual(
+                policy.decision(
+                    for: capability,
+                    platform: PlatformCapabilities(supported: [capability]),
+                    release: ReleaseGates(enabled: [capability]),
+                    premium: .unknown,
+                    external: ExternalAvailability(available: [capability])
+                ),
+                .premiumRequired
+            )
+        }
     }
 
     func testPresentationNeverInventsTrialEligibility() {
@@ -70,7 +107,7 @@ final class AccessPolicyTests: XCTestCase {
 
     func testPhase1CUnavailableCapabilityHasNoCommerceClaim() {
         let presentation = AccessPolicyPresenter(policy: policy).capability(
-            .preparation,
+            .personalAudio,
             platform: PlatformCapabilities(supported: []),
             release: ReleaseGates(enabled: []),
             premium: .unknown,

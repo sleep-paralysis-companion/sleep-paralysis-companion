@@ -48,6 +48,7 @@ nonisolated extension AppSettingsRecord {
         hapticsEnabled = value.hapticsEnabled
         lastSelectedHistoryPeriod = value.lastSelectedHistoryPeriod.rawValue
         diagnosticsEnabled = value.diagnosticsEnabled
+        bedtimeRemindersEnabled = value.bedtimeRemindersEnabled
         defaultSleepSupport = value.defaultSleepSupport.rawValue
         defaultPostEpisodeSupport = value.defaultPostEpisodeSupport.rawValue
         updatedAt = value.updatedAt.timeIntervalSince1970
@@ -70,6 +71,7 @@ nonisolated extension AppSettingsRecord {
             hapticsEnabled: hapticsEnabled,
             lastSelectedHistoryPeriod: period,
             diagnosticsEnabled: diagnosticsEnabled,
+            bedtimeRemindersEnabled: bedtimeRemindersEnabled,
             defaultSleepSupport: sleepSupport,
             defaultPostEpisodeSupport: postEpisodeSupport,
             updatedAt: Date(timeIntervalSince1970: updatedAt),

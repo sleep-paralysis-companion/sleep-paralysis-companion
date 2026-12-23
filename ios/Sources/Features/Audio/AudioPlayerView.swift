@@ -247,14 +247,20 @@ struct AudioPlayerView: View {
                 Button {
                     model.open(.curatedAudioLibrary)
                 } label: {
-                    Label("Browse Audio Library", systemImage: "music.note.list")
+                    Label(
+                        "Browse Audio Library",
+                        systemImage: model.checkAccess(for: .curatedAudio) ? "music.note.list" : "lock.fill"
+                    )
                 }
                 .accessibilityIdentifier("audioPlayer.menu.curatedLibrary")
 
                 Button {
                     model.open(.audioLibrary)
                 } label: {
-                    Label("Personal Recordings", systemImage: "mic")
+                    Label(
+                        "Personal Recordings",
+                        systemImage: model.checkAccess(for: .personalAudio) ? "mic" : "lock.fill"
+                    )
                 }
                 .accessibilityIdentifier("audioPlayer.menu.personalAudio")
             } label: {
@@ -288,17 +294,26 @@ struct AudioPlayerView: View {
                         downloadProgress: model.sleepTrackDownloadProgress(for: asset),
                         hapticsEnabled: hapticsEnabled,
                         onPlayTap: {
-                            if isCurrentTrack(id: asset.id) {
-                                AppHaptics.playbackToggle(hapticsEnabled: hapticsEnabled)
-                                model.togglePlayback()
+                            let performPlay = {
+                                if isCurrentTrack(id: asset.id) {
+                                    AppHaptics.playbackToggle(hapticsEnabled: hapticsEnabled)
+                                    model.togglePlayback()
+                                } else {
+                                    AppHaptics.selectionChanged(hapticsEnabled: hapticsEnabled)
+                                    model.playCatalogAsset(asset)
+                                }
+                            }
+                            if asset.delivery == .downloadable {
+                                model.executeGated(capability: .curatedAudio, action: performPlay)
                             } else {
-                                AppHaptics.selectionChanged(hapticsEnabled: hapticsEnabled)
-                                model.playCatalogAsset(asset)
+                                performPlay()
                             }
                         },
                         onDownload: {
-                            Task {
-                                await model.downloadSleepTrack(asset)
+                            model.executeGated(capability: .curatedAudio) {
+                                Task {
+                                    await model.downloadSleepTrack(asset)
+                                }
                             }
                         },
                         onCancelDownload: {

@@ -4,6 +4,87 @@ import GRDB
 import XCTest
 
 final class LocalDatabaseTests: XCTestCase {
+    func testB52B3V11MigrationPreservesAmbiguousSettingsOperationAndBlocksSuccessor() async throws {
+        let path = temporaryDatabasePath()
+        let profile = Phase1BFixture.profile()
+        let earlier = SynchronizationOperation(
+            id: UUID(),
+            profileID: profile.id,
+            entityType: .settings,
+            entityID: profile.id,
+            operation: .upsert,
+            idempotencyKey: UUID(),
+            baseRevision: 1,
+            localRevision: 2,
+            state: .failedRecoverable,
+            attemptCount: 1,
+            nextAttemptAt: nil,
+            lastErrorCategory: .network,
+            createdAt: Phase1BFixture.now,
+            updatedAt: Phase1BFixture.now
+        )
+        let superseded = SynchronizationOperation(
+            id: UUID(),
+            profileID: profile.id,
+            entityType: .settings,
+            entityID: profile.id,
+            operation: .upsert,
+            idempotencyKey: UUID(),
+            baseRevision: 0,
+            localRevision: 1,
+            state: .deleted,
+            attemptCount: 1,
+            nextAttemptAt: nil,
+            lastErrorCategory: .network,
+            createdAt: Phase1BFixture.now.addingTimeInterval(-1),
+            updatedAt: Phase1BFixture.now
+        )
+        let later = SynchronizationOperation(
+            id: UUID(),
+            profileID: profile.id,
+            entityType: .settings,
+            entityID: profile.id,
+            operation: .upsert,
+            idempotencyKey: UUID(),
+            baseRevision: 2,
+            localRevision: 3,
+            state: .pending,
+            attemptCount: 0,
+            nextAttemptAt: nil,
+            lastErrorCategory: nil,
+            createdAt: Phase1BFixture.now.addingTimeInterval(1),
+            updatedAt: Phase1BFixture.now
+        )
+        do {
+            let queue = try DatabaseQueue(path: path)
+            try LocalSchema.migrator().migrate(queue, upTo: "v11_bedtime_reminder_preference")
+            try await queue.write { db in
+                try LocalProfileRecord(profile).insert(db)
+                try AppSettingsRecord(Phase1BFixture.settings()).insert(db)
+                try SynchronizationOperationRecord(superseded).insert(db)
+                try SynchronizationOperationRecord(earlier).insert(db)
+                try SynchronizationOperationRecord(later).insert(db)
+            }
+        }
+        let database = try LocalDatabase(path: path)
+        let version = try await database.schemaVersion()
+        XCTAssertEqual(version, 12)
+        let operations = try await database.operations(profileID: profile.id)
+        XCTAssertEqual(operations.count, 3)
+        XCTAssertEqual(operations[0].id, superseded.id)
+        XCTAssertEqual(operations[0].state, .conflicted)
+        XCTAssertEqual(operations[1].id, earlier.id)
+        XCTAssertEqual(operations[1].idempotencyKey, earlier.idempotencyKey)
+        XCTAssertEqual(operations[1].state, .conflicted)
+        XCTAssertEqual(operations[1].lastErrorCategory, .conflict)
+        XCTAssertEqual(operations[2], later)
+        let claimed = try await database.claimNextOperation(
+            profileID: profile.id,
+            now: Phase1BFixture.now.addingTimeInterval(120)
+        )
+        XCTAssertNil(claimed)
+    }
+
     func testInitialRemoteUpsertIsIdempotentUntilAcknowledged() async throws {
         let database = try await seededDatabase()
         let operation = SynchronizationOperation(
@@ -74,6 +155,68 @@ final class LocalDatabaseTests: XCTestCase {
         XCTAssertEqual(operations.first(where: { $0.id == second.id })?.state, .pending)
     }
 
+    func testDelayedHapticsEnqueuePreservesNewerPartnerPreferences() async throws {
+        let database = try LocalDatabase(path: temporaryDatabasePath())
+        var profile = Phase1BFixture.profile()
+        profile.ownership = .accountLinked
+        profile.accountUserID = Phase1BFixture.userID
+        profile.accountLinkState = .linked
+        let initial = Phase1BFixture.settings()
+        try await database.createProfile(profile, settings: initial)
+
+        var haptics = initial
+        haptics.hapticsEnabled.toggle()
+        haptics.revision += 1
+        try await database.saveSettings(haptics)
+        var latest = haptics
+        latest.defaultSleepSupport = .longSleepAid
+        latest.revision += 1
+        let contact = try XCTUnwrap(PartnerContact(name: "Alex Example", phoneNumber: "2025550199"))
+        func operation(_ revision: Int64) -> SynchronizationOperation {
+            SynchronizationOperation(
+                id: UUID(),
+                profileID: profile.id,
+                entityType: .settings,
+                entityID: profile.id,
+                operation: .upsert,
+                idempotencyKey: UUID(),
+                baseRevision: revision - 1,
+                localRevision: revision,
+                state: .pending,
+                attemptCount: 0,
+                nextAttemptAt: nil,
+                lastErrorCategory: nil,
+                createdAt: Phase1BFixture.now,
+                updatedAt: Phase1BFixture.now
+            )
+        }
+        let older = operation(haptics.revision)
+        let newer = operation(latest.revision)
+        try await database.savePartnerCallPreferences(
+            latest,
+            contact: contact,
+            userID: Phase1BFixture.userID,
+            operation: newer
+        )
+        try await database.enqueueLatestUpsert(older)
+
+        let stored = try await database.settings(profileID: profile.id)
+        let storedContact = try await database.partnerContact(profileID: profile.id)
+        let operations = try await database.operations(profileID: profile.id)
+        let operationStates = operations.map { "revision=\($0.localRevision) state=\($0.state.rawValue)" }
+        print("B52B1 operations: \(operationStates.joined(separator: ", "))")
+        XCTAssertEqual(stored, latest)
+        XCTAssertEqual(storedContact, contact)
+        let current = try XCTUnwrap(operations.first { $0.id == newer.id && $0.state == .pending })
+        let payload = try await LocalDatabaseOutboundPayloadProvider(database: database).payload(
+            for: current, authenticatedUserID: Phase1BFixture.userID
+        )
+        guard case let .settings(dto) = payload else { return XCTFail("Expected settings payload") }
+        XCTAssertEqual(dto.revision, latest.revision)
+        XCTAssertEqual(dto.hapticsEnabled, latest.hapticsEnabled)
+        XCTAssertEqual(dto.defaultSleepSupport, latest.defaultSleepSupport.rawValue)
+    }
+
     func testCleanDatabaseCreationAndCoreCRUD() async throws {
         let database = try LocalDatabase(path: temporaryDatabasePath())
         try await database.createProfile(Phase1BFixture.profile(), settings: Phase1BFixture.settings())
@@ -121,6 +264,59 @@ final class LocalDatabaseTests: XCTestCase {
         )
         let deletedContact = try await database.partnerContact(profileID: profile.id)
         XCTAssertNil(deletedContact)
+    }
+
+    func testPartnerPreferencesRollbackIfSyncOperationCannotBeQueued() async throws {
+        let database = try LocalDatabase(path: temporaryDatabasePath())
+        var profile = Phase1BFixture.profile()
+        profile.ownership = .accountLinked
+        profile.accountUserID = Phase1BFixture.userID
+        profile.accountLinkState = .linked
+        let original = Phase1BFixture.settings()
+        try await database.createProfile(profile, settings: original)
+
+        let originalContact = try XCTUnwrap(PartnerContact(name: nil, phoneNumber: "2025550199"))
+        try await database.savePartnerContact(
+            originalContact,
+            profileID: profile.id,
+            authenticatedUserID: Phase1BFixture.userID
+        )
+        var edited = original
+        edited.defaultSleepSupport = .longSleepAid
+        edited.revision += 1
+        let duplicateOperation = SynchronizationOperation(
+            id: UUID(),
+            profileID: profile.id,
+            entityType: .settings,
+            entityID: profile.id,
+            operation: .upsert,
+            idempotencyKey: UUID(),
+            baseRevision: original.revision,
+            localRevision: edited.revision,
+            state: .pending,
+            attemptCount: 0,
+            nextAttemptAt: nil,
+            lastErrorCategory: nil,
+            createdAt: Phase1BFixture.now,
+            updatedAt: Phase1BFixture.now
+        )
+        try await database.enqueueLatestUpsert(duplicateOperation)
+
+        await XCTAssertThrowsErrorAsync {
+            try await database.savePartnerCallPreferences(
+                edited,
+                contact: nil,
+                userID: Phase1BFixture.userID,
+                operation: duplicateOperation
+            )
+        }
+
+        let savedSettings = try await database.settings(profileID: profile.id)
+        let savedContact = try await database.partnerContact(profileID: profile.id)
+        let operations = try await database.operations(profileID: profile.id)
+        XCTAssertEqual(savedSettings, original)
+        XCTAssertEqual(savedContact, originalContact)
+        XCTAssertEqual(operations.first(where: { $0.id == duplicateOperation.id })?.state, .pending)
     }
 
     func testTransactionalProfileAndSettingsCreationRollsBack() async throws {
@@ -564,7 +760,7 @@ final class LocalDatabaseTests: XCTestCase {
         XCTAssertThrowsError(try LocalDatabase(path: path)) { error in
             XCTAssertEqual(
                 error as? LocalDatabaseError,
-                .unsupportedNewerSchema(found: 99, supported: 10)
+                .unsupportedNewerSchema(found: 99, supported: LocalSchema.currentVersion)
             )
         }
         let preserved = try queue.read {
@@ -580,78 +776,5 @@ final class LocalDatabaseTests: XCTestCase {
 
         XCTAssertThrowsError(try LocalDatabase(path: url.path))
         XCTAssertEqual(try Data(contentsOf: url), bytes)
-    }
-
-    func testMigrationFromCommittedV1ToV10() async throws {
-        let path = temporaryDatabasePath()
-        let queue = try DatabaseQueue(path: path)
-        try LocalSchema.migrator().migrate(queue, upTo: "v1_core_local_data")
-
-        let migrated = try LocalDatabase(path: path)
-        let version = try await migrated.schemaVersion()
-        XCTAssertEqual(version, 10)
-    }
-
-    func testMigrationFromCommittedV2ToV10() async throws {
-        let path = temporaryDatabasePath()
-        let queue = try DatabaseQueue(path: path)
-        try LocalSchema.migrator().migrate(queue, upTo: "v2_sync_security_foundation")
-
-        let migrated = try LocalDatabase(path: path)
-        let version = try await migrated.schemaVersion()
-        XCTAssertEqual(version, 10)
-    }
-
-    func testMigrationFromCommittedV3ToV10PreservesNoFabricatedPersonaData() async throws {
-        let path = temporaryDatabasePath()
-        let queue = try DatabaseQueue(path: path)
-        try LocalSchema.migrator().migrate(queue, upTo: "v3_persona_and_local_personal_audio")
-
-        let migrated = try LocalDatabase(path: path)
-        var profile = Phase1BFixture.profile()
-        profile.ownership = .accountLinked
-        profile.accountUserID = Phase1BFixture.userID
-        profile.accountLinkState = .linked
-        try await migrated.createProfile(profile, settings: Phase1BFixture.settings())
-        let version = try await migrated.schemaVersion()
-        let persona = try await migrated.personaAnswerAggregate(
-            profileID: Phase1BFixture.profileID,
-            authenticatedUserID: Phase1BFixture.userID
-        )
-        XCTAssertEqual(version, 10)
-        XCTAssertNil(persona)
-    }
-
-    func testInterruptedMigrationRollsBackItsTransaction() throws {
-        let queue = try DatabaseQueue()
-        var migrator = DatabaseMigrator()
-        migrator.registerMigration("interrupted") { database in
-            try database.create(table: "partial_conversion") {
-                $0.column("id", .integer).primaryKey()
-            }
-            throw CocoaError(.fileWriteUnknown)
-        }
-        XCTAssertThrowsError(try migrator.migrate(queue))
-        let tableExists = try queue.read { try $0.tableExists("partial_conversion") }
-        XCTAssertFalse(tableExists)
-    }
-
-    private func seededDatabase() async throws -> LocalDatabase {
-        let database = try LocalDatabase(path: temporaryDatabasePath())
-        try await database.createProfile(Phase1BFixture.profile(), settings: Phase1BFixture.settings())
-        return database
-    }
-}
-
-func XCTAssertThrowsErrorAsync(
-    _ expression: () async throws -> Void,
-    file: StaticString = #filePath,
-    line: UInt = #line
-) async {
-    do {
-        try await expression()
-        XCTFail("Expected an error.", file: file, line: line)
-    } catch {
-        _ = error
     }
 }

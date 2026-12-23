@@ -22,49 +22,53 @@ struct HomeView: View {
         ZStack {
             HomeBackground()
 
-            ScrollView {
-                VStack(spacing: 0) {
-                    header
-                        .padding(.horizontal, 24)
-                        .padding(.top, 28)
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        header
+                            .padding(.horizontal, 24)
+                            .padding(.top, 28)
 
-                    HomeHeroCard(
-                        playbackState: model.playbackState,
-                        showsSleepSessionAction: showsSleepSessionAction,
-                        onPlayPause: {
-                            AppHaptics.playbackToggle(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                            if case .playing = model.playbackState {
-                                model.togglePlayback()
-                            } else if case .paused = model.playbackState {
-                                model.togglePlayback()
-                            } else {
-                                model.playCalmingSecondSleepAudio()
+                        HomeHeroCard(
+                            playbackState: model.playbackState,
+                            showsSleepSessionAction: showsSleepSessionAction,
+                            onPlayPause: {
+                                AppHaptics.playbackToggle(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                                if case .playing = model.playbackState {
+                                    model.togglePlayback()
+                                } else if case .paused = model.playbackState {
+                                    model.togglePlayback()
+                                } else {
+                                    model.playCalmingSecondSleepAudio()
+                                }
+                            },
+                            onOpenPlayer: {
+                                AppHaptics.primaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                                if model.sleepSessionStartedAt != nil {
+                                    model.presentActiveSleepSession()
+                                } else {
+                                    model.startSleepSession()
+                                }
                             }
-                        },
-                        onOpenPlayer: {
-                            AppHaptics.primaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                            if model.sleepSessionStartedAt != nil {
-                                model.presentActiveSleepSession()
-                            } else {
-                                model.startSleepSession()
-                            }
+                        )
+                        .padding(.top, 16)
+                        .padding(.bottom, -12)
+
+                        VStack(spacing: 16) {
+                            scheduleSummary
+                            editScheduleLink
+                            quickActions
+                            checkInHistoryLink
                         }
-                    )
-                    .padding(.top, 16)
-                    .padding(.bottom, -12)
-
-                    VStack(spacing: 16) {
-                        scheduleSummary
-                        editScheduleLink
-                        quickActions
+                        .padding(.horizontal, 24)
+                        .padding(.top, 8)
+                        .padding(.bottom, 24)
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.top, 8)
-                    .padding(.bottom, 180)
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
+            .clipped()
         }
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
@@ -100,6 +104,13 @@ struct HomeView: View {
                 ? "Wake only"
                 : time(hour: tonight.bedtimeHour, minute: tonight.bedtimeMinute),
             wake: time(hour: tonight.wakeHour, minute: tonight.wakeMinute),
+            repeatSummary: isWakeOnly
+                ?
+                (tonight.oneTimeDate
+                    .map { "One time · \($0.formatted(date: .abbreviated, time: .omitted))" } ?? "One time")
+                : weekdaySummary(tonight.repeatWeekdaysMask),
+            preWakeSummary: tonight.gentleWakeLeadMinutes.map { "\($0)m gentle" } ?? "No gentle wake",
+            soundSummary: tonight.wakeAudio.title,
             isEnabled: tonight.isEnabled,
             onOpenEditor: {
                 AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
@@ -147,8 +158,48 @@ struct HomeView: View {
         .accessibilityIdentifier("home.editSchedule")
     }
 
+    private var checkInHistoryLink: some View {
+        let isLocked = !model.checkAccess(for: .checkInHistory)
+        return Button {
+            AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
+            model.open(.checkInHistory)
+        } label: {
+            HStack(spacing: 16) {
+                HomeIconBadge(systemImage: "clock")
+
+                Text("Check-in history")
+                    .font(AppFont.inter(size: 18, relativeTo: .callout))
+
+                Spacer(minLength: 8)
+
+                if isLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(HomeScreenPalette.accent)
+                        .accessibilityLabel("Premium")
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 21, weight: .medium))
+                    .foregroundStyle(HomeScreenPalette.textSecondary)
+            }
+            .padding(.horizontal, 20)
+            .frame(maxWidth: .infinity, minHeight: 68)
+            .background(HomeScreenPalette.cardSecondary)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(HomeScreenPalette.blueBorder, lineWidth: 1.2)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isLocked ? "Check-in history, Premium" : "Check-in history")
+        .accessibilityIdentifier("home.checkInHistory")
+    }
+
     @ViewBuilder
     private var quickActions: some View {
+        let checkInLocked = !model.checkAccess(for: .checkInHistory)
         if dynamicTypeSize.isAccessibilitySize {
             VStack(spacing: 16) {
                 quickAction(
@@ -163,6 +214,7 @@ struct HomeView: View {
                     detail: "Start your day mindfully",
                     icon: "sunrise",
                     identifier: "home.morningCheckIn",
+                    isLocked: checkInLocked,
                     action: { model.open(.morningCheckIn) }
                 )
             }
@@ -180,6 +232,7 @@ struct HomeView: View {
                     detail: "Start your day\nmindfully",
                     icon: "sunrise",
                     identifier: "home.morningCheckIn",
+                    isLocked: checkInLocked,
                     action: { model.open(.morningCheckIn) }
                 )
             }
@@ -191,6 +244,7 @@ struct HomeView: View {
         detail: String,
         icon: String,
         identifier: String? = nil,
+        isLocked: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button {
@@ -198,8 +252,18 @@ struct HomeView: View {
             action()
         } label: {
             VStack(alignment: .leading, spacing: 0) {
-                HomeIconBadge(systemImage: icon)
-                    .padding(.bottom, 20)
+                HStack(alignment: .top) {
+                    HomeIconBadge(systemImage: icon)
+                    Spacer(minLength: 8)
+                    if isLocked {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(HomeScreenPalette.accent)
+                            .padding(8)
+                            .background(HomeScreenPalette.accent.opacity(0.14), in: Circle())
+                    }
+                }
+                .padding(.bottom, 20)
 
                 Text(title)
                     .font(AppFont.inter(size: 17, relativeTo: .headline, weight: .semibold))
@@ -245,7 +309,7 @@ struct HomeView: View {
     }
 }
 
-private struct HomeBackground: View {
+struct HomeBackground: View {
     var body: some View {
         LinearGradient(
             colors: [HomeScreenPalette.backgroundTop, HomeScreenPalette.backgroundBottom],
@@ -369,6 +433,9 @@ private struct HomeScheduleSummary: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let sleep: String
     let wake: String
+    let repeatSummary: String
+    let preWakeSummary: String
+    let soundSummary: String
     let isEnabled: Bool
     let onOpenEditor: () -> Void
     let onToggleAlarm: () -> Void
@@ -377,21 +444,34 @@ private struct HomeScheduleSummary: View {
         VStack(spacing: 14) {
             statusHeaderRow
 
-            Button(action: onOpenEditor) {
-                ViewThatFits(in: .horizontal) {
-                    horizontalLayout
-                    verticalLayout
+            VStack(alignment: .leading, spacing: 10) {
+                Button(action: onOpenEditor) {
+                    ViewThatFits(in: .horizontal) {
+                        horizontalLayout
+                        verticalLayout
+                    }
+                    .opacity(isEnabled ? 1.0 : 0.45)
+                    .contentShape(Rectangle())
+                    .accessibilityIdentifier("home.sleepSchedule")
                 }
-                .opacity(isEnabled ? 1.0 : 0.45)
-                .contentShape(Rectangle())
-                .accessibilityIdentifier("home.sleepSchedule")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Sleep schedule summary")
+                .accessibilityHint("Opens Sleep tab")
+                .accessibilityIdentifier("home.scheduleSummary")
+
+                Text("\(repeatSummary) · \(preWakeSummary) · \(soundSummary)")
+                    .font(AppTypographyRole.footnote)
+                    .foregroundStyle(HomeScreenPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(isEnabled ? 1.0 : 0.45)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onOpenEditor)
+                    .accessibilityHint("Opens Sleep tab")
+                    .accessibilityIdentifier("home.scheduleDetails")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Sleep schedule summary")
-            .accessibilityHint("Opens alarm schedule editor")
-            .accessibilityIdentifier("home.scheduleSummary")
         }
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 20)
         .padding(.vertical, 18)
         .frame(maxWidth: .infinity)
         .background(HomeScreenPalette.cardSecondary)
@@ -414,73 +494,35 @@ private struct HomeScheduleSummary: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            HStack(spacing: 10) {
-                statusTitle
-                Spacer(minLength: 8)
-                alarmToggleButton
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 10) {
+                    statusTitle
+                    Spacer(minLength: 8)
+                    alarmToggleButton
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    statusTitle
+                    alarmToggleButton
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 
     private var statusTitle: some View {
-        HStack(spacing: 8) {
-            Text("TONIGHT'S ALARM")
-                .font(AppFont.inter(size: 11, relativeTo: .caption, weight: .bold))
-                .tracking(1.2)
-                .foregroundStyle(HomeScreenPalette.textSecondary.opacity(0.85))
-
-            Text(isEnabled ? "ON" : "OFF")
-                .font(AppFont.inter(size: 10, relativeTo: .caption2, weight: .bold))
-                .tracking(0.8)
-                .foregroundStyle(isEnabled ? Color.white : HomeScreenPalette.textSecondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background {
-                    Capsule()
-                        .fill(
-                            isEnabled
-                                ? HomeScreenPalette.accent.opacity(0.35)
-                                : Color.white.opacity(0.08)
-                        )
-                }
-        }
+        Text("TONIGHT'S ALARM")
+            .font(AppFont.inter(size: 11, relativeTo: .caption, weight: .bold))
+            .tracking(1.2)
+            .foregroundStyle(HomeScreenPalette.textSecondary.opacity(0.85))
     }
 
     private var alarmToggleButton: some View {
-        Button(action: onToggleAlarm) {
-            HStack(spacing: 6) {
-                Image(systemName: isEnabled ? "bell.fill" : "bell.slash.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                Text(isEnabled ? "On" : "Off")
-                    .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .semibold))
-            }
-            .foregroundStyle(isEnabled ? Color.white : HomeScreenPalette.textSecondary)
-            .padding(.horizontal, 14)
-            .frame(minHeight: 44)
-            .background {
-                Capsule()
-                    .fill(
-                        isEnabled
-                            ? HomeScreenPalette.accent.opacity(0.80)
-                            : Color.white.opacity(0.08)
-                    )
-            }
-            .overlay {
-                Capsule()
-                    .stroke(
-                        isEnabled
-                            ? HomeScreenPalette.accent.opacity(0.95)
-                            : HomeScreenPalette.blueBorder.opacity(0.65),
-                        lineWidth: 1
-                    )
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("home.alarmToggle")
-        .accessibilityLabel("Tonight's alarm")
-        .accessibilityValue(isEnabled ? "On" : "Off")
-        .accessibilityHint("Toggles tonight's alarm on or off")
+        AlarmEnabledToggle(
+            isEnabled: isEnabled,
+            accessibilityIdentifier: "home.alarmToggle",
+            action: onToggleAlarm
+        )
     }
 
     private var horizontalLayout: some View {

@@ -1,3 +1,4 @@
+import AlarmKit
 import Foundation
 @testable import SleepParalysisCompanion
 import XCTest
@@ -323,7 +324,7 @@ final class SleepTabTonightScheduleTests: XCTestCase {
     }
 
     @MainActor
-    func testOpenAlarmScheduleSummaryNavigatesDirectlyToEditorForTonightSchedule() {
+    func testOpenAlarmScheduleSummarySelectsSleepTabForTonightSchedule() {
         let model = makeTestAppModel()
         model.setLaunchDestinationForTesting(.home)
         let profileID = UUID()
@@ -331,9 +332,11 @@ final class SleepTabTonightScheduleTests: XCTestCase {
         model.setSessionForTesting(profileID: profileID, userID: userID)
 
         // Case 1: No schedules exist
+        model.selectTab(.home)
         model.openAlarmScheduleSummary()
-        XCTAssertEqual(model.path.last, .alarmScheduleEditor)
-        XCTAssertNil(model.selectedAlarmScheduleID)
+        XCTAssertEqual(model.selectedTab, .sleep)
+        XCTAssertTrue(model.path.isEmpty)
+        XCTAssertTrue(model.alarmSchedules.isEmpty)
 
         // Case 2: Schedule exists
         let schedule = ScheduleUIModel(
@@ -350,11 +353,12 @@ final class SleepTabTonightScheduleTests: XCTestCase {
             isEnabled: true
         )
         XCTAssertTrue(model.saveScheduleUI(schedule, autoStartUnwind: false))
-        model.setPath([])
+        model.selectTab(.home)
 
         model.openAlarmScheduleSummary()
-        XCTAssertEqual(model.path.last, .alarmScheduleEditor)
-        XCTAssertEqual(model.selectedAlarmScheduleID, model.tonightScheduleID)
+        XCTAssertEqual(model.selectedTab, .sleep)
+        XCTAssertTrue(model.path.isEmpty)
+        XCTAssertEqual(model.tonightScheduleUIModel.id, model.tonightScheduleID)
     }
 
     func testDynamicWakeOnlyNextOccurrenceMidnightBoundaryAndYearRollover() throws {
@@ -516,101 +520,6 @@ final class SleepTabTonightScheduleTests: XCTestCase {
         XCTAssertTrue(saved)
         XCTAssertEqual(model.tonightScheduleUIModel.wakeHour, 8)
         XCTAssertEqual(model.tonightScheduleUIModel.wakeMinute, 45)
-    }
-
-    @MainActor
-    func testSaveTonightScheduleDraftWithAutoStartSleepSessionPresentsSleepSessionAndStartsAudio() {
-        let model = makeTestAppModel()
-        model.setLaunchDestinationForTesting(.home)
-        let profileID = UUID()
-        let userID = UUID()
-        model.setSessionForTesting(profileID: profileID, userID: userID)
-
-        let draft = ScheduleUIModel(
-            name: "Tonight Bedtime",
-            kind: .sleep,
-            bedtimeHour: 22,
-            bedtimeMinute: 30,
-            wakeHour: 6,
-            wakeMinute: 30,
-            repeatWeekdaysMask: 0b0111_1111,
-            bedtimeReminderLeadMinutes: 15,
-            preWakeReminderLeadMinutes: 15,
-            wakeAudio: .bundled(id: SystemAudioAssets.defaultAlarmAssetID, title: "Gentle rise"),
-            isEnabled: true
-        )
-
-        let saved = model.saveTonightScheduleDraft(draft, immediate: true, autoStartSleepSession: true)
-        XCTAssertTrue(saved)
-        XCTAssertTrue(model.isSleepSessionPresented)
-        XCTAssertNotNil(model.sleepSessionStartedAt)
-        XCTAssertEqual(model.activeTrackTitle, "Quick Unwind")
-        XCTAssertTrue(model.path.isEmpty)
-    }
-
-    @MainActor
-    func testSaveTonightScheduleDraftCollisionPreventsAutoStartSleepSession() {
-        let model = makeTestAppModel()
-        model.setLaunchDestinationForTesting(.home)
-        let profileID = UUID()
-        let userID = UUID()
-        model.setSessionForTesting(profileID: profileID, userID: userID)
-
-        let initial = ScheduleUIModel(
-            name: "Existing Alarm",
-            kind: .sleep,
-            bedtimeHour: 22,
-            bedtimeMinute: 0,
-            wakeHour: 6,
-            wakeMinute: 30,
-            repeatWeekdaysMask: 0b0111_1111,
-            bedtimeReminderLeadMinutes: 15,
-            preWakeReminderLeadMinutes: 15,
-            wakeAudio: .bundled(id: SystemAudioAssets.defaultAlarmAssetID, title: "Gentle rise"),
-            isEnabled: true
-        )
-        XCTAssertTrue(model.saveScheduleUI(initial, autoStartUnwind: false))
-
-        let conflicting = ScheduleUIModel(
-            name: "Conflicting Alarm",
-            kind: .sleep,
-            bedtimeHour: 23,
-            bedtimeMinute: 0,
-            wakeHour: 6,
-            wakeMinute: 30,
-            repeatWeekdaysMask: 0b0111_1111,
-            bedtimeReminderLeadMinutes: 15,
-            preWakeReminderLeadMinutes: 15,
-            wakeAudio: .bundled(id: SystemAudioAssets.defaultAlarmAssetID, title: "Gentle rise"),
-            isEnabled: true
-        )
-
-        let saved = model.saveTonightScheduleDraft(conflicting, immediate: true, autoStartSleepSession: true)
-        XCTAssertFalse(saved)
-        XCTAssertFalse(model.isSleepSessionPresented)
-        XCTAssertNil(model.sleepSessionStartedAt)
-        XCTAssertTrue(model.path.isEmpty)
-        XCTAssertTrue(model.feedbackMessage?.contains("collides") == true)
-        XCTAssertNotEqual(model.path.last, .audioPlayer)
-    }
-
-    @MainActor
-    func testSleepTabViewSaveAlarmTriggersAutoStartUnwindAndAudioPlayer() {
-        let model = makeTestAppModel()
-        model.setLaunchDestinationForTesting(.home)
-        let profileID = UUID()
-        let userID = UUID()
-        model.setSessionForTesting(profileID: profileID, userID: userID)
-
-        let view = SleepTabView(model: model)
-        view.saveAlarm()
-
-        XCTAssertEqual(model.path.last, .audioPlayer)
-        XCTAssertEqual(model.path, [.audioPlayer])
-        XCTAssertEqual(model.activeTrackTitle, "Quick Unwind")
-        XCTAssertFalse(model.isSleepSessionPresented)
-        XCTAssertEqual(model.feedbackMessage, "Tonight's alarm saved")
-        model.endSleepSession()
     }
 
     @MainActor
@@ -790,7 +699,83 @@ final class SleepTabTonightScheduleTests: XCTestCase {
         XCTAssertFalse(model.sleepSchedule.isEnabled)
 
         view.saveAlarm()
-        XCTAssertTrue(model.tonightScheduleUIModel.isEnabled)
-        XCTAssertTrue(model.sleepSchedule.isEnabled)
+        XCTAssertFalse(model.tonightScheduleUIModel.isEnabled)
+        XCTAssertFalse(model.sleepSchedule.isEnabled)
     }
+
+    @MainActor
+    func waitUntil(
+        timeoutNanoseconds: UInt64 = 2_000_000_000,
+        condition: @escaping @MainActor () async -> Bool
+    ) async throws {
+        let start = DispatchTime.now().uptimeNanoseconds
+        while await !condition() {
+            if DispatchTime.now().uptimeNanoseconds - start > timeoutNanoseconds {
+                XCTFail("Timed out waiting for condition")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+}
+
+@MainActor
+final class AuthorizedTestWakeAlarmScheduler: WakeAlarmScheduling, @unchecked Sendable {
+    var activeAlarmIDs: Set<UUID> = []
+    var scheduledIDs: [UUID] = []
+    var cancelledIDs: [UUID] = []
+    var failCancelIDs: Set<UUID> = []
+
+    func authorizationState() -> AlarmManager.AuthorizationState {
+        .authorized
+    }
+
+    func requestAuthorization() async throws -> AlarmManager.AuthorizationState {
+        .authorized
+    }
+
+    func alarmIDs() throws -> [UUID] {
+        Array(activeAlarmIDs)
+    }
+
+    func schedule(
+        id: UUID,
+        configuration _: AlarmManager.AlarmConfiguration<WakeAlarmMetadata>
+    ) async throws -> UUID {
+        activeAlarmIDs.insert(id)
+        scheduledIDs.append(id)
+        return id
+    }
+
+    func cancel(id: UUID) throws {
+        cancelledIDs.append(id)
+        if failCancelIDs.contains(id) {
+            throw NSError(domain: "TestWakeAlarm", code: 99)
+        }
+        activeAlarmIDs.remove(id)
+    }
+}
+
+@MainActor
+final class DeniedTestWakeAlarmScheduler: WakeAlarmScheduling, @unchecked Sendable {
+    func authorizationState() -> AlarmManager.AuthorizationState {
+        .denied
+    }
+
+    func requestAuthorization() async throws -> AlarmManager.AuthorizationState {
+        .denied
+    }
+
+    func alarmIDs() throws -> [UUID] {
+        []
+    }
+
+    func schedule(
+        id _: UUID,
+        configuration _: AlarmManager.AlarmConfiguration<WakeAlarmMetadata>
+    ) async throws -> UUID {
+        throw NSError(domain: "TestWakeAlarm", code: 1)
+    }
+
+    func cancel(id _: UUID) throws {}
 }

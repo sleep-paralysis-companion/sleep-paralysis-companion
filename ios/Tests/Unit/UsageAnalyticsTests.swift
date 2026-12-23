@@ -404,4 +404,127 @@ final class UsageAnalyticsTests: XCTestCase {
             PostHogSDK.shared.close()
         }
     }
+
+    @MainActor
+    func testSubscriptionFunnelAnalyticsEventsTrackPrivacySafeParameters() async {
+        let spy = SpyUsageAnalyticsRecorder()
+        let mockService = MockSubscriptionService(initialStatus: .inactive)
+        let model = makeTestAppModel(subscriptionService: mockService, analytics: spy)
+        model.setSessionForTesting(profileID: UUID(), userID: UUID())
+        model.setLaunchDestinationForTesting(.home)
+
+        // 1. Gated route triggers paywall_viewed with gate source
+        model.open(.curatedAudioLibrary)
+        XCTAssertTrue(
+            spy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .paywallViewed,
+                    parameters: ["source": "gate_curated_audio"]
+                )
+            )
+        )
+
+        // 2. Failed purchase tracks purchase_started and purchase_failed without PII/tokens
+        await mockService.setSimulatedPurchaseError(SubscriptionError.networkError("Connection lost"))
+        await model.purchase(tier: .annual)
+        XCTAssertTrue(
+            spy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .purchaseStarted,
+                    parameters: ["tier": SubscriptionProductTier.annual.rawValue]
+                )
+            )
+        )
+        XCTAssertTrue(
+            spy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .purchaseFailed,
+                    parameters: [
+                        "tier": SubscriptionProductTier.annual.rawValue,
+                        "reason": "network_error",
+                    ]
+                )
+            )
+        )
+
+        // 3. Successful purchase tracks purchase_succeeded
+        await mockService.setSimulatedPurchaseError(nil)
+        await mockService.setSimulatedOutcome(.mockSuccess(.monthly))
+        await model.purchase(tier: .monthly)
+        XCTAssertTrue(
+            spy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .purchaseSucceeded,
+                    parameters: ["tier": SubscriptionProductTier.monthly.rawValue]
+                )
+            )
+        )
+
+        // 4. Restore tracks restore_tapped with source
+        model.dismissPaywall()
+        await model.restorePurchases()
+        XCTAssertTrue(
+            spy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .restoreTapped,
+                    parameters: ["source": "settings"]
+                )
+            )
+        )
+    }
+
+    @MainActor
+    func testOnboardingPlanPurchaseAndRestoreAnalyticsIncludeOnboardingSource() async {
+        let purchaseSpy = SpyUsageAnalyticsRecorder()
+        let purchaseService = MockSubscriptionService(initialStatus: .inactive)
+        let purchaseModel = makeTestAppModel(
+            subscriptionService: purchaseService,
+            analytics: purchaseSpy
+        )
+        purchaseModel.setLaunchDestinationForTesting(.chooseYourPlan)
+
+        await purchaseModel.purchase(tier: .annual)
+
+        XCTAssertTrue(
+            purchaseSpy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .purchaseStarted,
+                    parameters: ["tier": SubscriptionProductTier.annual.rawValue, "source": "onboarding"]
+                )
+            )
+        )
+        XCTAssertTrue(
+            purchaseSpy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .purchaseSucceeded,
+                    parameters: ["tier": SubscriptionProductTier.annual.rawValue, "source": "onboarding"]
+                )
+            )
+        )
+
+        let restoreSpy = SpyUsageAnalyticsRecorder()
+        let activeStatus = SubscriptionEntitlementStatus.active(
+            tier: .monthly,
+            expirationDate: Date().addingTimeInterval(86400 * 30),
+            isInTrial: false,
+            isAutoRenewOn: true
+        )
+        let restoreModel = makeTestAppModel(
+            subscriptionService: MockSubscriptionService(initialStatus: activeStatus),
+            analytics: restoreSpy
+        )
+        restoreModel.setLaunchDestinationForTesting(.chooseYourPlan)
+
+        await restoreModel.restorePurchases()
+
+        XCTAssertTrue(
+            restoreSpy.events.contains(
+                SpyUsageAnalyticsRecorder.TrackedEvent(
+                    event: .restoreTapped,
+                    parameters: ["source": "onboarding"]
+                )
+            )
+        )
+        XCTAssertEqual(restoreModel.launchDestination, .home)
+    }
 }

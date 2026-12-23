@@ -53,28 +53,38 @@ actor SynchronizationEngine {
 
     @discardableResult
     func synchronizeNext(profileID: UUID, authenticatedUserID: UUID) async throws -> Bool {
+        var ownership = try await database.acquireSettingsWorkerLock()
+        defer { withExtendedLifetime(ownership) {} }
+        let recovered: Bool = if let ownership {
+            try await database.recoverInterruptedSettings(
+                profileID: profileID,
+                owner: authenticatedUserID,
+                ownership: ownership
+            )
+        } else {
+            false
+        }
         let startedAt = clock.now()
-        guard var operation = try await database.claimNextOperation(profileID: profileID, now: startedAt) else {
-            return false
+        guard var operation = try await database.claimNextOperation(
+            profileID: profileID,
+            now: startedAt,
+            settingsOwnership: ownership
+        ) else {
+            return recovered
+        }
+        if operation.entityType != .settings || operation.operation != .upsert {
+            ownership = nil
         }
 
         do {
             try Task.checkCancellation()
-            let payload = try await payloadProvider.payload(
-                for: operation,
-                authenticatedUserID: authenticatedUserID
-            )
-            let acknowledgment = try await remote.apply(
-                RemoteMutationRequest(
-                    operation: operation,
-                    authenticatedUserID: authenticatedUserID,
-                    payload: payload
-                )
-            )
+            let request = try await makeRequest(for: operation, authenticatedUserID: authenticatedUserID)
+            var issuedOperation = request.operation
+            let acknowledgment = try await remote.apply(request)
             try Task.checkCancellation()
             guard acknowledgment.idempotencyKey == operation.idempotencyKey,
                   acknowledgment.entityID == operation.entityID,
-                  acknowledgment.acceptedRevision == operation.localRevision
+                  acknowledgment.acceptedRevision == issuedOperation.localRevision
             else {
                 throw RemoteMutationError.staleResponse
             }
@@ -87,9 +97,14 @@ actor SynchronizationEngine {
             operation.lastErrorCategory = nil
             operation.nextAttemptAt = nil
             operation.updatedAt = clock.now()
+            issuedOperation.state = operation.state
+            issuedOperation.lastErrorCategory = operation.lastErrorCategory
+            issuedOperation.nextAttemptAt = operation.nextAttemptAt
+            issuedOperation.updatedAt = operation.updatedAt
             try await database.acknowledgeRemoteMutation(
                 operation: operation,
-                acknowledgment: acknowledgment
+                acknowledgment: acknowledgment,
+                issuedOperation: issuedOperation
             )
             return true
         } catch is CancellationError {
@@ -111,6 +126,39 @@ actor SynchronizationEngine {
             try await database.saveOperation(operation)
             return true
         }
+    }
+
+    private func makeRequest(
+        for operation: SynchronizationOperation,
+        authenticatedUserID: UUID
+    ) async throws -> RemoteMutationRequest {
+        guard operation.entityType == .settings, operation.operation == .upsert else {
+            let payload = try await payloadProvider.payload(for: operation, authenticatedUserID: authenticatedUserID)
+            return RemoteMutationRequest(
+                operation: operation,
+                authenticatedUserID: authenticatedUserID,
+                payload: payload
+            )
+        }
+
+        let settings: RemoteSettingsDTO?
+        if operation.attemptCount == 1 {
+            let candidate = try await payloadProvider.payload(for: operation, authenticatedUserID: authenticatedUserID)
+            guard case let .settings(initialSettings) = candidate else { throw RemoteMutationError.validation }
+            settings = initialSettings
+        } else {
+            settings = nil
+        }
+        let (issuedOperation, payload) = try await database.settingsRequestSnapshot(
+            operation: operation,
+            owner: authenticatedUserID,
+            payload: settings
+        )
+        return RemoteMutationRequest(
+            operation: issuedOperation,
+            authenticatedUserID: authenticatedUserID,
+            payload: .settings(payload)
+        )
     }
 
     private func apply(error: RemoteMutationError, to operation: inout SynchronizationOperation) {

@@ -132,20 +132,22 @@ nonisolated struct ScheduleUIModel: Identifiable, Equatable, Sendable {
         self.oneTimeDate = oneTimeDate
     }
 
-    static let newSleep = ScheduleUIModel(
-        name: "New sleep schedule",
-        kind: .sleep,
-        bedtimeHour: 22,
-        bedtimeMinute: 30,
-        wakeHour: 6,
-        wakeMinute: 30,
-        repeatWeekdaysMask: 0b0111_1111,
-        bedtimeReminderLeadMinutes: 15,
-        preWakeReminderLeadMinutes: 15,
-        wakeAudio: .bundled(id: SystemAudioAssets.defaultAlarmAssetID, title: "Gentle rise"),
-        isEnabled: false,
-        snoozeMinutes: 10
-    )
+    static var newSleep: ScheduleUIModel {
+        ScheduleUIModel(
+            name: "New sleep schedule",
+            kind: .sleep,
+            bedtimeHour: 22,
+            bedtimeMinute: 30,
+            wakeHour: 6,
+            wakeMinute: 30,
+            repeatWeekdaysMask: 0b0111_1111,
+            bedtimeReminderLeadMinutes: 15,
+            preWakeReminderLeadMinutes: 15,
+            wakeAudio: .bundled(id: SystemAudioAssets.defaultAlarmAssetID, title: "Gentle rise"),
+            isEnabled: false,
+            snoozeMinutes: 10
+        )
+    }
 
     static func nextWakeOnlyDate(
         wakeHour: Int,

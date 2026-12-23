@@ -14,26 +14,59 @@ struct SleepTabView: View {
     @Bindable var model: AppModel
     @State private var mode: SleepTabMode = .sleep
     @State private var draft: ScheduleUIModel = .newSleep
+    @State private var lastSyncedSchedule: ScheduleUIModel?
     @State private var isInitialized = false
     @State private var isSaveConfirmed = false
     @State private var resetConfirmationTask: Task<Void, Never>?
 
     init(model: AppModel, initialDraft: ScheduleUIModel? = nil) {
         self.model = model
-        var initial = initialDraft ?? model.tonightScheduleUIModel
-        if initial.gentleWakeLeadMinutes == nil {
-            initial.gentleWakeLeadMinutes = 15
+        var latest = model.tonightScheduleUIModel
+        if latest.gentleWakeLeadMinutes == nil {
+            latest.gentleWakeLeadMinutes = 15
         }
-        if initial.isWakeOnly {
-            initial.updateWakeOnlyNextOccurrence()
+        if latest.isWakeOnly {
+            latest.updateWakeOnlyNextOccurrence()
         }
+
+        let initial: ScheduleUIModel
+        let synced: ScheduleUIModel
+        if let initialDraft {
+            var normalized = initialDraft
+            if normalized.gentleWakeLeadMinutes == nil {
+                normalized.gentleWakeLeadMinutes = 15
+            }
+            if normalized.isWakeOnly {
+                normalized.updateWakeOnlyNextOccurrence()
+            }
+            initial = normalized
+            synced = normalized
+        } else if var savedDraft = model.sleepTabDraft,
+                  let savedLastSynced = model.sleepTabLastSyncedSchedule,
+                  savedDraft.id == latest.id,
+                  savedLastSynced.id == latest.id,
+                  Self.schedulesMatchIgnoringEnabled(savedLastSynced, latest)
+        {
+            savedDraft.isEnabled = latest.isEnabled
+            var updatedSynced = savedLastSynced
+            updatedSynced.isEnabled = latest.isEnabled
+            initial = savedDraft
+            synced = updatedSynced
+        } else {
+            initial = latest
+            synced = latest
+            model.sleepTabDraft = nil
+            model.sleepTabLastSyncedSchedule = nil
+        }
+
         _draft = State(initialValue: initial)
+        _lastSyncedSchedule = State(initialValue: synced)
         _mode = State(initialValue: initial.kind == .wakeOnly ? .wakeOnly : .sleep)
         _isInitialized = State(initialValue: true)
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack {
             NightBackground()
 
             VStack(spacing: 0) {
@@ -51,7 +84,7 @@ struct SleepTabView: View {
                         fullAlarmContent
                             .padding(.horizontal, 20)
                             .padding(.top, 4)
-                            .padding(.bottom, 140)
+                            .padding(.bottom, 20)
                     }
                     .scrollIndicators(.hidden)
                     .tag(SleepTabMode.sleep)
@@ -62,7 +95,7 @@ struct SleepTabView: View {
                         wakeOnlyContent
                             .padding(.horizontal, 20)
                             .padding(.top, 4)
-                            .padding(.bottom, 140)
+                            .padding(.bottom, 20)
                     }
                     .scrollIndicators(.hidden)
                     .tag(SleepTabMode.wakeOnly)
@@ -76,8 +109,9 @@ struct SleepTabView: View {
                     }
                 )
             }
-
-            saveAlarmFloatingBar
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                saveAlarmFloatingBar
+            }
         }
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
@@ -85,19 +119,10 @@ struct SleepTabView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sleep.tab")
         .onAppear {
-            if !isInitialized {
-                draft = model.tonightScheduleUIModel
-                if draft.gentleWakeLeadMinutes == nil {
-                    draft.gentleWakeLeadMinutes = 15
-                }
-                if draft.isWakeOnly {
-                    draft.updateWakeOnlyNextOccurrence()
-                }
-                mode = draft.kind == .wakeOnly ? .wakeOnly : .sleep
-                isInitialized = true
-            } else {
-                draft.isEnabled = model.tonightScheduleUIModel.isEnabled
-            }
+            syncDraftFromModelIfClean(forceInitialize: !isInitialized)
+        }
+        .onChange(of: model.alarmSchedules) { _, _ in
+            syncDraftFromModelIfClean(forceInitialize: false)
         }
         .onChange(of: mode) { _, newMode in
             AppHaptics.pageSnap(hapticsEnabled: model.settings?.hapticsEnabled != false)
@@ -118,6 +143,15 @@ struct SleepTabView: View {
             }
             if draft.gentleWakeLeadMinutes == nil {
                 draft.gentleWakeLeadMinutes = 15
+            }
+        }
+        .onChange(of: draft) { _, newDraft in
+            if newDraft == lastSyncedSchedule {
+                model.sleepTabDraft = nil
+                model.sleepTabLastSyncedSchedule = nil
+            } else {
+                model.sleepTabDraft = newDraft
+                model.sleepTabLastSyncedSchedule = lastSyncedSchedule
             }
         }
         .onChange(of: draft.wakeHour) { _, _ in
@@ -150,6 +184,31 @@ struct SleepTabView: View {
                 draft.isEnabled = newValue
             }
         }
+        .onChange(of: model.tonightScheduleSaveState) { _, newState in
+            switch newState {
+            case let .savedLocally(scheduleID, _) where scheduleID == draft.id:
+                AppHaptics.success(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isSaveConfirmed = true
+                }
+                resetConfirmationTask?.cancel()
+                resetConfirmationTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isSaveConfirmed = false
+                    }
+                }
+            case let .failedLocally(scheduleID, _) where scheduleID == draft.id:
+                AppHaptics.warning(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                resetConfirmationTask?.cancel()
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isSaveConfirmed = false
+                }
+            default:
+                break
+            }
+        }
     }
 
     // MARK: - Header
@@ -163,70 +222,46 @@ struct SleepTabView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            HStack(alignment: .center, spacing: 12) {
-                headerTitleBlock
-                Spacer()
-                alarmToggleButton
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 12) {
+                    headerTitleBlock
+                    Spacer(minLength: 8)
+                    alarmToggleButton
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    headerTitleBlock
+                    alarmToggleButton
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 
     private var headerTitleBlock: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(draft.isEnabled ? "Tonight's Alarm" : "Tonight's Alarm · Off")
+            Text("Tonight's Alarm")
                 .font(AppFont.inter(size: 11, relativeTo: .caption, weight: .bold))
                 .tracking(1.2)
                 .foregroundStyle(
                     draft.isEnabled
                         ? Color(red: 0.72, green: 0.58, blue: 1).opacity(0.85)
-                        : Color.white.opacity(0.55)
+                        : Color(red: 0.72, green: 0.71, blue: 0.82).opacity(0.85)
                 )
                 .textCase(.uppercase)
 
             Text("Sleep Setup")
                 .font(AppFont.latoBold(size: 26, relativeTo: .title))
-                .foregroundStyle(draft.isEnabled ? Color.white : Color.white.opacity(0.75))
+                .foregroundStyle(Color.white)
         }
     }
 
     private var alarmToggleButton: some View {
-        Button {
-            toggleAlarm()
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: draft.isEnabled ? "bell.fill" : "bell.slash.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                Text(draft.isEnabled ? "Alarm: On" : "Alarm: Off")
-                    .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(draft.isEnabled ? Color.white : Color.white.opacity(0.70))
-            .padding(.horizontal, 14)
-            .frame(minHeight: 44)
-            .background {
-                Capsule()
-                    .fill(
-                        draft.isEnabled
-                            ? Color(red: 0.45, green: 0.25, blue: 0.90).opacity(0.85)
-                            : Color.white.opacity(0.08)
-                    )
-            }
-            .overlay {
-                Capsule()
-                    .stroke(
-                        draft.isEnabled
-                            ? Color(red: 0.72, green: 0.58, blue: 1).opacity(0.65)
-                            : Color.white.opacity(0.18),
-                        lineWidth: 1
-                    )
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("sleep.alarmToggle")
-        .accessibilityLabel("Tonight's alarm")
-        .accessibilityValue(draft.isEnabled ? "On" : "Off")
-        .accessibilityHint("Toggles tonight's alarm on or off")
+        AlarmEnabledToggle(
+            isEnabled: draft.isEnabled,
+            accessibilityIdentifier: "sleep.alarmToggle",
+            action: toggleAlarm
+        )
     }
 
     // MARK: - Segmented Switcher
@@ -370,7 +405,7 @@ struct SleepTabView: View {
 
                     Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
 
-                    wakeUpWindowRow(identifier: "sleep.wakeUpWindow")
+                    SleepWakeUpWindowRow(minutes: $draft.gentleWakeLeadMinutes, identifier: "sleep.wakeUpWindow")
                 }
             }
 
@@ -474,7 +509,7 @@ struct SleepTabView: View {
 
                     Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
 
-                    wakeUpWindowRow(identifier: "sleep.wakeUpWindow")
+                    SleepWakeUpWindowRow(minutes: $draft.gentleWakeLeadMinutes, identifier: "sleep.wakeUpWindow")
 
                     Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
 
@@ -600,34 +635,6 @@ struct SleepTabView: View {
         return "\(minutes) min before"
     }
 
-    private func wakeUpWindowRow(identifier: String = "sleep.wakeUpWindow") -> some View {
-        HStack {
-            Text("Wake-up window")
-                .font(AppFont.inter(size: 13, relativeTo: .footnote))
-                .foregroundStyle(Color.white.opacity(0.65))
-            Spacer()
-            Menu {
-                ForEach([5, 10, 15, 30], id: \.self) { minutes in
-                    Button("\(minutes) min") {
-                        draft.gentleWakeLeadMinutes = minutes
-                    }
-                }
-            } label: {
-                Text(wakeUpWindowLabel(draft.gentleWakeLeadMinutes))
-                    .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .medium))
-                    .foregroundStyle(Color(red: 0.72, green: 0.58, blue: 1))
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 8)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityIdentifier(identifier)
-        }
-    }
-
-    private func wakeUpWindowLabel(_ minutes: Int?) -> String {
-        "\(minutes ?? 15) min"
-    }
-
     var currentDraft: ScheduleUIModel {
         draft
     }
@@ -704,6 +711,48 @@ struct SleepTabView: View {
         }
     }
 
+    private func syncDraftFromModelIfClean(forceInitialize: Bool) {
+        var latest = model.tonightScheduleUIModel
+        if latest.gentleWakeLeadMinutes == nil {
+            latest.gentleWakeLeadMinutes = 15
+        }
+        if latest.isWakeOnly {
+            latest.updateWakeOnlyNextOccurrence()
+        }
+
+        if forceInitialize {
+            draft = latest
+            lastSyncedSchedule = latest
+            mode = latest.kind == .wakeOnly ? .wakeOnly : .sleep
+            isInitialized = true
+            return
+        }
+
+        if draft == lastSyncedSchedule || draft.id != latest.id {
+            draft = latest
+            lastSyncedSchedule = latest
+            mode = latest.kind == .wakeOnly ? .wakeOnly : .sleep
+            model.sleepTabDraft = nil
+            model.sleepTabLastSyncedSchedule = nil
+        } else if draft.isEnabled != latest.isEnabled {
+            draft.isEnabled = latest.isEnabled
+            lastSyncedSchedule?.isEnabled = latest.isEnabled
+            model.sleepTabDraft = draft
+            model.sleepTabLastSyncedSchedule = lastSyncedSchedule
+        }
+    }
+
+    private static func schedulesMatchIgnoringEnabled(
+        _ lhs: ScheduleUIModel,
+        _ rhs: ScheduleUIModel
+    ) -> Bool {
+        var normalizedLHS = lhs
+        var normalizedRHS = rhs
+        normalizedLHS.isEnabled = false
+        normalizedRHS.isEnabled = false
+        return normalizedLHS == normalizedRHS
+    }
+
     func toggleAlarm() {
         let newValue = !model.tonightScheduleUIModel.isEnabled
         AppHaptics.toggleChanged(
@@ -715,33 +764,25 @@ struct SleepTabView: View {
     }
 
     func saveAlarm() {
-        var enabledDraft = draft
-        enabledDraft.isEnabled = true
-        if enabledDraft.gentleWakeLeadMinutes == nil {
-            enabledDraft.gentleWakeLeadMinutes = 15
+        var updatedDraft = draft
+        if updatedDraft.gentleWakeLeadMinutes == nil {
+            updatedDraft.gentleWakeLeadMinutes = 15
         }
-        if enabledDraft.isWakeOnly {
-            enabledDraft.updateWakeOnlyNextOccurrence()
+        if updatedDraft.isWakeOnly {
+            updatedDraft.updateWakeOnlyNextOccurrence()
         }
-        draft = enabledDraft
+        draft = updatedDraft
+        lastSyncedSchedule = updatedDraft
+        model.sleepTabDraft = nil
+        model.sleepTabLastSyncedSchedule = nil
         AppHaptics.primaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)
-        let saved = model.saveTonightScheduleDraft(enabledDraft, immediate: true, autoStartUnwind: true)
-        guard saved else {
+        let accepted = model.saveTonightScheduleDraft(updatedDraft, immediate: true, autoStartUnwind: true)
+        guard accepted else {
             AppHaptics.warning(hapticsEnabled: model.settings?.hapticsEnabled != false)
-            return
-        }
-        AppHaptics.success(hapticsEnabled: model.settings?.hapticsEnabled != false)
-        model.feedbackMessage = "Tonight's alarm saved"
-        withAnimation(.easeInOut(duration: 0.2)) {
-            isSaveConfirmed = true
-        }
-        resetConfirmationTask?.cancel()
-        resetConfirmationTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.2)) {
                 isSaveConfirmed = false
             }
+            return
         }
     }
 }

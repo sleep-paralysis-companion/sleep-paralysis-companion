@@ -6,7 +6,23 @@ struct SleepParalysisCompanionApp: App {
 
     var body: some Scene {
         WindowGroup {
-            AppRootView(model: model)
+            #if DEBUG && SPC_ENV_DEVELOPMENT && targetEnvironment(simulator)
+                if let fixture = UITestMeReminderFixture.current {
+                    AppRootView(model: model)
+                        .environment(\.openURL, OpenURLAction { url in
+                            do {
+                                try fixture.recordSettingsOpen(url)
+                                return .handled
+                            } catch {
+                                return .discarded
+                            }
+                        })
+                } else {
+                    AppRootView(model: model)
+                }
+            #else
+                AppRootView(model: model)
+            #endif
         }
     }
 }

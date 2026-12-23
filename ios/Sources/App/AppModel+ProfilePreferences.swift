@@ -23,20 +23,28 @@ extension AppModel {
     }
 
     func updateDisplayName(_ value: String) {
-        guard let userID, var profile else { return }
+        guard let userID, let profile else { return }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 80 else {
             feedbackMessage = "Enter a display name between 1 and 80 characters."
             return
         }
-        profile.displayName = trimmed
-        profile.revision += 1
+        let profileID = profile.id
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await store.saveProfile(profile, userID: userID)
-                self.profile = profile
+                let updated = try await store.updateDisplayName(
+                    trimmed,
+                    profileID: profileID,
+                    userID: userID
+                )
+                guard self.userID == userID,
+                      self.profile?.id == profileID,
+                      updated.revision >= (self.profile?.revision ?? 0)
+                else { return }
+                self.profile = updated
             } catch {
+                guard self.userID == userID, self.profile?.id == profileID else { return }
                 feedbackMessage = "Your display name was not changed."
             }
         }
@@ -85,7 +93,7 @@ extension AppModel {
         partnerName: String,
         partnerPhoneNumber: String,
         hapticsEnabled: Bool? = nil
-    ) -> Bool {
+    ) async -> Bool {
         guard let userID, let profileID, var settings else { return false }
         let trimmedPhoneNumber = partnerPhoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = partnerName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -112,25 +120,19 @@ extension AppModel {
         }
         settings.updatedAt = Date()
         settings.revision += 1
-        let updatedSettings = settings
-        self.settings = updatedSettings
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                if let contact {
-                    try await store.savePartnerContact(contact, profileID: profileID, userID: userID)
-                } else {
-                    try await store.deletePartnerContact(profileID: profileID, userID: userID)
-                }
-                try await store.saveSettings(updatedSettings, userID: userID)
-                self.updatePartnerContact(contact)
-                feedbackMessage = "Preferences saved."
-            } catch {
+        do {
+            try await store.savePartnerCallPreferences(settings, contact: contact, userID: userID)
+            guard self.profileID == profileID, self.userID == userID else { return false }
+            self.settings = settings
+            updatePartnerContact(contact)
+            feedbackMessage = "Preferences saved."
+            return true
+        } catch {
+            if self.profileID == profileID, self.userID == userID {
                 feedbackMessage = "Your partner call settings were not saved."
             }
+            return false
         }
-        return true
     }
 
     func manageNotifications() {
@@ -147,6 +149,94 @@ extension AppModel {
             } catch {
                 feedbackMessage = "Notification permission could not be requested."
             }
+        }
+    }
+
+    func setBedtimeRemindersEnabled(_ enabled: Bool) {
+        guard let profileID, let settings, settings.profileID == profileID else { return }
+        let activeUserID = userID
+        Task { @MainActor [weak self] in
+            await self?.applyBedtimeReminderPreference(enabled, profileID: profileID, activeUserID: activeUserID)
+        }
+    }
+
+    func applyBedtimeReminderPreference(_ enabled: Bool, profileID: UUID, activeUserID: UUID?) async {
+        func isCurrentSession() -> Bool {
+            self.profileID == profileID && userID == activeUserID && settings?.profileID == profileID
+        }
+
+        let authorization = await reminders.authorizationState()
+        guard isCurrentSession() else { return }
+        reminderAuthorization = authorization
+        if enabled {
+            guard await ensureBedtimeReminderAuthorization(authorization, isCurrentSession: isCurrentSession) else {
+                return
+            }
+        }
+        do {
+            try await store.updateBedtimeRemindersEnabled(enabled, profileID: profileID)
+        } catch {
+            guard isCurrentSession() else { return }
+            feedbackMessage = "Couldn’t save your bedtime reminder preference. "
+                + "Your setting is unchanged. Please try again."
+            return
+        }
+        guard isCurrentSession(), var activeSettings = settings else { return }
+        activeSettings.bedtimeRemindersEnabled = enabled
+        settings = activeSettings
+        await reconcileBedtimeReminderPreference(enabled, profileID: profileID, isCurrentSession: isCurrentSession)
+    }
+
+    private func reconcileBedtimeReminderPreference(
+        _ enabled: Bool,
+        profileID: UUID,
+        isCurrentSession: () -> Bool
+    ) async {
+        do {
+            if enabled {
+                let currentSchedules = alarmSchedules.filter { $0.profileID == profileID }
+                _ = try await reminders.updateWithoutPrompt(currentSchedules)
+            } else {
+                try await reminders.removeAllAppCreatedAlarms()
+                guard isCurrentSession() else { return }
+                let remaining = await reminders.ownedPendingIdentifiers()
+                guard remaining.isEmpty else { throw Phase1ActionError.persistenceFailed }
+            }
+            guard isCurrentSession() else { return }
+            feedbackMessage = enabled ? "Bedtime reminders are on." : "Bedtime reminders are off."
+        } catch {
+            guard isCurrentSession() else { return }
+            feedbackMessage = enabled
+                ? "Bedtime reminders are on, but could not be scheduled. Try again later."
+                : "Bedtime reminders are off, but some notifications could not be removed. Try again later."
+        }
+    }
+
+    private func ensureBedtimeReminderAuthorization(
+        _ authorization: ReminderAuthorizationState,
+        isCurrentSession: () -> Bool
+    ) async -> Bool {
+        switch authorization {
+        case .denied:
+            feedbackMessage = Self.bedtimeReminderDeniedFeedback
+            return false
+        case .notDetermined:
+            do {
+                let requestedState = try await reminders.requestPermission()
+                guard isCurrentSession() else { return false }
+                reminderAuthorization = requestedState
+                guard requestedState == .authorized || requestedState == .provisional else {
+                    feedbackMessage = "Notification permission was declined. Bedtime reminders remain off."
+                    return false
+                }
+                return true
+            } catch {
+                guard isCurrentSession() else { return false }
+                feedbackMessage = "Notification permission could not be requested. Bedtime reminders remain off."
+                return false
+            }
+        default:
+            return true
         }
     }
 
