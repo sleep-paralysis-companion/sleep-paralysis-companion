@@ -286,6 +286,38 @@ extension LocalDatabase {
         }
     }
 
+    /// AUTH-1B.2 owner-scoped recovery of credential-parked operations.
+    /// Resets authRequired rows to pending after verified matching
+    /// authentication. The profile must already be bound to `owner`
+    /// (verified by activation before this runs); a mismatch throws
+    /// authorization and changes nothing. Identity, revisions,
+    /// idempotency keys, attempt history, and queue order are preserved;
+    /// only the parked state and its error bookkeeping are cleared.
+    /// Call only from the verified-authentication resume path — never for
+    /// a rejected candidate, a wrong account, or an offline-preserved
+    /// session. Returns the recovered count.
+    func recoverCredentialParkedOperations(profileID: UUID, owner: UUID, now: Date) throws -> Int {
+        try pool.write { database in
+            guard try String.fetchOne(
+                database,
+                sql: "SELECT accountUserID FROM local_profiles WHERE id = ?",
+                arguments: [profileID.uuidString]
+            ) == owner.uuidString else { throw RemoteMutationError.authorization }
+            try database.execute(
+                sql: """
+                UPDATE sync_operations
+                SET state = 'pending',
+                    lastErrorCategory = NULL,
+                    nextAttemptAt = NULL,
+                    updatedAt = ?
+                WHERE profileID = ? AND state = 'authRequired'
+                """,
+                arguments: [now.timeIntervalSince1970, profileID.uuidString]
+            )
+            return database.changesCount
+        }
+    }
+
     func saveOperation(_ operation: SynchronizationOperation) throws {
         try write { try SynchronizationOperationRecord(operation).update($0) }
     }

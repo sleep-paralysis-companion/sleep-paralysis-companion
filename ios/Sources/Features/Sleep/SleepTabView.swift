@@ -1,18 +1,9 @@
 import SwiftUI
 
-enum SleepTabMode: String, CaseIterable, Identifiable, Sendable {
-    case sleep
-    case wakeOnly
-
-    var id: String {
-        rawValue
-    }
-}
-
 struct SleepTabView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Bindable var model: AppModel
-    @State private var mode: SleepTabMode = .sleep
+    @State private var mode: ScheduleUIKind = .sleep
     @State private var draft: ScheduleUIModel = .newSleep
     @State private var lastSyncedSchedule: ScheduleUIModel?
     @State private var isInitialized = false
@@ -22,9 +13,6 @@ struct SleepTabView: View {
     init(model: AppModel, initialDraft: ScheduleUIModel? = nil) {
         self.model = model
         var latest = model.tonightScheduleUIModel
-        if latest.gentleWakeLeadMinutes == nil {
-            latest.gentleWakeLeadMinutes = 15
-        }
         if latest.isWakeOnly {
             latest.updateWakeOnlyNextOccurrence()
         }
@@ -33,9 +21,6 @@ struct SleepTabView: View {
         let synced: ScheduleUIModel
         if let initialDraft {
             var normalized = initialDraft
-            if normalized.gentleWakeLeadMinutes == nil {
-                normalized.gentleWakeLeadMinutes = 15
-            }
             if normalized.isWakeOnly {
                 normalized.updateWakeOnlyNextOccurrence()
             }
@@ -75,30 +60,30 @@ struct SleepTabView: View {
                     .padding(.top, 16)
                     .padding(.bottom, 10)
 
-                segmentedSwitcher
+                ScheduleModeSelector(selection: $mode, prefix: "sleep")
                     .padding(.horizontal, 20)
                     .padding(.bottom, 12)
 
                 TabView(selection: $mode) {
                     ScrollView {
-                        fullAlarmContent
+                        alarmContent(for: .sleep)
                             .padding(.horizontal, 20)
                             .padding(.top, 4)
                             .padding(.bottom, 20)
                     }
                     .scrollIndicators(.hidden)
-                    .tag(SleepTabMode.sleep)
+                    .tag(ScheduleUIKind.sleep)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("sleep.fullAlarmPage")
 
                     ScrollView {
-                        wakeOnlyContent
+                        alarmContent(for: .wakeOnly)
                             .padding(.horizontal, 20)
                             .padding(.top, 4)
                             .padding(.bottom, 20)
                     }
                     .scrollIndicators(.hidden)
-                    .tag(SleepTabMode.wakeOnly)
+                    .tag(ScheduleUIKind.wakeOnly)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("sleep.wakeOnlyPage")
                 }
@@ -141,9 +126,6 @@ struct SleepTabView: View {
                 draft.repeatWeekdaysMask = 0
                 draft.updateWakeOnlyNextOccurrence()
             }
-            if draft.gentleWakeLeadMinutes == nil {
-                draft.gentleWakeLeadMinutes = 15
-            }
         }
         .onChange(of: draft) { _, newDraft in
             if newDraft == lastSyncedSchedule {
@@ -170,9 +152,6 @@ struct SleepTabView: View {
                 draft.isEnabled = latest.isEnabled
             } else {
                 draft = latest
-                if draft.gentleWakeLeadMinutes == nil {
-                    draft.gentleWakeLeadMinutes = 15
-                }
                 if draft.isWakeOnly {
                     draft.updateWakeOnlyNextOccurrence()
                 }
@@ -264,187 +243,42 @@ struct SleepTabView: View {
         )
     }
 
-    // MARK: - Segmented Switcher
-
-    private var segmentedSwitcher: some View {
-        HStack(spacing: 0) {
-            Button {
-                AppHaptics.preparePageSnap()
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    mode = .sleep
-                }
-            } label: {
-                Text("Full Alarm (Bed + Wake)")
-                    .font(AppFont.inter(size: 12, relativeTo: .caption, weight: .semibold))
-                    .foregroundStyle(mode == .sleep ? Color.white : Color.white.opacity(0.55))
-                    .frame(maxWidth: .infinity, minHeight: 34)
-                    .background {
-                        if mode == .sleep {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color(red: 0.45, green: 0.25, blue: 0.90))
-                                .shadow(color: Color(red: 0.45, green: 0.25, blue: 0.90).opacity(0.45), radius: 5, y: 2)
-                        }
-                    }
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("sleep.segment.full")
-
-            Button {
-                AppHaptics.preparePageSnap()
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    mode = .wakeOnly
-                }
-            } label: {
-                Text("Wake Only")
-                    .font(AppFont.inter(size: 12, relativeTo: .caption, weight: .semibold))
-                    .foregroundStyle(mode == .wakeOnly ? Color.white : Color.white.opacity(0.55))
-                    .frame(maxWidth: .infinity, minHeight: 34)
-                    .background {
-                        if mode == .wakeOnly {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color(red: 0.45, green: 0.25, blue: 0.90))
-                                .shadow(color: Color(red: 0.45, green: 0.25, blue: 0.90).opacity(0.45), radius: 5, y: 2)
-                        }
-                    }
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("sleep.segment.wakeOnly")
-        }
-        .padding(3)
-        .background(Color.white.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .stroke(Color.white.opacity(0.12), lineWidth: 1)
-        }
-    }
-
-    // MARK: - Full Alarm Content (Screen A)
-
-    private var fullAlarmContent: some View {
+    private func alarmContent(for kind: ScheduleUIKind) -> some View {
         VStack(spacing: 14) {
-            // Bedtime Card with Stacked Wheel
-            ScheduleEditorCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Image(systemName: "moon.fill")
-                            .font(.system(size: 15, weight: .medium))
+            ScheduleAlarmFields(
+                draft: $draft,
+                kind: kind,
+                prefix: "sleep",
+                hapticsEnabled: model.settings?.hapticsEnabled != false
+            ) {
+                HStack {
+                    Text(kind == .wakeOnly ? "Alarm Sound" : "Wake Sound")
+                        .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.85))
+                    Spacer()
+                    Menu {
+                        ForEach(model.scheduleAudioOptions) { option in
+                            Button(option.title) {
+                                draft.wakeAudio = option
+                            }
+                        }
+                    } label: {
+                        Text("\(draft.wakeAudio.title) ›")
+                            .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .medium))
                             .foregroundStyle(Color(red: 0.72, green: 0.58, blue: 1))
-                        Text("BEDTIME")
-                            .font(AppFont.inter(size: 12, relativeTo: .caption, weight: .bold))
-                            .tracking(1.0)
-                            .foregroundStyle(Color(red: 0.82, green: 0.74, blue: 1))
-                        Spacer()
-                        Text(formatTime(hour: draft.bedtimeHour, minute: draft.bedtimeMinute))
-                            .font(AppFont.latoBold(size: 18, relativeTo: .headline))
-                            .foregroundStyle(.white)
+                            .padding(.vertical, 10)
+                            .padding(.horizontal, 8)
+                            .contentShape(Rectangle())
                     }
-
-                    ScheduleTimeWheelPicker(hour: $draft.bedtimeHour, minute: $draft.bedtimeMinute)
-                        .accessibilityIdentifier("sleep.bedtimeWheel")
-
-                    Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
-
-                    HStack {
-                        Text("Bedtime reminder")
-                            .font(AppFont.inter(size: 13, relativeTo: .footnote))
-                            .foregroundStyle(Color.white.opacity(0.65))
-                        Spacer()
-                        Menu {
-                            ForEach([0, 5, 10, 15, 30, 60], id: \.self) { minutes in
-                                Button(minutes == 0 ? "Off" : "\(minutes) min before") {
-                                    draft.bedtimeReminderLeadMinutes = minutes == 0 ? nil : minutes
-                                }
-                            }
-                        } label: {
-                            Text(reminderLabel(draft.bedtimeReminderLeadMinutes))
-                                .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .medium))
-                                .foregroundStyle(Color(red: 0.72, green: 0.58, blue: 1))
-                                .padding(.vertical, 10)
-                                .padding(.horizontal, 8)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityIdentifier("sleep.bedtimeReminder")
-                    }
+                    .accessibilityIdentifier("sleep.soundSelector")
                 }
             }
 
-            // Wake Up Card with Stacked Wheel
-            ScheduleEditorCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Image(systemName: "sun.max.fill")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(Color(red: 1.0, green: 0.67, blue: 0.24))
-                        Text("WAKE UP TIME")
-                            .font(AppFont.inter(size: 12, relativeTo: .caption, weight: .bold))
-                            .tracking(1.0)
-                            .foregroundStyle(Color(red: 1.0, green: 0.82, blue: 0.54))
-                        Spacer()
-                        Text(formatTime(hour: draft.wakeHour, minute: draft.wakeMinute))
-                            .font(AppFont.latoBold(size: 18, relativeTo: .headline))
-                            .foregroundStyle(.white)
-                    }
-
-                    ScheduleTimeWheelPicker(hour: $draft.wakeHour, minute: $draft.wakeMinute)
-                        .accessibilityIdentifier("sleep.wakeWheel")
-
-                    Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
-
-                    HStack {
-                        Text("Quick adjust")
-                            .font(AppFont.inter(size: 13, relativeTo: .footnote))
-                            .foregroundStyle(Color.white.opacity(0.65))
-                        Spacer()
-                        HStack(spacing: 8) {
-                            quickStepButton("-15m", delta: -15)
-                            quickStepButton("+15m", delta: 15)
-                            quickStepButton("+30m", delta: 30)
-                        }
-                    }
-
-                    Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
-
-                    SleepWakeUpWindowRow(minutes: $draft.gentleWakeLeadMinutes, identifier: "sleep.wakeUpWindow")
-                }
-            }
-
-            // Repeat Days and Wake Sound Card
-            ScheduleEditorCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("Repeat Days")
-                            .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.85))
-                        Spacer()
-                    }
-
-                    WeekdaySelector(mask: $draft.repeatWeekdaysMask)
-
-                    Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
-
-                    HStack {
-                        Text("Wake Sound")
-                            .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.85))
-                        Spacer()
-                        Menu {
-                            ForEach(model.scheduleAudioOptions) { option in
-                                Button(option.title) {
-                                    draft.wakeAudio = option
-                                }
-                            }
-                        } label: {
-                            Text("\(draft.wakeAudio.title) ›")
-                                .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .medium))
-                                .foregroundStyle(Color(red: 0.72, green: 0.58, blue: 1))
-                                .padding(.vertical, 10)
-                                .padding(.horizontal, 8)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityIdentifier("sleep.soundSelector")
-                    }
-                }
+            if kind == .wakeOnly {
+                Text("Swipe right to return to Full Alarm")
+                    .font(AppFont.inter(size: 12, relativeTo: .footnote))
+                    .foregroundStyle(Color.white.opacity(0.45))
+                    .padding(.top, 4)
             }
 
             // Manage all schedules link
@@ -463,176 +297,6 @@ struct SleepTabView: View {
             .accessibilityLabel("Manage sleep schedules")
             .accessibilityIdentifier("home.editSchedule")
         }
-    }
-
-    // MARK: - Wake Only Content (Screen B)
-
-    private var wakeOnlyContent: some View {
-        VStack(spacing: 14) {
-            ScheduleEditorCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Image(systemName: "clock.fill")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(Color(red: 1.0, green: 0.67, blue: 0.24))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("WAKE ONLY ALARM")
-                                .font(AppFont.inter(size: 12, relativeTo: .caption, weight: .bold))
-                                .tracking(1.0)
-                                .foregroundStyle(Color(red: 1.0, green: 0.82, blue: 0.54))
-                            Text("Single wake alarm without bedtime tracking")
-                                .font(AppFont.inter(size: 11, relativeTo: .caption2))
-                                .foregroundStyle(Color.white.opacity(0.55))
-                        }
-                        Spacer()
-                        Text(formatTime(hour: draft.wakeHour, minute: draft.wakeMinute))
-                            .font(AppFont.latoBold(size: 20, relativeTo: .headline))
-                            .foregroundStyle(.white)
-                    }
-
-                    ScheduleTimeWheelPicker(hour: $draft.wakeHour, minute: $draft.wakeMinute)
-                        .accessibilityIdentifier("sleep.wakeOnlyWheel")
-
-                    Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
-
-                    HStack {
-                        Text("Quick adjust")
-                            .font(AppFont.inter(size: 13, relativeTo: .footnote))
-                            .foregroundStyle(Color.white.opacity(0.65))
-                        Spacer()
-                        HStack(spacing: 8) {
-                            quickStepButton("-15m", delta: -15)
-                            quickStepButton("+15m", delta: 15)
-                            quickStepButton("+30m", delta: 30)
-                        }
-                    }
-
-                    Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
-
-                    SleepWakeUpWindowRow(minutes: $draft.gentleWakeLeadMinutes, identifier: "sleep.wakeUpWindow")
-
-                    Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
-
-                    HStack {
-                        Text("Occurrence")
-                            .font(AppFont.inter(size: 13, relativeTo: .subheadline))
-                            .foregroundStyle(Color.white.opacity(0.75))
-                        Spacer()
-                        Text(occurrenceLabel)
-                            .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.72, green: 0.58, blue: 1))
-                    }
-                    .padding(.vertical, 2)
-
-                    Divider().overlay(Color(red: 0.35, green: 0.28, blue: 0.60).opacity(0.30))
-
-                    HStack {
-                        Text("Alarm Sound")
-                            .font(AppFont.inter(size: 13, relativeTo: .subheadline))
-                            .foregroundStyle(Color.white.opacity(0.75))
-                        Spacer()
-                        Menu {
-                            ForEach(model.scheduleAudioOptions) { option in
-                                Button(option.title) {
-                                    draft.wakeAudio = option
-                                }
-                            }
-                        } label: {
-                            Text("\(draft.wakeAudio.title) ›")
-                                .font(AppFont.inter(size: 13, relativeTo: .subheadline, weight: .medium))
-                                .foregroundStyle(Color(red: 0.72, green: 0.58, blue: 1))
-                                .padding(.vertical, 10)
-                                .padding(.horizontal, 8)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityIdentifier("sleep.soundSelector")
-                    }
-                }
-            }
-
-            Text("Swipe left to return to Full Sleep Schedule")
-                .font(AppFont.inter(size: 12, relativeTo: .footnote))
-                .foregroundStyle(Color.white.opacity(0.45))
-                .padding(.top, 4)
-
-            Button {
-                model.open(.alarmHistory)
-            } label: {
-                Text("Manage all schedules in History ›")
-                    .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .medium))
-                    .foregroundStyle(Color(red: 0.72, green: 0.58, blue: 1).opacity(0.9))
-                    .underline()
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Manage sleep schedules")
-            .accessibilityIdentifier("home.editSchedule")
-        }
-    }
-
-    // MARK: - Helpers
-
-    private var occurrenceLabel: String {
-        if let oneTimeDate = draft.oneTimeDate {
-            let calendar = Calendar.current
-            let period = draft.wakeHour < 12 ? "Morning" : (draft.wakeHour < 17 ? "Afternoon" : "Evening")
-            if calendar.isDateInTomorrow(oneTimeDate) {
-                return "Tomorrow \(period) (One-Time)"
-            } else if calendar.isDateInToday(oneTimeDate) {
-                return "Today \(period) (One-Time)"
-            } else {
-                return "\(oneTimeDate.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())) (One-Time)"
-            }
-        } else if draft.repeatWeekdaysMask != 0 {
-            return "Repeats on selected days"
-        } else {
-            return "Tomorrow Morning (One-Time)"
-        }
-    }
-
-    private func quickStepButton(_ title: String, delta: Int) -> some View {
-        Button {
-            adjustWakeTime(by: delta)
-        } label: {
-            Text(title)
-                .font(AppFont.inter(size: 12, relativeTo: .caption, weight: .semibold))
-                .foregroundStyle(Color(red: 0.82, green: 0.74, blue: 1))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("sleep.quickStep.\(delta > 0 ? "plus" : "minus")\(abs(delta))")
-    }
-
-    private func adjustWakeTime(by deltaMinutes: Int) {
-        let totalMinutes = (draft.wakeHour * 60 + draft.wakeMinute + deltaMinutes) % (24 * 60)
-        let nonNegativeMinutes = (totalMinutes + 24 * 60) % (24 * 60)
-        draft.wakeHour = nonNegativeMinutes / 60
-        draft.wakeMinute = nonNegativeMinutes % 60
-        if draft.isWakeOnly {
-            draft.updateWakeOnlyNextOccurrence()
-        }
-        AppHaptics.stepAdjustment(
-            direction: deltaMinutes > 0 ? .increase : .decrease,
-            hapticsEnabled: model.settings?.hapticsEnabled != false
-        )
-    }
-
-    private func formatTime(hour: Int, minute: Int) -> String {
-        let displayedHour = ((hour + 11) % 12) + 1
-        let isPM = hour >= 12
-        return String(format: "%d:%02d %@", displayedHour, minute, isPM ? "PM" : "AM")
-    }
-
-    private func reminderLabel(_ minutes: Int?) -> String {
-        guard let minutes, minutes > 0 else { return "Off" }
-        return "\(minutes) min before"
     }
 
     var currentDraft: ScheduleUIModel {
@@ -713,9 +377,6 @@ struct SleepTabView: View {
 
     private func syncDraftFromModelIfClean(forceInitialize: Bool) {
         var latest = model.tonightScheduleUIModel
-        if latest.gentleWakeLeadMinutes == nil {
-            latest.gentleWakeLeadMinutes = 15
-        }
         if latest.isWakeOnly {
             latest.updateWakeOnlyNextOccurrence()
         }
@@ -765,9 +426,6 @@ struct SleepTabView: View {
 
     func saveAlarm() {
         var updatedDraft = draft
-        if updatedDraft.gentleWakeLeadMinutes == nil {
-            updatedDraft.gentleWakeLeadMinutes = 15
-        }
         if updatedDraft.isWakeOnly {
             updatedDraft.updateWakeOnlyNextOccurrence()
         }

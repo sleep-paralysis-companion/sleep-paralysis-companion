@@ -18,6 +18,16 @@ enum AlarmScheduleSavePhase: Sendable {
     case afterSQLiteCommitBeforeQueue
 }
 
+/// Test-only interception stages for `IntegratedPhase1Store.resume`
+/// (AUTH-1B.2): `willActivate` fires after the accepted identity write but
+/// before the transactional activation guard; `willSnapshot` fires after
+/// enqueue/recovery but before the snapshot and before the background worker
+/// starts. Production never sets the hook.
+enum Phase1ResumeStage: String, Sendable {
+    case willActivate
+    case willSnapshot
+}
+
 enum AlarmScheduleSaveError: Error {
     case postCommitSyncQueueFailed(committed: AlarmSchedule, underlying: Error)
 }
@@ -30,7 +40,42 @@ actor IntegratedPhase1Store {
     private let alarmSaveHook: (@Sendable (AlarmScheduleSavePhase, AlarmSchedule) async throws -> Void)?
     private var database: LocalDatabase?
     private var pendingSyncTask: Task<Void, Never>?
+    private var pendingSyncTarget: (profileID: UUID, userID: UUID)?
+    private var pendingSyncGeneration: UInt64?
+    private var syncGeneration: UInt64 = 0
     private var needsAdditionalSyncPass = false
+    /// AUTH-1C: latest resume attempt registered with this store. A
+    /// superseded resume stops before snapshot/worker side effects.
+    private var latestResumeAttemptID: UUID?
+    private var resumeInterception: (@Sendable (Phase1ResumeStage) async throws -> Void)?
+    private var profileLookupInterception: (@Sendable () async throws -> Void)?
+    private var exportDirectoryEpoch: UInt64 = 0
+    private var exportFileOperations: StructuredExportFileOperations = .live
+    private var exportInterception: (@Sendable () async throws -> Void)?
+
+    /// Test-only interception for post-acceptance activation faults
+    /// (AUTH-1B.2). Nil in production.
+    func setResumeInterception(_ hook: (@Sendable (Phase1ResumeStage) async throws -> Void)?) {
+        resumeInterception = hook
+    }
+
+    /// Test-only interception for read-only profile lookup faults (AUTH-2.2).
+    /// Nil in production.
+    func setProfileLookupInterception(_ hook: (@Sendable () async throws -> Void)?) {
+        profileLookupInterception = hook
+    }
+
+    /// Test-only file-operation seam for structured export removal faults
+    /// (AUTH-2.2.1). Defaults to `.live` in production.
+    func setExportFileOperations(_ operations: StructuredExportFileOperations) {
+        exportFileOperations = operations
+    }
+
+    /// Test-only interception fired after reading the export snapshot and
+    /// before creating the ZIP archive (AUTH-2.2.1). Nil in production.
+    func setExportInterception(_ hook: (@Sendable () async throws -> Void)?) {
+        exportInterception = hook
+    }
 
     init(
         location: LocalStoreLocation,
@@ -46,23 +91,98 @@ actor IntegratedPhase1Store {
         self.alarmSaveHook = alarmSaveHook
     }
 
-    func resume(session: AuthenticationSessionMaterial) async throws -> Phase1ResumeSnapshot {
+    /// AUTH-2 read-only entry hint from the saved local profile binding.
+    func savedAccountEntryHint() async throws -> SavedAccountEntryHint {
+        try await databaseInstance().savedAccountEntryHint()
+    }
+
+    /// Read-only profile lookup for deletion-cleanup retry (AUTH-2.1):
+    /// resolves the profile that still owns local artifacts when the
+    /// in-memory session is already closed. Performs no writes.
+    func profileID(forAccountUserID userID: UUID) async throws -> UUID? {
+        if let profileLookupInterception {
+            try await profileLookupInterception()
+        }
+        return try await databaseInstance().profileID(forAccountUserID: userID)
+    }
+
+    /// AUTH-1B local preparation: validates a sign-in candidate against
+    /// the protected profile without any durable side effect — no profile
+    /// creation, no queue enqueue, no snapshot, and no background sync.
+    /// `resume` re-checks the same guard transactionally on acceptance.
+    func validateAuthenticatedCandidate(session: AuthenticationSessionMaterial) async throws {
         let database = try databaseInstance()
+        if let owner = try await database.firstProfileAccountUserID(), owner != session.userID {
+            throw AuthenticationError.wrongAccount
+        }
+    }
+
+    /// - Parameter credentialRecovery: recover credential-parked
+    ///   operations (AUTH-1B.2). True only when the caller holds verified
+    ///   matching authentication: interactive sign-in acceptance, or a
+    ///   fresh/refreshed restore. False for offline-preserved sessions and
+    ///   by default, so rejected candidates can never trigger recovery.
+    ///   Runs after the transactional ownership guard, before new work is
+    ///   enqueued, so recovered work keeps its queue order. A failed write
+    ///   leaves the original queue intact for the next verified launch.
+    func resume(
+        session: AuthenticationSessionMaterial,
+        credentialRecovery: Bool = false,
+        attemptID: UUID? = nil
+    ) async throws -> Phase1ResumeSnapshot {
+        if let attemptID {
+            latestResumeAttemptID = attemptID
+        }
+        let database = try databaseInstance()
+        if let resumeInterception {
+            try await resumeInterception(.willActivate)
+        }
+        try checkResumeAttempt(attemptID)
         let profile = try await database.activateAuthenticatedProfile(
             userID: session.userID,
             provider: session.provider,
             sessionExpiresAt: session.expiresAt,
             now: Date()
         )
+        if credentialRecovery {
+            _ = try? await database.recoverCredentialParkedOperations(
+                profileID: profile.id,
+                owner: session.userID,
+                now: Date()
+            )
+        }
         try await enqueueInitialRemoteState(database: database, profile: profile)
         if remote != nil {
             // Recovery is transactional and optional. A busy worker or a failed write
             // leaves the original queue intact for the next launch.
             try? await database.prepareLegacySettingsRecovery(profileID: profile.id, owner: session.userID)
         }
+        if let resumeInterception {
+            try await resumeInterception(.willSnapshot)
+        }
+        // AUTH-1C: a resume superseded while snapshot preparation was
+        // suspended stops here — no snapshot, no background worker, and
+        // no publication for the stale attempt.
+        try checkResumeAttempt(attemptID)
         let snapshot = try await snapshot(profile: profile, userID: session.userID)
+        try checkResumeAttempt(attemptID)
         launchBackgroundSync(profileID: profile.id, userID: session.userID)
         return snapshot
+    }
+
+    private func checkResumeAttempt(_ attemptID: UUID?) throws {
+        // Cooperative cancellation (logout, superseding activation, newer
+        // failed/cancelled provider attempt) must stop a parked resume even
+        // when no newer store attempt has registered. Providers and gates
+        // may ignore task cancellation, so every post-suspension boundary
+        // checks both ownership and cancellation.
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+        guard let attemptID, let latestResumeAttemptID, latestResumeAttemptID != attemptID else {
+            return
+        }
+        throw CancellationError()
     }
 
     func saveDraft(_ draft: QuestionnaireDraft) async throws {
@@ -278,9 +398,7 @@ actor IntegratedPhase1Store {
             entityID: value.id,
             revision: value.revision
         )
-        Task { [weak self] in
-            await self?.synchronizePending(profileID: value.profileID, userID: userID)
-        }
+        launchBackgroundSync(profileID: value.profileID, userID: userID)
     }
 
     func saveProfile(_ profile: LocalProfile, userID: UUID) async throws {
@@ -381,6 +499,8 @@ actor IntegratedPhase1Store {
         appVersion: String,
         directory: URL
     ) async throws -> ExportArtifact {
+        let startEpoch = exportDirectoryEpoch
+        try Task.checkCancellation()
         let snapshot = try await databaseInstance().exportSnapshot(
             appVersion: appVersion,
             policyVersions: ["persona_routing": PersonaRouting.initialRuleVersion],
@@ -388,13 +508,29 @@ actor IntegratedPhase1Store {
             authenticatedUserID: userID,
             scope: .lastSyncedLocalSnapshot
         )
-        let service = LocalExportService(
-            clock: SystemPhase1BClock(),
-            identifier: SystemIdentifierGenerator(),
-            protection: SystemProtectedFileApplicator()
-        )
+        try Task.checkCancellation()
+        guard exportDirectoryEpoch == startEpoch else {
+            throw CancellationError()
+        }
+        if let exportInterception {
+            try await exportInterception()
+        }
+        try Task.checkCancellation()
+        guard exportDirectoryEpoch == startEpoch else {
+            throw CancellationError()
+        }
+        let service = exportService()
         let artifact = try service.create(snapshot: snapshot, profileID: profileID, in: directory)
-        try await databaseInstance().saveExportMetadata(artifact.metadata)
+        do {
+            try await databaseInstance().saveExportMetadata(artifact.metadata)
+        } catch {
+            try? service.remove(artifact.archiveURL)
+            throw error
+        }
+        guard !Task.isCancelled, exportDirectoryEpoch == startEpoch else {
+            try? service.remove(artifact.archiveURL)
+            throw CancellationError()
+        }
         return artifact
     }
 
@@ -414,9 +550,30 @@ actor IntegratedPhase1Store {
         try exportService().remove(url)
     }
 
+    /// Invalidates any overlapping export writers at the store boundary and
+    /// removes all app-owned temporary structured exports, propagating errors
+    /// (AUTH-2.2.1).
+    func removeAllStructuredExports(in directory: URL) throws {
+        exportDirectoryEpoch &+= 1
+        try exportService().removeAll(in: directory)
+    }
+
     func deleteAllLocalData(userID: UUID) async throws {
+        pauseBackgroundSync()
         try await preferences.delete(userID: userID)
         try await databaseInstance().deleteAllLocalData()
+    }
+
+    /// Scoped local-data deletion (AUTH-2.2): verifies database ownership
+    /// before removing the target profile or its preferences, so a conflicting
+    /// replacement profile is never wiped.
+    func deleteLocalData(expectedUserID: UUID, expectedProfileID: UUID) async throws {
+        pauseBackgroundSync()
+        try await databaseInstance().deleteLocalData(
+            expectedUserID: expectedUserID,
+            expectedProfileID: expectedProfileID
+        )
+        try await preferences.delete(userID: expectedUserID)
     }
 
     private func snapshot(
@@ -537,49 +694,75 @@ actor IntegratedPhase1Store {
         )
     }
 
+    func pauseBackgroundSync() {
+        syncGeneration &+= 1
+        needsAdditionalSyncPass = false
+        pendingSyncTask?.cancel()
+        pendingSyncTask = nil
+        pendingSyncTarget = nil
+        pendingSyncGeneration = nil
+    }
+
     private func launchBackgroundSync(profileID: UUID, userID: UUID) {
         if pendingSyncTask != nil {
-            needsAdditionalSyncPass = true
-            return
+            if pendingSyncTarget?.profileID == profileID, pendingSyncTarget?.userID == userID {
+                needsAdditionalSyncPass = true
+                return
+            }
+            pauseBackgroundSync()
         }
+        let generation = syncGeneration
+        pendingSyncTarget = (profileID: profileID, userID: userID)
+        pendingSyncGeneration = generation
         pendingSyncTask = Task { [weak self] in
             guard let self else { return }
             repeat {
-                await self.clearAdditionalSyncPassFlag()
-                await self.synchronizePending(profileID: profileID, userID: userID)
-            } while await self.consumeAdditionalSyncPassFlag()
-            await self.clearPendingSyncTask()
+                await self.clearAdditionalSyncPassFlag(for: generation)
+                await self.synchronizePending(profileID: profileID, userID: userID, expectedGeneration: generation)
+            } while await self.consumeAdditionalSyncPassFlag(for: generation)
+            await self.clearPendingSyncTask(for: generation)
         }
     }
 
-    private func clearAdditionalSyncPassFlag() {
-        needsAdditionalSyncPass = false
+    private func isSyncGenerationCurrent(_ generation: UInt64) -> Bool {
+        syncGeneration == generation
     }
 
-    private func consumeAdditionalSyncPassFlag() -> Bool {
-        let value = needsAdditionalSyncPass
-        needsAdditionalSyncPass = false
-        return value
+    private func clearAdditionalSyncPassFlag(for generation: UInt64) {
+        if syncGeneration == generation {
+            needsAdditionalSyncPass = false
+        }
     }
 
-    private func clearPendingSyncTask() {
+    private func consumeAdditionalSyncPassFlag(for generation: UInt64) -> Bool {
+        guard syncGeneration == generation, !Task.isCancelled else { return false }
+        defer { needsAdditionalSyncPass = false }
+        return needsAdditionalSyncPass
+    }
+
+    private func clearPendingSyncTask(for generation: UInt64) {
+        guard pendingSyncGeneration == generation else { return }
         pendingSyncTask = nil
+        pendingSyncTarget = nil
+        pendingSyncGeneration = nil
     }
 
-    private func synchronizePending(profileID: UUID, userID: UUID) async {
+    private func synchronizePending(profileID: UUID, userID: UUID, expectedGeneration: UInt64? = nil) async {
         guard let remote, let database = try? databaseInstance() else { return }
+        let generation = expectedGeneration ?? syncGeneration
         let engine = SynchronizationEngine(
             database: database,
             payloadProvider: LocalDatabaseOutboundPayloadProvider(database: database),
             remote: remote,
             clock: SystemPhase1BClock(),
-            random: SystemUnitIntervalRandom()
+            random: SystemUnitIntervalRandom(),
+            authorizationCheck: { [weak self] in
+                guard let self, await self.isSyncGenerationCurrent(generation) else { throw SyncFenceError.staleOwner }
+            }
         )
         for _ in 0 ..< 50 {
-            guard await (try? engine.synchronizeNext(
-                profileID: profileID,
-                authenticatedUserID: userID
-            )) == true else {
+            guard !Task.isCancelled, syncGeneration == generation else { return }
+            guard await (try? engine.synchronizeNext(profileID: profileID, authenticatedUserID: userID)) == true else {
                 return
             }
         }
@@ -600,35 +783,8 @@ actor IntegratedPhase1Store {
         LocalExportService(
             clock: SystemPhase1BClock(),
             identifier: SystemIdentifierGenerator(),
-            protection: SystemProtectedFileApplicator()
+            protection: SystemProtectedFileApplicator(),
+            fileOperations: exportFileOperations
         )
-    }
-}
-
-actor AccountBoundPreferencesStore {
-    private let keychain: any KeychainClient
-    private let service = "app.sleepcompanion.spc.phase1.preferences"
-
-    init(keychain: any KeychainClient = SystemKeychainClient()) {
-        self.keychain = keychain
-    }
-
-    func read(userID: UUID) throws -> SleepSchedule? {
-        guard let data = try keychain.read(service: service, account: userID.uuidString) else {
-            return nil
-        }
-        return try JSONDecoder().decode(SleepSchedule.self, from: data)
-    }
-
-    func write(_ schedule: SleepSchedule, userID: UUID) throws {
-        try keychain.write(
-            JSONEncoder().encode(schedule),
-            service: service,
-            account: userID.uuidString
-        )
-    }
-
-    func delete(userID: UUID) throws {
-        try keychain.delete(service: service, account: userID.uuidString)
     }
 }

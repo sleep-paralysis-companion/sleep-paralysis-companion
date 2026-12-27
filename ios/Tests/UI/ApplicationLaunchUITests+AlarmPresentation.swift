@@ -288,11 +288,30 @@ extension ApplicationLaunchUITests {
         XCTAssertTrue(addButton.waitForExistence(timeout: 5))
         addButton.tap()
         XCTAssertTrue(app.otherElements["schedule.editor"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["schedule.editor.segment.full"].exists)
+        XCTAssertTrue(app.buttons["schedule.editor.segment.wakeOnly"].exists)
+        XCTAssertEqual(app.buttons["schedule.editor.enabled"].value as? String, "Off")
+        capture("manage-new-full-alarm", app: app)
+        let finalWake = app.switches["schedule.editor.finalWakeAlarm"].firstMatch
+        XCTAssertTrue(finalWake.waitForExistence(timeout: 5))
+        makeHittable(finalWake, in: app)
+        XCTAssertEqual(finalWake.value as? String, "1")
+        finalWake.tap()
+        XCTAssertEqual(finalWake.value as? String, "0")
+        let window = app.buttons["schedule.editor.wakeUpWindow"]
+        makeHittable(window, in: app)
+        window.tap()
+        app.buttons["Off"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Both wake sounds are off."].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["schedule.editor.quickStep.plus15"].exists)
+        capture("manage-wake-sounds-off", app: app)
 
         let nameField = app.textFields["schedule.editor.name"]
         XCTAssertTrue(nameField.waitForExistence(timeout: 5))
+        makeHittable(nameField, in: app)
         nameField.tap()
         nameField.typeText("Morning Calm")
+        nameField.typeText("\n")
 
         let wheels = app.pickerWheels
         XCTAssertEqual(wheels.count, 6)
@@ -330,6 +349,20 @@ extension ApplicationLaunchUITests {
         manageAfter.tap()
         XCTAssertTrue(app.otherElements["schedule.alarmHistory"].waitForExistence(timeout: 8))
         XCTAssertTrue(waitForExistenceByScrolling(app.staticTexts["Morning Calm"], in: app))
+        let savedName = app.staticTexts["Morning Calm"]
+        makeHittable(savedName, in: app)
+        savedName.tap()
+        let restored = app.switches["schedule.editor.finalWakeAlarm"].firstMatch
+        XCTAssertTrue(restored.waitForExistence(timeout: 5))
+        XCTAssertEqual(restored.value as? String, "0")
+        XCTAssertEqual(app.buttons["schedule.editor.wakeUpWindow"].value as? String, "Off")
+        app.buttons["schedule.editor.segment.wakeOnly"].tap()
+        XCTAssertTrue(app.staticTexts["schedule.editor.wakeOnlyExplanation"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.pickerWheels.count, 3)
+        XCTAssertEqual(restored.value as? String, "0")
+        capture("manage-edit-wake-only", app: app)
+        app.buttons["schedule.editor.back"].tap()
+        XCTAssertTrue(app.otherElements["schedule.alarmHistory"].waitForExistence(timeout: 5))
         app.terminate()
     }
 

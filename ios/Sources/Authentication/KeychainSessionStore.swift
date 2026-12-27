@@ -123,17 +123,20 @@ nonisolated struct KeychainSessionStore: SessionSecretStore {
     private let service: String
     private let identityAccount: String
     private let legacyAccount: String
+    private let deletionCleanupAccount: String
 
     init(
         keychain: any KeychainClient,
         service: String = SessionKeychainIdentity.service,
         identityAccount: String = SessionKeychainIdentity.identityAccount,
-        legacyAccount: String = SessionKeychainIdentity.legacyAccount
+        legacyAccount: String = SessionKeychainIdentity.legacyAccount,
+        deletionCleanupAccount: String = SessionKeychainIdentity.deletionCleanupAccount
     ) {
         self.keychain = keychain
         self.service = service
         self.identityAccount = identityAccount
         self.legacyAccount = legacyAccount
+        self.deletionCleanupAccount = deletionCleanupAccount
     }
 
     func readIdentity() throws -> AuthenticationIdentityRecord? {
@@ -171,8 +174,36 @@ nonisolated struct KeychainSessionStore: SessionSecretStore {
         try keychain.delete(service: service, account: legacyAccount)
     }
 
+    func deleteIdentity() throws {
+        try keychain.delete(service: service, account: identityAccount)
+    }
+
     func delete() throws {
         try keychain.delete(service: service, account: identityAccount)
         try keychain.delete(service: service, account: legacyAccount)
+    }
+
+    func readDeletionCleanupState() throws -> LocalDeletionCleanupRecord? {
+        guard let data = try keychain.read(service: service, account: deletionCleanupAccount) else {
+            return nil
+        }
+        do {
+            return try JSONDecoder().decode(LocalDeletionCleanupRecord.self, from: data)
+        } catch {
+            throw AuthenticationError.keychainFailure
+        }
+    }
+
+    func writeDeletionCleanupState(_ state: LocalDeletionCleanupRecord) throws {
+        do {
+            let data = try JSONEncoder().encode(state)
+            try keychain.write(data, service: service, account: deletionCleanupAccount)
+        } catch {
+            throw AuthenticationError.keychainFailure
+        }
+    }
+
+    func deleteDeletionCleanupState() throws {
+        try keychain.delete(service: service, account: deletionCleanupAccount)
     }
 }

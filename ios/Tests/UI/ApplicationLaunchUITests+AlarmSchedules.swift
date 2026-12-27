@@ -44,6 +44,19 @@ extension ApplicationLaunchUITests {
             XCTAssertTrue(app.otherElements["schedule.alarmHistory"].waitForExistence(timeout: 8))
         }
 
+        func showWakeWheels() {
+            let wheel = app.otherElements["schedule.editor.wakeWheel"]
+            XCTAssertTrue(wheel.waitForExistence(timeout: 5))
+            // Drag the gutter so a shorter viewport doesn't turn the bedtime picker.
+            let scroll = app.scrollViews.containing(.other, identifier: "schedule.editor.wakeWheel").firstMatch
+            if wheel.frame.maxY > scroll.frame.maxY {
+                let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.8))
+                let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.48))
+                start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
+            XCTAssertTrue(scroll.frame.contains(wheel.frame))
+        }
+
         func addSchedule(name: String, wakeHour12: String, wakeMinute: String, period: String) {
             openManageSchedules()
             let addButton = app.buttons["schedule.history.add"]
@@ -51,24 +64,20 @@ extension ApplicationLaunchUITests {
             addButton.tap()
             XCTAssertTrue(app.otherElements["schedule.editor"].waitForExistence(timeout: 5))
 
-            let nameField = app.textFields["schedule.editor.name"]
-            XCTAssertTrue(nameField.waitForExistence(timeout: 5))
-            nameField.tap()
-            if let existing = nameField.value as? String, !existing.isEmpty {
-                let deleteString = String(repeating: XCUIKeyboardKey.delete.rawValue, count: existing.count)
-                nameField.typeText(deleteString)
-            }
-            nameField.typeText(name)
-
             XCTAssertTrue(app.pickerWheels.firstMatch.waitForExistence(timeout: 5))
             XCTAssertEqual(app.pickerWheels.count, 6, "Expected 6 picker wheels in schedule editor for \(name)")
             let wakeHourWheel = app.pickerWheels.element(boundBy: 3)
             let wakeMinuteWheel = app.pickerWheels.element(boundBy: 4)
             let wakePeriodWheel = app.pickerWheels.element(boundBy: 5)
-            makeHittable(wakeHourWheel, in: app)
+            showWakeWheels()
             wakeHourWheel.adjust(toPickerWheelValue: wakeHour12)
             wakeMinuteWheel.adjust(toPickerWheelValue: wakeMinute)
             wakePeriodWheel.adjust(toPickerWheelValue: period)
+            let nameField = app.textFields["schedule.editor.name"]
+            XCTAssertTrue(nameField.waitForExistence(timeout: 5))
+            nameField.tap()
+            nameField.typeText(name)
+            nameField.typeText("\n")
             app.buttons["schedule.editor.headerSave"].tap()
             acceptNotificationPermissionIfNeeded()
 
@@ -104,7 +113,7 @@ extension ApplicationLaunchUITests {
         XCTAssertTrue(app.pickerWheels.firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(app.pickerWheels.count, 6, "Expected 6 picker wheels when editing Beta")
         let betaWakeMinuteWheel = app.pickerWheels.element(boundBy: 4)
-        makeHittable(betaWakeMinuteWheel, in: app)
+        showWakeWheels()
         betaWakeMinuteWheel.adjust(toPickerWheelValue: "25")
         app.buttons["schedule.editor.headerSave"].tap()
         let playerBack = app.buttons["audioPlayer.back"]

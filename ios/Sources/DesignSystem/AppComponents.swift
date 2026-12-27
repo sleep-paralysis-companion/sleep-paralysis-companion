@@ -114,6 +114,9 @@ struct AppStateView: View {
     let systemImage: String
     let actionTitle: LocalizedStringKey?
     let action: (() -> Void)?
+    var isBusy: Bool = false
+    var headingAccessibilityIdentifier: String?
+    var actionAccessibilityIdentifier: String?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AccessibilityFocusState private var titleFocused: Bool
@@ -129,14 +132,23 @@ struct AppStateView: View {
                     .font(AppTypographyRole.screenTitle)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityFocused($titleFocused)
+                    .accessibilityIdentifier(headingAccessibilityIdentifier ?? "")
                 Text(message)
                     .font(AppTypographyRole.body)
                     .foregroundStyle(AppColorRole.textSecondary)
+                if isBusy {
+                    ProgressView()
+                        .tint(AppColorRole.accent)
+                        .accessibilityLabel("Finishing local deletion")
+                        .accessibilityIdentifier("recoverableError.busy")
+                }
                 if let actionTitle, let action {
                     Button(action: action) {
                         Text(actionTitle)
                     }
                     .buttonStyle(AppPrimaryButtonStyle())
+                    .disabled(isBusy)
+                    .accessibilityIdentifier(actionAccessibilityIdentifier ?? "")
                 }
             }
             .padding(AppAccessibility.contentPadding(for: dynamicTypeSize))

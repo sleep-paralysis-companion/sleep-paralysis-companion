@@ -95,13 +95,15 @@ nonisolated enum ProductNoticePresentation: Equatable, Sendable {
 nonisolated struct RouteRestorationEnvelope: Codable, Equatable, Sendable {
     static let currentVersion = 2
 
+    let generation: UUID?
     let version: Int
     let profileID: UUID
     let selectedTab: AppTab
     let path: [AppRoute]
     let sheet: AppSheet?
 
-    init(profileID: UUID, selectedTab: AppTab, path: [AppRoute], sheet: AppSheet?) {
+    init(profileID: UUID, selectedTab: AppTab, path: [AppRoute], sheet: AppSheet?, generation: UUID? = nil) {
+        self.generation = generation
         version = Self.currentVersion
         self.profileID = profileID
         self.selectedTab = selectedTab

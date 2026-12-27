@@ -171,7 +171,7 @@ struct ScheduleHeroCard: View {
         }
         .font(AppFont.inter(size: 13, relativeTo: .footnote))
         .foregroundStyle(Color.white.opacity(0.56))
-        .lineLimit(2)
+        .fixedSize(horizontal: false, vertical: true)
         .padding(.top, 24)
     }
 }
@@ -424,19 +424,17 @@ func weekdaySummary(_ mask: Int) -> String {
 }
 
 private func reminderSummary(_ schedule: ScheduleUIModel) -> String {
-    let bedtime = schedule.bedtimeReminderLeadMinutes
-    let preWake = schedule.preWakeReminderLeadMinutes
-
-    if let bedtime, let preWake {
-        return "\(bedtime) min before bedtime · \(preWake) min before wake"
+    var details: [String] = []
+    if let bedtime = schedule.bedtimeReminderLeadMinutes {
+        details.append(bedtime == 0 ? "At bedtime" : "\(bedtime) min before bedtime")
     }
-    if let bedtime {
-        return "\(bedtime) min before bedtime"
+    if let preWake = schedule.preWakeReminderLeadMinutes {
+        details.append("\(preWake) min before wake")
     }
-    if let preWake {
-        return "\(preWake) min before wake"
+    if !schedule.finalWakeAlarmEnabled {
+        details.append("Final alarm off")
     }
-    return "No reminder"
+    return details.isEmpty ? "No reminder" : details.joined(separator: " · ")
 }
 
 private func compactTimeSummary(_ schedule: ScheduleUIModel) -> String {

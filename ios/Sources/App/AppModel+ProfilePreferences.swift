@@ -9,7 +9,8 @@ extension AppModel {
                 profileID: profileID,
                 selectedTab: selectedTab,
                 path: path,
-                sheet: presentedSheet
+                sheet: usesInstallation ? nil : presentedSheet,
+                generation: installationGeneration
             )
         ) ?? ""
     }
@@ -19,7 +20,7 @@ extension AppModel {
     }
 
     var isAuthenticationConfigured: Bool {
-        authentication.isConfigured
+        usesInstallation ? installation?.current === self : authentication.isConfigured
     }
 
     func updateDisplayName(_ value: String) {
@@ -51,7 +52,7 @@ extension AppModel {
     }
 
     func saveDefaultSupport(sleep: DefaultEpisodeSupport, postEpisode: DefaultEpisodeSupport) {
-        guard let userID, var settings else { return }
+        guard let userID, let profileID, var settings else { return }
         settings.defaultSleepSupport = sleep
         settings.defaultPostEpisodeSupport = postEpisode
         settings.updatedAt = Date()
@@ -60,26 +61,30 @@ extension AppModel {
             guard let self else { return }
             do {
                 try await store.saveSettings(settings, userID: userID)
+                guard self.userID == userID, self.profileID == profileID else { return }
                 self.settings = settings
                 feedbackMessage = "Preferences saved."
             } catch {
+                guard self.userID == userID, self.profileID == profileID else { return }
                 feedbackMessage = "Your preferences were not saved."
             }
         }
     }
 
     func setHapticsEnabled(_ enabled: Bool) {
+        guard let userID, let profileID else { return }
         if var current = settings {
             current.hapticsEnabled = enabled
             current.updatedAt = Date()
             current.revision += 1
             settings = current
         }
-        guard let userID, let currentSettings = settings else { return }
+        guard let currentSettings = settings else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 try await store.saveSettings(currentSettings, userID: userID)
+                guard self.userID == userID, self.profileID == profileID else { return }
             } catch {
                 // Ignore silent failure
             }
@@ -136,6 +141,7 @@ extension AppModel {
     }
 
     func manageNotifications() {
+        guard !usesInstallation else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -153,6 +159,7 @@ extension AppModel {
     }
 
     func setBedtimeRemindersEnabled(_ enabled: Bool) {
+        guard !usesInstallation else { return }
         guard let profileID, let settings, settings.profileID == profileID else { return }
         let activeUserID = userID
         Task { @MainActor [weak self] in
@@ -161,6 +168,7 @@ extension AppModel {
     }
 
     func applyBedtimeReminderPreference(_ enabled: Bool, profileID: UUID, activeUserID: UUID?) async {
+        guard !usesInstallation else { return }
         func isCurrentSession() -> Bool {
             self.profileID == profileID && userID == activeUserID && settings?.profileID == profileID
         }

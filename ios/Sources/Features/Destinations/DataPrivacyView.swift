@@ -34,6 +34,7 @@ struct DataPrivacyView: View {
                         model.createStructuredExport()
                     }
                     .foregroundStyle(HomeScreenPalette.iconTint)
+                    .disabled(model.isDeletionCleanupRunning || model.hasPendingLocalDeletionCleanup)
                     if model.exportURL != nil {
                         Label("Protected ZIP ready to share", systemImage: "archivebox")
                             .foregroundStyle(HomeScreenPalette.accent)

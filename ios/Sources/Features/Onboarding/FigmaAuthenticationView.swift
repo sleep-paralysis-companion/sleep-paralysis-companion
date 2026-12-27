@@ -1,53 +1,120 @@
 import SwiftUI
+import UIKit
 
-/// The account-entry surface is intentionally separate from the OAuth service.
-/// It collects only transient UI state until a person deliberately selects a provider.
+/// Provider-first account entry and recovery surface (AUTH-2).
+///
+/// Renders a single flexible layout for fresh and returning entries without a
+/// fixed scaled canvas. Displays recovery hints derived strictly from the
+/// persisted account binding — never from a rejected candidate — and keeps
+/// both Apple and Google accessible without offering unsafe account resets.
 struct FigmaAuthenticationView: View {
     let state: AuthenticationPresentationState
+    let accessState: AccountAccessState
+    let savedAccountHint: SavedAccountEntryHint
     let feedback: String?
     let isConfigured: Bool
     let signIn: (AuthenticationProvider) -> Void
 
-    @State private var mode: AuthenticationEntryMode = .createAccount
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @AccessibilityFocusState private var isMessageFocused: Bool
+
     @State private var localMessage: String?
+    @State private var tapInFlight = false
+    @State private var lastAnnouncedKey: String?
 
     var body: some View {
         ZStack {
-            AuthenticationSkyBackdrop(mode: mode)
+            AuthenticationSkyBackdrop()
 
             GeometryReader { proxy in
-                let scale = min(
-                    proxy.size.width / AuthenticationReferenceLayout.width,
-                    proxy.size.height / AuthenticationReferenceLayout.height
-                )
-                AuthenticationReferenceLayout(
-                    mode: mode,
-                    message: visibleMessage,
-                    isProcessing: isProcessing,
-                    continueAction: continueToProviderSelection,
-                    choose: chooseProvider,
-                    switchMode: switchMode
-                )
-                .frame(width: AuthenticationReferenceLayout.width, height: AuthenticationReferenceLayout.height)
-                .scaleEffect(scale, anchor: .topLeading)
-                .frame(
-                    width: AuthenticationReferenceLayout.width * scale,
-                    height: AuthenticationReferenceLayout.height * scale,
-                    alignment: .topLeading
-                )
-                .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Spacer(minLength: dynamicTypeSize.isAccessibilitySize ? 20 : 40)
+
+                        MoonMark(size: dynamicTypeSize.isAccessibilitySize ? 84 : 108)
+                            .padding(.bottom, dynamicTypeSize.isAccessibilitySize ? 24 : 32)
+
+                        headingBlock
+                            .padding(.bottom, dynamicTypeSize.isAccessibilitySize ? 28 : 36)
+
+                        providerButtons
+                            .padding(.bottom, 16)
+
+                        messageSlot
+                            .padding(.bottom, 20)
+
+                        Spacer(minLength: 24)
+
+                        policyBlock
+                            .padding(.bottom, 12)
+                    }
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.vertical, 16)
+                    .frame(maxWidth: 440, alignment: .leading)
+                    .frame(minHeight: proxy.size.height, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
         .preferredColorScheme(.dark)
-        .ignoresSafeArea()
         .toolbar(.hidden, for: .navigationBar)
+        .onChange(of: state) { _, newState in
+            if case .processing = newState {
+                return
+            }
+            tapInFlight = false
+            announceOutcomeIfNeeded()
+        }
+        .onChange(of: feedback) { _, _ in
+            announceOutcomeIfNeeded()
+        }
+        .onChange(of: localMessage) { _, _ in
+            announceOutcomeIfNeeded()
+        }
+        .onAppear {
+            announceOutcomeIfNeeded()
+        }
     }
 
-    private var isProcessing: Bool {
-        if case .processing = state {
-            return true
+    private var horizontalPadding: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 20 : 28
+    }
+
+    private var isReturning: Bool {
+        savedAccountHint.hasSavedProfile
+            || accessState == .wrongAccount
+            || state == .sessionExpired
+    }
+
+    private var isMismatch: Bool {
+        accessState == .wrongAccount
+    }
+
+    private var prefersGoogleRecovery: Bool {
+        isMismatch && savedAccountHint.provider == .google
+    }
+
+    private var processingProvider: AuthenticationProvider? {
+        if case let .processing(provider) = state {
+            return provider
         }
-        return false
+        return nil
+    }
+
+    private var isBusy: Bool {
+        processingProvider != nil || tapInFlight
+    }
+
+    private var headingTitle: String {
+        isReturning ? "Welcome back" : "Welcome"
+    }
+
+    private var headingSubtitle: String {
+        isReturning
+            ? "Use the account you used on this iPhone."
+            : "Continue with Apple or Google to sign in or create an account."
     }
 
     private var visibleMessage: String? {
@@ -57,261 +124,269 @@ struct FigmaAuthenticationView: View {
         if let feedback {
             return feedback
         }
-        if state == .configurationRequired {
+        switch state {
+        case .configurationRequired:
             return "Provider sign-in will be available once configuration is complete."
+        case .sessionExpired:
+            return "Your session ended. Sign in again with the account you used on this iPhone."
+        case .cancelled:
+            return "Sign-in was cancelled. Try again when you're ready."
+        case .ready, .processing, .failed:
+            return nil
         }
-        if state == .sessionExpired {
-            return "Your session ended. Choose a provider to continue."
-        }
-        return nil
     }
 
-    private func continueToProviderSelection() {
-        localMessage = "Choose Google or Apple to create your account."
+    private var messageIsError: Bool {
+        // Cancellation stays neutral even when the access state still
+        // records a mismatch (AUTH-2.1): the calm retry hint is preserved
+        // separately, and only genuine failures render as errors.
+        if state == .cancelled {
+            return false
+        }
+        return state == .failed || isMismatch || state == .sessionExpired
+    }
+
+    private var secondaryTextColor: Color {
+        colorSchemeContrast == .increased
+            ? Color.white.opacity(0.92)
+            : AuthenticationPalette.secondaryText
+    }
+
+    private var headingBlock: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(headingTitle)
+                .font(AppFont.latoBold(size: 32, relativeTo: .largeTitle))
+                .tracking(-0.5)
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+
+            Text(headingSubtitle)
+                .font(AppFont.inter(size: 16, relativeTo: .body, weight: .medium))
+                .foregroundStyle(secondaryTextColor)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var providerButtons: some View {
+        VStack(spacing: 14) {
+            AuthenticationProviderButton(
+                provider: .google,
+                title: googleButtonTitle,
+                accessibilityLabelText: googleAccessibilityLabel,
+                isPrimaryRecovery: prefersGoogleRecovery,
+                isActiveProcessing: processingProvider == .google,
+                isDisabled: isBusy,
+                highContrast: colorSchemeContrast == .increased,
+                action: { chooseProvider(.google) }
+            )
+
+            AuthenticationProviderButton(
+                provider: .apple,
+                title: appleButtonTitle,
+                accessibilityLabelText: "Continue with Apple",
+                isPrimaryRecovery: false,
+                isActiveProcessing: processingProvider == .apple,
+                isDisabled: isBusy,
+                highContrast: colorSchemeContrast == .increased,
+                action: { chooseProvider(.apple) }
+            )
+        }
+    }
+
+    private var googleButtonTitle: String {
+        if processingProvider == .google {
+            return "Signing in with Google…"
+        }
+        return prefersGoogleRecovery ? "Choose Google account" : "Continue with Google"
+    }
+
+    private var googleAccessibilityLabel: String {
+        prefersGoogleRecovery ? "Choose Google account" : "Continue with Google"
+    }
+
+    private var appleButtonTitle: String {
+        processingProvider == .apple ? "Signing in with Apple…" : "Continue with Apple"
+    }
+
+    private var messageSlot: some View {
+        ZStack(alignment: .topLeading) {
+            if let message = visibleMessage {
+                AuthenticationInlineMessage(
+                    message: message,
+                    isError: messageIsError,
+                    highContrast: colorSchemeContrast == .increased
+                )
+                .accessibilityFocused($isMessageFocused)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
+    }
+
+    private var policyBlock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("By continuing, you agree to our")
+                .font(AppFont.inter(size: 13, relativeTo: .footnote))
+                .foregroundStyle(secondaryTextColor)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    termsLink
+                    Text("and")
+                        .font(AppFont.inter(size: 13, relativeTo: .footnote))
+                        .foregroundStyle(secondaryTextColor)
+                    privacyLink
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    termsLink
+                    privacyLink
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var termsLink: some View {
+        Link("Terms of Service", destination: LegalSupport.termsURL)
+            .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .semibold))
+            .foregroundStyle(
+                colorSchemeContrast == .increased ? Color.white : AuthenticationPalette.link
+            )
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+            .accessibilityIdentifier("authentication.terms")
+            .accessibilityLabel("Terms of Service")
+    }
+
+    private var privacyLink: some View {
+        Link("Privacy Policy", destination: LegalSupport.privacyURL)
+            .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .semibold))
+            .foregroundStyle(
+                colorSchemeContrast == .increased ? Color.white : AuthenticationPalette.link
+            )
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+            .accessibilityIdentifier("authentication.privacy")
+            .accessibilityLabel("Privacy Policy")
     }
 
     private func chooseProvider(_ provider: AuthenticationProvider) {
+        guard !isBusy else { return }
         guard isConfigured else {
             localMessage = "Provider sign-in will be available once configuration is complete."
             return
         }
+        tapInFlight = true
         localMessage = nil
+        lastAnnouncedKey = nil
         signIn(provider)
     }
 
-    private func switchMode() {
-        mode = mode == .createAccount ? .logIn : .createAccount
-        localMessage = nil
+    private func announceOutcomeIfNeeded() {
+        guard processingProvider == nil, let message = visibleMessage else {
+            return
+        }
+        let key = "\(String(describing: state))|\(message)"
+        guard lastAnnouncedKey != key else { return }
+        lastAnnouncedKey = key
+        if messageIsError || state == .cancelled {
+            isMessageFocused = true
+        }
+        UIAccessibility.post(notification: .announcement, argument: message)
     }
 }
 
-private enum AuthenticationEntryMode: Equatable {
-    case createAccount
-    case logIn
-}
-
-private struct AuthenticationReferenceLayout: View {
-    static let width: CGFloat = 430
-    static let height: CGFloat = 932
-
-    let mode: AuthenticationEntryMode
-    let message: String?
-    let isProcessing: Bool
-    let continueAction: () -> Void
-    let choose: (AuthenticationProvider) -> Void
-    let switchMode: () -> Void
+private struct AuthenticationProviderButton: View {
+    let provider: AuthenticationProvider
+    let title: String
+    let accessibilityLabelText: String
+    let isPrimaryRecovery: Bool
+    let isActiveProcessing: Bool
+    let isDisabled: Bool
+    let highContrast: Bool
+    let action: () -> Void
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            AuthenticationMoon()
-                .position(x: 102, y: 151)
+        Button(action: action) {
+            HStack(spacing: 12) {
+                ZStack {
+                    if isActiveProcessing {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .tint(.white)
+                            .accessibilityHidden(true)
+                            .transition(.identity)
+                    } else {
+                        providerMark
+                            .accessibilityHidden(true)
+                            .transition(.identity)
+                    }
+                }
+                .frame(width: 22, height: 22)
+                .animation(nil, value: isActiveProcessing)
 
-            if mode == .createAccount {
-                createAccountLayout
-            } else {
-                loginLayout
+                Text(title)
+                    .font(AppFont.inter(size: 17, relativeTo: .headline, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(foregroundColor)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .background(backgroundStyle)
+            .clipShape(RoundedRectangle(cornerRadius: 20))
+            .overlay {
+                RoundedRectangle(cornerRadius: 20)
+                    .stroke(borderColor, lineWidth: highContrast || isActiveProcessing ? 1.5 : 1)
             }
         }
-        .foregroundStyle(.white)
+        .buttonStyle(AuthenticationButtonStyle())
+        .opacity(isDisabled && !isActiveProcessing ? 0.56 : 1)
+        .disabled(isDisabled)
+        .accessibilityIdentifier("authentication.\(provider.rawValue)")
+        .accessibilityLabel(isActiveProcessing ? title : accessibilityLabelText)
+        .accessibilityHint(accessibilityHintText)
     }
 
-    private var createAccountLayout: some View {
-        ZStack(alignment: .topLeading) {
-            heading(
-                "Create your account",
-                subtitle: "Start sleeping better tonight",
-                verticalPosition: 249
-            )
+    private var accessibilityHintText: String {
+        if isPrimaryRecovery {
+            return "Opens Google account selection to retry signing in."
+        }
+        return "Signs in with \(provider == .google ? "Google" : "Apple")."
+    }
 
-            HStack(spacing: 18) {
-                AuthenticationProviderButton(
-                    provider: .google,
-                    isProcessing: isProcessing,
-                    action: { choose(.google) }
-                )
-                AuthenticationProviderButton(
-                    provider: .apple,
-                    isProcessing: isProcessing,
-                    action: { choose(.apple) }
-                )
-            }
-            .position(x: 215, y: 469)
+    private var foregroundColor: Color {
+        if provider == .apple || isPrimaryRecovery {
+            return .white
+        }
+        return highContrast ? .white : Color.white.opacity(0.92)
+    }
 
-            if let message {
-                AuthenticationInlineMessage(message: message)
-                    .position(x: 215, y: 548)
-            }
-
-            Button(action: continueAction) {
-                Text("Create account")
-                    .font(AppFont.inter(size: 17, relativeTo: .headline, weight: .semibold))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.white)
-            .background(
+    private var backgroundStyle: AnyShapeStyle {
+        if isPrimaryRecovery {
+            return AnyShapeStyle(
                 LinearGradient(
                     colors: [AuthenticationPalette.actionStart, AuthenticationPalette.actionEnd],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
             )
-            .clipShape(RoundedRectangle(cornerRadius: 20))
-            .frame(width: 350, height: 62)
-            .opacity(isProcessing ? 0.72 : 1)
-            .disabled(isProcessing)
-            .position(x: 215, y: 731)
-            .accessibilityIdentifier("authentication.createAccount")
-            .accessibilityLabel("Create account")
-            .accessibilityHint("Prompts to choose Google or Apple to create an account")
-            .accessibilityAddTraits(.isButton)
-
-            policyLine
-                .position(x: 215, y: 789)
-
-            Button(action: switchMode) {
-                HStack(spacing: 4) {
-                    Text("Already have an account ?")
-                        .foregroundStyle(AuthenticationPalette.secondaryText)
-                    Text("Log in")
-                        .foregroundStyle(AuthenticationPalette.link)
-                }
-                .font(AppFont.inter(size: 15, relativeTo: .subheadline))
-            }
-            .buttonStyle(.plain)
-            .disabled(isProcessing)
-            .position(x: 215, y: 834)
-            .accessibilityIdentifier("authentication.goToLogin")
-            .accessibilityLabel("Already have an account? Log in")
-            .accessibilityHint("Switches to log in")
-            .accessibilityAddTraits(.isButton)
         }
+        if provider == .apple {
+            return AnyShapeStyle(Color.black)
+        }
+        return AnyShapeStyle(AuthenticationPalette.controlFill)
     }
 
-    private var loginLayout: some View {
-        ZStack(alignment: .topLeading) {
-            heading("Welcome Back", subtitle: "Continue your journey", verticalPosition: 282)
-
-            VStack(spacing: 24) {
-                AuthenticationProviderButton(
-                    provider: .google,
-                    isProcessing: isProcessing,
-                    action: { choose(.google) },
-                    expanded: true
-                )
-                AuthenticationProviderButton(
-                    provider: .apple,
-                    isProcessing: isProcessing,
-                    action: { choose(.apple) },
-                    expanded: true
-                )
-            }
-            .position(x: 215, y: 542)
-
-            if let message {
-                AuthenticationInlineMessage(message: message)
-                    .position(x: 215, y: 627)
-            }
-
-            VStack(spacing: 25) {
-                Text("Don't have an account ?")
-                    .font(AppFont.inter(size: 16, relativeTo: .body, weight: .semibold))
-                    .foregroundStyle(AuthenticationPalette.secondaryText)
-                Button("Sign up", action: switchMode)
-                    .font(AppFont.inter(size: 16, relativeTo: .body))
-                    .foregroundStyle(AuthenticationPalette.link)
-                    .buttonStyle(.plain)
-                    .disabled(isProcessing)
-                    .accessibilityIdentifier("authentication.goToCreateAccount")
-                    .accessibilityLabel("Don't have an account? Sign up")
-                    .accessibilityHint("Switches to sign up")
-                    .accessibilityAddTraits(.isButton)
-            }
-            .frame(width: 300)
-            .position(x: 215, y: 702)
-
-            if isProcessing {
-                ProgressView()
-                    .tint(.white)
-                    .position(x: 215, y: 766)
-                    .accessibilityLabel("Opening provider")
-            }
+    private var borderColor: Color {
+        if highContrast {
+            return .white.opacity(0.88)
         }
-    }
-
-    private func heading(_ title: String, subtitle: String, verticalPosition: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 15) {
-            Text(title)
-                .font(AppFont.latoBold(size: 29, relativeTo: .title))
-                .tracking(-0.55)
-                .accessibilityAddTraits(.isHeader)
-            Text(subtitle)
-                .font(AppFont.inter(size: 17, relativeTo: .headline, weight: .semibold))
-                .foregroundStyle(AuthenticationPalette.secondaryText)
+        if isActiveProcessing || isPrimaryRecovery {
+            return Color.white.opacity(0.40)
         }
-        .frame(width: 348, alignment: .leading)
-        .position(x: 215, y: verticalPosition + 31)
-    }
-
-    private var policyLine: some View {
-        HStack(spacing: 4) {
-            Text("By signing up you agree to our")
-                .foregroundStyle(AuthenticationPalette.secondaryText)
-            Link("Terms", destination: LegalSupport.termsURL)
-                .foregroundStyle(AuthenticationPalette.link)
-                .accessibilityIdentifier("authentication.terms")
-                .accessibilityLabel("Terms of Service")
-                .accessibilityAddTraits(.isLink)
-            Text("and")
-                .foregroundStyle(AuthenticationPalette.secondaryText)
-            Link("Privacy Policy", destination: LegalSupport.privacyURL)
-                .foregroundStyle(AuthenticationPalette.link)
-                .accessibilityIdentifier("authentication.privacy")
-                .accessibilityLabel("Privacy Policy")
-                .accessibilityAddTraits(.isLink)
-        }
-        .font(AppFont.inter(size: 13, relativeTo: .footnote))
-        .buttonStyle(.plain)
-        .frame(width: 350)
-        .lineLimit(1)
-        .minimumScaleFactor(0.85)
-    }
-}
-
-private struct AuthenticationProviderButton: View {
-    let provider: AuthenticationProvider
-    let isProcessing: Bool
-    let action: () -> Void
-    var expanded = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 16) {
-                providerMark
-                    .frame(width: 26, height: 26)
-                Text(provider == .google ? "Google" : "Apple")
-                    .font(AppFont.inter(size: 17, relativeTo: .headline, weight: .semibold))
-            }
-            .foregroundStyle(provider == .apple ? Color.white : AuthenticationPalette.secondaryText)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .buttonStyle(.plain)
-        .background(provider == .apple ? Color.black : AuthenticationPalette.controlFill)
-        .clipShape(RoundedRectangle(cornerRadius: expanded ? 27 : 21))
-        .overlay {
-            RoundedRectangle(cornerRadius: expanded ? 27 : 21)
-                .stroke(
-                    provider == .apple ? Color.white.opacity(0.18) : AuthenticationPalette.controlStroke,
-                    lineWidth: 1
-                )
-        }
-        .frame(width: expanded ? 338 : 159, height: expanded ? 56 : 50)
-        .opacity(isProcessing ? 0.72 : 1)
-        .disabled(isProcessing)
-        .accessibilityIdentifier("authentication.\(provider.rawValue)")
-        .accessibilityLabel("Continue with \(provider == .google ? "Google" : "Apple")")
-        .accessibilityHint("Signs in with \(provider == .google ? "Google" : "Apple")")
-        .accessibilityAddTraits(.isButton)
+        return provider == .apple ? Color.white.opacity(0.24) : AuthenticationPalette.controlStroke
     }
 
     @ViewBuilder
@@ -322,60 +397,86 @@ private struct AuthenticationProviderButton: View {
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                // Google's supplied artwork is kept at its native aspect ratio.
-                .frame(width: 18, height: 18)
+                .frame(width: 19, height: 19)
         case .apple:
             Image(systemName: "apple.logo")
-                .font(.system(size: 20, weight: .medium))
+                .font(.system(size: 19, weight: .medium))
                 .foregroundStyle(.white)
         }
     }
 }
 
-private struct AuthenticationInlineMessage: View {
-    let message: String
-
-    var body: some View {
-        Text(message)
-            .font(AppFont.inter(size: 12, relativeTo: .caption))
-            .foregroundStyle(AuthenticationPalette.secondaryText)
-            .multilineTextAlignment(.center)
-            .frame(width: 340)
-            .accessibilityIdentifier("authentication.message")
+private struct AuthenticationButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .opacity(configuration.isPressed ? 0.90 : 1)
     }
 }
 
-private struct AuthenticationMoon: View {
+private struct AuthenticationInlineMessage: View {
+    let message: String
+    let isError: Bool
+    let highContrast: Bool
+
     var body: some View {
-        MoonMark(size: 126)
+        HStack(alignment: .top, spacing: 10) {
+            if isError {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(AuthenticationPalette.errorTint)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
+            }
+            Text(message)
+                .font(AppFont.inter(size: 14, relativeTo: .subheadline))
+                .foregroundStyle(textColor)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(isError ? AuthenticationPalette.errorFill : Color.white.opacity(0.06))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(
+                    isError ? AuthenticationPalette.errorStroke : borderColor,
+                    lineWidth: highContrast ? 1.5 : 1
+                )
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("authentication.message")
+    }
+
+    private var textColor: Color {
+        highContrast ? .white : (isError ? Color.white.opacity(0.95) : AuthenticationPalette.secondaryText)
+    }
+
+    private var borderColor: Color {
+        highContrast ? Color.white.opacity(0.75) : Color.white.opacity(0.12)
     }
 }
 
 private struct AuthenticationSkyBackdrop: View {
-    let mode: AuthenticationEntryMode
-
-    // Decorative star data is most readable as fixed x/y/size/color tuples.
+    // Decorative star data kept as x/y/radius/color tuples for readability.
     // swiftlint:disable:next large_tuple
     private let stars: [(CGFloat, CGFloat, CGFloat, Color)] = [
-        (42, 15, 2.0, AuthenticationPalette.starPurple), (151, 20, 2.6, .white.opacity(0.34)),
-        (227, 0, 2.1, AuthenticationPalette.starPurple), (406, 19, 2.2, AuthenticationPalette.starPurple),
-        (90, 64, 2.0, AuthenticationPalette.starPurple), (319, 75, 1.5, AuthenticationPalette.starBlue),
-        (33, 225, 1.6, AuthenticationPalette.starBlue), (86, 154, 2.2, AuthenticationPalette.starPurple),
-        (247, 190, 2.8, .white.opacity(0.32)), (321, 154, 1.2, AuthenticationPalette.starPurple),
-        (391, 123, 1.5, AuthenticationPalette.starBlue), (44, 360, 2.4, .white.opacity(0.34)),
-        (87, 412, 2.5, .white.opacity(0.31)), (122, 260, 2.5, .white.opacity(0.35)),
-        (216, 248, 2.5, .white.opacity(0.35)), (302, 271, 1.6, AuthenticationPalette.starBlue),
-        (377, 468, 1.7, AuthenticationPalette.starPurple), (117, 520, 2.6, .white.opacity(0.33)),
-        (180, 627, 2.5, .white.opacity(0.32)), (332, 669, 1.1, AuthenticationPalette.starBlue),
-        (128, 696, 2.0, AuthenticationPalette.starPurple), (391, 756, 1.1, AuthenticationPalette.starBlue),
-        (34, 879, 1.1, AuthenticationPalette.starBlue), (188, 876, 2.7, .white.opacity(0.32)),
+        (42, 15, 2.0, AuthenticationPalette.starPurple), (151, 20, 2.4, .white.opacity(0.32)),
+        (227, 8, 1.9, AuthenticationPalette.starPurple), (406, 19, 2.2, AuthenticationPalette.starPurple),
+        (90, 64, 1.8, AuthenticationPalette.starPurple), (319, 75, 1.5, AuthenticationPalette.starBlue),
+        (33, 225, 1.6, AuthenticationPalette.starBlue), (391, 123, 1.5, AuthenticationPalette.starBlue),
+        (302, 210, 1.6, AuthenticationPalette.starBlue), (377, 468, 1.7, AuthenticationPalette.starPurple),
+        (34, 879, 1.1, AuthenticationPalette.starBlue), (188, 876, 2.4, .white.opacity(0.28)),
         (378, 897, 1.1, AuthenticationPalette.starBlue),
     ]
 
     var body: some View {
         GeometryReader { proxy in
-            let xScale = proxy.size.width / AuthenticationReferenceLayout.width
-            let yScale = proxy.size.height / AuthenticationReferenceLayout.height
+            let xScale = proxy.size.width / 430
+            let yScale = proxy.size.height / 932
             ZStack {
                 LinearGradient(
                     colors: [AuthenticationPalette.background, Color(red: 0.016, green: 0.008, blue: 0.11)],
@@ -388,7 +489,7 @@ private struct AuthenticationSkyBackdrop: View {
                         .frame(width: star.2 * 2, height: star.2 * 2)
                         .position(x: star.0 * xScale, y: star.1 * yScale)
                 }
-                AuthenticationConstellation(mode: mode)
+                AuthenticationConstellation()
                     .stroke(AuthenticationPalette.constellation, lineWidth: 1)
             }
         }
@@ -398,41 +499,31 @@ private struct AuthenticationSkyBackdrop: View {
 }
 
 private nonisolated struct AuthenticationConstellation: Shape {
-    let mode: AuthenticationEntryMode
-
     func path(in rect: CGRect) -> Path {
         let xScale = rect.width / 430
         let yScale = rect.height / 932
         var path = Path()
-        switch mode {
-        case .createAccount:
-            path.move(to: CGPoint(x: 50 * xScale, y: 281 * yScale))
-            path.addLine(to: CGPoint(x: 228 * xScale, y: 249 * yScale))
-            path.move(to: CGPoint(x: 392 * xScale, y: 225 * yScale))
-            path.addLine(to: CGPoint(x: 391 * xScale, y: 310 * yScale))
-            path.addLine(to: CGPoint(x: 303 * xScale, y: 351 * yScale))
-        case .logIn:
-            path.move(to: CGPoint(x: 81 * xScale, y: 284 * yScale))
-            path.addLine(to: CGPoint(x: 235 * xScale, y: 256 * yScale))
-            path.move(to: CGPoint(x: 392 * xScale, y: 226 * yScale))
-            path.addLine(to: CGPoint(x: 390 * xScale, y: 311 * yScale))
-            path.addLine(to: CGPoint(x: 310 * xScale, y: 353 * yScale))
-            path.addLine(to: CGPoint(x: 323 * xScale, y: 416 * yScale))
-        }
+        // Kept in the upper-right sky so lines never cross heading text.
+        path.move(to: CGPoint(x: 278 * xScale, y: 120 * yScale))
+        path.addLine(to: CGPoint(x: 342 * xScale, y: 92 * yScale))
+        path.addLine(to: CGPoint(x: 388 * xScale, y: 148 * yScale))
+        path.addLine(to: CGPoint(x: 356 * xScale, y: 214 * yScale))
         return path
     }
 }
 
 private enum AuthenticationPalette {
     static let background = Color(red: 0.015, green: 0.005, blue: 0.10)
-    static let controlFill = Color(red: 0.09, green: 0.06, blue: 0.22).opacity(0.92)
-    static let controlStroke = Color(red: 0.31, green: 0.21, blue: 0.55)
+    static let controlFill = Color(red: 0.09, green: 0.06, blue: 0.22).opacity(0.94)
+    static let controlStroke = Color(red: 0.36, green: 0.26, blue: 0.62)
     static let actionStart = Color(red: 0.36, green: 0.25, blue: 0.78)
     static let actionEnd = Color(red: 0.22, green: 0.49, blue: 0.84)
-    static let secondaryText = Color(red: 0.58, green: 0.55, blue: 0.72)
-    static let link = Color(red: 0.58, green: 0.50, blue: 0.97)
-    static let appleMark = Color(red: 0.70, green: 0.69, blue: 0.79)
-    static let constellation = Color(red: 0.07, green: 0.22, blue: 0.45).opacity(0.78)
-    static let starPurple = Color(red: 0.58, green: 0.45, blue: 0.96).opacity(0.78)
-    static let starBlue = Color(red: 0.20, green: 0.46, blue: 0.70).opacity(0.72)
+    static let secondaryText = Color(red: 0.71, green: 0.68, blue: 0.84)
+    static let link = Color(red: 0.69, green: 0.62, blue: 0.99)
+    static let errorTint = Color(red: 0.98, green: 0.66, blue: 0.56)
+    static let errorFill = Color(red: 0.36, green: 0.14, blue: 0.16).opacity(0.55)
+    static let errorStroke = Color(red: 0.86, green: 0.46, blue: 0.44).opacity(0.65)
+    static let constellation = Color(red: 0.09, green: 0.25, blue: 0.50).opacity(0.65)
+    static let starPurple = Color(red: 0.58, green: 0.45, blue: 0.96).opacity(0.72)
+    static let starBlue = Color(red: 0.20, green: 0.46, blue: 0.70).opacity(0.68)
 }

@@ -27,7 +27,7 @@ extension ApplicationLaunchUITests {
         capture("04-introduction-audio", app: freshApp)
         freshApp.buttons["Build my sleep profile"].tap()
 
-        XCTAssertTrue(freshApp.staticTexts["Create your account"].waitForExistence(timeout: 5))
+        XCTAssertTrue(freshApp.staticTexts["Welcome"].waitForExistence(timeout: 5))
         capture("05-authentication-configuration-boundary", app: freshApp)
         freshApp.terminate()
 

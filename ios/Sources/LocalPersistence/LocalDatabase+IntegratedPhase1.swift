@@ -2,6 +2,43 @@ import Foundation
 import GRDB
 
 extension LocalDatabase {
+    /// Read-only sign-in entry hint derived strictly from the saved local
+    /// profile and its account binding (AUTH-2). Never exposes an email,
+    /// identifier, or profile content, and never reflects a rejected candidate.
+    func savedAccountEntryHint() throws -> SavedAccountEntryHint {
+        try pool.read { database in
+            guard let profile = try LocalProfileRecord.order(Column("createdAt")).fetchOne(database) else {
+                return .empty
+            }
+            let binding = try AccountBindingRecord.filter(Column("profileID") == profile.id).fetchOne(database)
+            let provider = binding.flatMap { AuthenticationProvider(rawValue: $0.provider) }
+            return SavedAccountEntryHint(hasSavedProfile: true, provider: provider)
+        }
+    }
+
+    /// Read-only ownership probe for sign-in preparation (AUTH-1B): the
+    /// account linked to the first local profile, if any. Performs no
+    /// writes, so a rejected candidate creates no profile, queue work,
+    /// or sync worker.
+    func firstProfileAccountUserID() throws -> UUID? {
+        try pool.read { database in
+            let record = try LocalProfileRecord.order(Column("createdAt")).fetchOne(database)
+            guard let raw = record?.accountUserID else { return nil }
+            return UUID(uuidString: raw)
+        }
+    }
+
+    /// Read-only profile lookup for post-activation recovery tests (AUTH-1B.2):
+    /// the local profile ID owned by the given account, if any. Performs no
+    /// writes.
+    func profileID(forAccountUserID userID: UUID) throws -> UUID? {
+        try pool.read { database in
+            let record = try LocalProfileRecord.filter(Column("accountUserID") == userID.uuidString).fetchOne(database)
+            guard let raw = record?.id else { return nil }
+            return UUID(uuidString: raw)
+        }
+    }
+
     func activateAuthenticatedProfile(
         userID: UUID,
         provider: AuthenticationProvider,

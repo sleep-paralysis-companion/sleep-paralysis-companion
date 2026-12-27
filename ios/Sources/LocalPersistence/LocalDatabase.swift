@@ -158,6 +158,7 @@ actor LocalDatabase {
                 record.oneTimeLocalDate = existing.oneTimeLocalDate
                 record.bedtimeReminderLeadMinutes = existing.bedtimeReminderLeadMinutes
                 record.prewakeLeadMinutes = existing.prewakeLeadMinutes
+                record.finalWakeAlarmEnabled = existing.finalWakeAlarmEnabled
                 record.wakeAudioKind = existing.wakeAudioKind
                 record.wakeAudioReference = existing.wakeAudioReference
                 record.displayOrder = existing.displayOrder
@@ -667,6 +668,31 @@ actor LocalDatabase {
     func deleteAllLocalData() throws {
         try write { database in
             try database.execute(sql: "DELETE FROM local_profiles")
+            try database.execute(sql: "DELETE FROM audio_cache_v2")
+            try database.execute(sql: "DELETE FROM audio_catalog")
+        }
+    }
+
+    /// Scoped local-data deletion bound to the originally authorized user and
+    /// profile (AUTH-2.2). Refuses without modifying a single row if any
+    /// stored profile belongs to a different user or profile ID; succeeds
+    /// idempotently when the profile table is already empty.
+    func deleteLocalData(expectedUserID: UUID, expectedProfileID: UUID) throws {
+        try write { database in
+            let profiles = try LocalProfileRecord.fetchAll(database)
+            if !profiles.isEmpty {
+                let allMatch = profiles.allSatisfy {
+                    $0.id == expectedProfileID.uuidString &&
+                        $0.accountUserID == expectedUserID.uuidString
+                }
+                guard allMatch else {
+                    throw AuthenticationError.wrongAccount
+                }
+                try database.execute(
+                    sql: "DELETE FROM local_profiles WHERE id = ? AND accountUserID = ?",
+                    arguments: [expectedProfileID.uuidString, expectedUserID.uuidString]
+                )
+            }
             try database.execute(sql: "DELETE FROM audio_cache_v2")
             try database.execute(sql: "DELETE FROM audio_catalog")
         }

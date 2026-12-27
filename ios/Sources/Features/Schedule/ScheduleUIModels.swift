@@ -87,6 +87,7 @@ nonisolated struct ScheduleUIModel: Identifiable, Equatable, Sendable {
     var repeatWeekdaysMask: Int
     var bedtimeReminderLeadMinutes: Int?
     var gentleWakeLeadMinutes: Int?
+    var finalWakeAlarmEnabled: Bool
 
     var preWakeReminderLeadMinutes: Int? {
         get { gentleWakeLeadMinutes }
@@ -111,6 +112,7 @@ nonisolated struct ScheduleUIModel: Identifiable, Equatable, Sendable {
         bedtimeReminderLeadMinutes: Int? = 15,
         gentleWakeLeadMinutes: Int? = nil,
         preWakeReminderLeadMinutes: Int? = nil,
+        finalWakeAlarmEnabled: Bool = true,
         wakeAudio: ScheduleUIAudioSelection,
         isEnabled: Bool,
         snoozeMinutes: Int? = 10,
@@ -125,7 +127,8 @@ nonisolated struct ScheduleUIModel: Identifiable, Equatable, Sendable {
         self.wakeMinute = wakeMinute
         self.repeatWeekdaysMask = repeatWeekdaysMask
         self.bedtimeReminderLeadMinutes = bedtimeReminderLeadMinutes
-        self.gentleWakeLeadMinutes = gentleWakeLeadMinutes ?? preWakeReminderLeadMinutes ?? (kind == .sleep ? 15 : nil)
+        self.gentleWakeLeadMinutes = gentleWakeLeadMinutes ?? preWakeReminderLeadMinutes
+        self.finalWakeAlarmEnabled = finalWakeAlarmEnabled
         self.wakeAudio = wakeAudio
         self.isEnabled = isEnabled
         self.snoozeMinutes = snoozeMinutes
@@ -247,7 +250,8 @@ nonisolated extension ScheduleUIModel {
             wakeMinute: schedule.wakeMinute,
             repeatWeekdaysMask: schedule.weekdaysMask,
             bedtimeReminderLeadMinutes: schedule.bedtimeReminderLeadMinutes,
-            gentleWakeLeadMinutes: schedule.wakeReminderLeadMinutes ?? 15,
+            gentleWakeLeadMinutes: schedule.wakeReminderLeadMinutes,
+            finalWakeAlarmEnabled: schedule.finalWakeAlarmEnabled,
             wakeAudio: audio,
             isEnabled: schedule.isEnabled,
             snoozeMinutes: schedule.snoozeMinutes ?? 10,
@@ -318,7 +322,7 @@ nonisolated extension ScheduleUIModel {
                 : nil,
             bedtimeReminderLeadMinutes: kind == .sleep ? bedtimeReminderLeadMinutes : nil,
             wakeReminderLeadMinutes: gentleWakeLeadMinutes,
-            finalWakeAlarmEnabled: true,
+            finalWakeAlarmEnabled: finalWakeAlarmEnabled,
             wakeAudio: audio,
             snoozeMinutes: snoozeMinutes,
             isEnabled: isEnabled,

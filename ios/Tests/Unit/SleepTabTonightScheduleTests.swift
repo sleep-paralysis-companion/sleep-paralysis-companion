@@ -630,7 +630,7 @@ final class SleepTabTonightScheduleTests: XCTestCase {
     }
 
     @MainActor
-    func testSleepTabViewWakeUpWindowFallbackWhenNil() {
+    func testSleepTabViewPreservesExplicitlyDisabledWakeEvents() {
         let model = makeTestAppModel()
         model.setLaunchDestinationForTesting(.home)
         let profileID = UUID()
@@ -640,13 +640,16 @@ final class SleepTabTonightScheduleTests: XCTestCase {
         var nilWindowDraft = model.tonightScheduleUIModel
         nilWindowDraft.gentleWakeLeadMinutes = nil
 
-        // Passing nilWindowDraft should be initialized with 15 fallback
+        nilWindowDraft.finalWakeAlarmEnabled = false
         let view = SleepTabView(model: model, initialDraft: nilWindowDraft)
-        XCTAssertEqual(view.currentDraft.gentleWakeLeadMinutes, 15)
+        XCTAssertNil(view.currentDraft.gentleWakeLeadMinutes)
+        XCTAssertFalse(view.currentDraft.finalWakeAlarmEnabled)
 
         view.saveAlarm()
-        XCTAssertEqual(model.tonightScheduleUIModel.gentleWakeLeadMinutes, 15)
-        XCTAssertEqual(model.sleepSchedule.wakeReminderLeadMinutes, 15)
+        XCTAssertNil(model.tonightScheduleUIModel.gentleWakeLeadMinutes)
+        XCTAssertFalse(model.tonightScheduleUIModel.finalWakeAlarmEnabled)
+        XCTAssertNil(model.sleepSchedule.wakeReminderLeadMinutes)
+        XCTAssertFalse(model.sleepSchedule.finalWakeAlarmEnabled)
     }
 
     @MainActor
@@ -721,13 +724,14 @@ final class SleepTabTonightScheduleTests: XCTestCase {
 
 @MainActor
 final class AuthorizedTestWakeAlarmScheduler: WakeAlarmScheduling, @unchecked Sendable {
+    var authorization: AlarmManager.AuthorizationState = .authorized
     var activeAlarmIDs: Set<UUID> = []
     var scheduledIDs: [UUID] = []
     var cancelledIDs: [UUID] = []
     var failCancelIDs: Set<UUID> = []
 
     func authorizationState() -> AlarmManager.AuthorizationState {
-        .authorized
+        authorization
     }
 
     func requestAuthorization() async throws -> AlarmManager.AuthorizationState {

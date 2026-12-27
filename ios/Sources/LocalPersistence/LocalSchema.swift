@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 
 nonisolated enum LocalSchema {
-    static let currentVersion = 12
+    static let currentVersion = 13
 
     static func migrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -18,6 +18,7 @@ nonisolated enum LocalSchema {
         registerAlarmSchedules(on: &migrator)
         registerBedtimeReminderPreference(on: &migrator)
         registerSettingsReplay(on: &migrator)
+        registerFinalWakeAlarm(on: &migrator)
         return migrator
     }
 
@@ -617,6 +618,17 @@ nonisolated enum LocalSchema {
             WHERE entityType = 'settings' AND operation = 'upsert' AND attemptCount > 0
               AND state IN ('pending', 'syncing', 'failedRecoverable', 'deleted');
             UPDATE spc_schema_metadata SET schema_version = 12 WHERE singleton = 1;
+            """)
+        }
+    }
+
+    private static func registerFinalWakeAlarm(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v13_final_wake_alarm") { database in
+            // Older named schedules always planned a final wake when enabled.
+            try database.execute(sql: """
+            ALTER TABLE alarm_preferences ADD COLUMN finalWakeAlarmEnabled INTEGER NOT NULL DEFAULT 1
+                CHECK (finalWakeAlarmEnabled IN (0, 1));
+            UPDATE spc_schema_metadata SET schema_version = 13 WHERE singleton = 1;
             """)
         }
     }

@@ -4,6 +4,62 @@ import GRDB
 import XCTest
 
 extension LocalDatabaseTests {
+    func testV13FinalWakeDefaultsOnAndPreservesOffAcrossLegacyWritesAndRelaunch() async throws {
+        let path = temporaryDatabasePath()
+        let profile = Phase1BFixture.profile()
+        let id = UUID()
+        let queue = try DatabaseQueue(path: path)
+        try LocalSchema.migrator().migrate(queue, upTo: "v12_settings_replay")
+        try await queue.write { db in
+            try LocalProfileRecord(profile).insert(db)
+            try db.execute(sql: """
+            INSERT INTO alarm_preferences (id, profileID, localHour, localMinute, weekdaysMask, enabledIntent,
+                systemState, lastScheduleResult, createdAt, updatedAt, revision, scheduleName, sleepHour,
+                sleepMinute, bedtimeReminderLeadMinutes, prewakeLeadMinutes)
+            VALUES (?, ?, 6, 30, 127, 1, 'notScheduled', 'none', 1, 1, 2, 'School', 22, 0, 30, 10)
+            """, arguments: [id.uuidString, profile.id.uuidString])
+        }
+        try queue.close()
+        let database = try LocalDatabase(path: path)
+        let migrated = try await database.alarmSchedule(id: id, profileID: profile.id)
+        var schedule = try XCTUnwrap(migrated)
+        XCTAssertTrue(schedule.finalWakeAlarmEnabled)
+        XCTAssertEqual(schedule.revision, 2)
+        schedule.finalWakeAlarmEnabled = false
+        let saved = try await database.saveAlarmSchedule(schedule, profileID: profile.id)
+        let preferences = try await database.alarms(profileID: profile.id)
+        try await database.saveAlarm(XCTUnwrap(preferences.first))
+        let pool = await database.pool
+        try pool.close()
+
+        let reopened = try LocalDatabase(path: path)
+        let restored = try await reopened.alarmSchedule(id: id, profileID: profile.id)
+        let alarm = try XCTUnwrap(restored)
+        XCTAssertFalse(alarm.finalWakeAlarmEnabled)
+        XCTAssertTrue(alarm.isEnabled)
+        XCTAssertEqual(alarm.wakeReminderLeadMinutes, 10)
+        XCTAssertEqual(alarm.bedtimeReminderLeadMinutes, 30)
+        XCTAssertEqual(alarm.name, "School")
+        XCTAssertEqual(alarm.revision, saved.revision)
+        XCTAssertEqual(WakeAlarmPlanner.plans(for: alarm).map(\.role), [.gentleAudio])
+    }
+
+    func testFinalWakeRoundTripAndLegacySleepScheduleDefault() throws {
+        let old = Data("""
+        {"sleepHour":22,"sleepMinute":30,"wakeHour":6,"wakeMinute":30,"weekdaysMask":127,
+         "reminderLeadMinutes":15,"isEnabled":true}
+        """.utf8)
+        var legacy = try JSONDecoder().decode(SleepSchedule.self, from: old)
+        XCTAssertTrue(legacy.finalWakeAlarmEnabled)
+        legacy.finalWakeAlarmEnabled = false
+        let stored = try JSONEncoder().encode(legacy)
+        let restored = try JSONDecoder().decode(SleepSchedule.self, from: stored)
+        XCTAssertEqual(restored, legacy)
+        XCTAssertFalse(restored.alarmSchedule.finalWakeAlarmEnabled)
+        XCTAssertEqual(SleepSchedule(restored.alarmSchedule), legacy)
+        XCTAssertTrue(WakeAlarmPlanner.plans(for: restored.alarmSchedule).isEmpty)
+    }
+
     func testMigrationFromCommittedV1ToCurrentSchema() async throws {
         let path = temporaryDatabasePath()
         let queue = try DatabaseQueue(path: path)

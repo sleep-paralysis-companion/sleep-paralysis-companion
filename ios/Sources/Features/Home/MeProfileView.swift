@@ -28,6 +28,7 @@ struct MeProfileView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     header
                     planCard
+                    notificationsSection
                     menu
                     founderCard
                 }
@@ -386,19 +387,23 @@ struct MeProfileView: View {
         }
     }
 
-    private var menu: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("ACCOUNT")
-                .font(AppTypographyRole.label)
-                .foregroundStyle(HomeScreenPalette.textSecondary.opacity(0.75))
-                .padding(.bottom, 10)
-            row("person.fill", "Account", accessibilityIdentifier: "me.row.account") { model.open(.account) }
-            row("pencil", "Edit Profile") { model.open(.editProfile) }
+    private var notificationsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "bell.fill")
+                    .foregroundStyle(HomeScreenPalette.iconTint)
+                    .accessibilityHidden(true)
+                Text("Notifications")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("me.notifications.heading")
+            }
+            .font(AppTypographyRole.control)
             Toggle("Bedtime reminders", isOn: Binding(
                 get: { model.settings?.bedtimeRemindersEnabled ?? true },
                 set: { model.setBedtimeRemindersEnabled($0) }
             ))
             .tint(HomeScreenPalette.accent)
+            .frame(minHeight: 48)
             .accessibilityIdentifier("me.bedtimeReminders.toggle")
             Text(model.reminderAuthorization == .denied
                 ? "Notifications are blocked in iOS Settings."
@@ -407,13 +412,33 @@ struct MeProfileView: View {
                 .foregroundStyle(HomeScreenPalette.textSecondary)
                 .accessibilityIdentifier("me.bedtimeReminders.authorization")
             if model.reminderAuthorization == .denied {
-                Button("Open iOS Settings") {
+                Button {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         openURL(url)
                     }
+                } label: {
+                    Text("Open iOS Settings")
+                        .frame(minHeight: 48)
                 }
                 .accessibilityIdentifier("me.bedtimeReminders.openSettings")
             }
+        }
+        .padding(16)
+        .background(HomeScreenPalette.cardSecondary, in: RoundedRectangle(cornerRadius: 20))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(HomeScreenPalette.blueBorder, lineWidth: 1)
+        }
+    }
+
+    private var menu: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("ACCOUNT")
+                .font(AppTypographyRole.label)
+                .foregroundStyle(HomeScreenPalette.textSecondary.opacity(0.75))
+                .padding(.bottom, 10)
+            row("person.fill", "Account", accessibilityIdentifier: "me.row.account") { model.open(.account) }
+            row("pencil", "Edit Profile") { model.open(.editProfile) }
             row("lock.shield.fill", "Privacy & Data", accessibilityIdentifier: "me.row.privacyData") {
                 model.open(.dataPrivacy)
             }

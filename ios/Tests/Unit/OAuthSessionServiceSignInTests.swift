@@ -40,6 +40,7 @@ final class ScriptedSupabaseOAuthAuthenticator: SupabaseOAuthAuthenticating, @un
     private var _behavior: Behavior
     private var _callCount = 0
     private var _lastProviderPassed: AuthenticationProvider?
+    private var _lastSelectAccountPassed: Bool?
 
     init(behavior: Behavior) {
         self._behavior = behavior
@@ -53,14 +54,23 @@ final class ScriptedSupabaseOAuthAuthenticator: SupabaseOAuthAuthenticating, @un
         queue.sync { _lastProviderPassed }
     }
 
+    var lastSelectAccountPassed: Bool? {
+        queue.sync { _lastSelectAccountPassed }
+    }
+
     func setBehavior(_ behavior: Behavior) {
         queue.sync { _behavior = behavior }
     }
 
     func signInWithOAuth(provider: AuthenticationProvider) async throws -> Session {
+        try await signInWithOAuth(provider: provider, selectAccount: false)
+    }
+
+    func signInWithOAuth(provider: AuthenticationProvider, selectAccount: Bool) async throws -> Session {
         let current = queue.sync { () -> Behavior in
             _callCount += 1
             _lastProviderPassed = provider
+            _lastSelectAccountPassed = selectAccount
             return _behavior
         }
 
@@ -74,12 +84,12 @@ final class ScriptedSupabaseOAuthAuthenticator: SupabaseOAuthAuthenticating, @un
 }
 
 final class OAuthSessionServiceSignInTests: XCTestCase {
-    private let fixedNow = Date(timeIntervalSince1970: 1_753_660_800)
-    private let testUserID = UUID(
+    let fixedNow = Date(timeIntervalSince1970: 1_753_660_800)
+    let testUserID = UUID(
         uuid: (0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x43, 0x33, 0x83, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33)
     )
 
-    private func makeService(
+    func makeService(
         store: any SessionSecretStore,
         authenticator: (any SupabaseOAuthAuthenticating)? = nil,
         authRefresher: (any SupabaseAuthRefreshing)? = nil,
@@ -150,6 +160,12 @@ final class OAuthSessionServiceSignInTests: XCTestCase {
         XCTAssertEqual(material.accessToken, "synthetic-signin-access")
         XCTAssertEqual(material.refreshToken, "synthetic-signin-refresh")
 
+        // AUTH-1B: provider completion is a candidate only — no accepted
+        // identity and no success event until durable acceptance.
+        XCTAssertNil(try store.readIdentity())
+        XCTAssertEqual(spyLogger.events, [.signInStarted])
+
+        try await service.acceptSignIn(material)
         let storedIdentity = try store.readIdentity()
         XCTAssertEqual(storedIdentity?.userID, testUserID)
         XCTAssertEqual(storedIdentity?.provider, .apple)
@@ -163,6 +179,11 @@ final class OAuthSessionServiceSignInTests: XCTestCase {
         let rawString = try XCTUnwrap(String(data: rawDataUnwrapped, encoding: .utf8))
         XCTAssertFalse(rawString.contains("synthetic-signin-access"))
         XCTAssertFalse(rawString.contains("synthetic-signin-refresh"))
+
+        // AUTH-1B.2: durable acceptance alone reports no success; success is
+        // recorded only after post-acceptance activation completes.
+        XCTAssertEqual(spyLogger.events, [.signInStarted])
+        service.recordSignInSucceeded()
 
         XCTAssertEqual(spyLogger.events, [.signInStarted, .signInSucceeded])
         XCTAssertEqual(spyLogger.entries.first?.category, .authentication)
@@ -441,8 +462,10 @@ final class OAuthSessionServiceSignInTests: XCTestCase {
             logger: spyLogger
         )
 
+        // Candidate exchange succeeds; durable acceptance is what fails.
+        let candidate = try await service.signIn(provider: .apple)
         do {
-            _ = try await service.signIn(provider: .apple)
+            try await service.acceptSignIn(candidate)
             XCTFail("Expected AuthenticationError.keychainFailure to be thrown")
         } catch let error as AuthenticationError {
             XCTAssertEqual(error, .keychainFailure)
@@ -451,6 +474,7 @@ final class OAuthSessionServiceSignInTests: XCTestCase {
         }
 
         XCTAssertEqual(spyLogger.events, [.signInStarted, .signInFailedUnclassified])
+        XCTAssertNil(try store.readIdentity())
     }
 
     func testSignOutLogsSignOutCompleted() async throws {
@@ -683,7 +707,7 @@ final class OAuthSessionServiceSignInTests: XCTestCase {
         }
         XCTAssertEqual(
             model.feedbackMessage,
-            "This account does not match the protected profile on this device."
+            "This iPhone has data saved for another account. Sign in with the account you used here before."
         )
     }
 
@@ -719,12 +743,12 @@ final class OAuthSessionServiceSignInTests: XCTestCase {
         }
         XCTAssertEqual(
             model.feedbackMessage,
-            "This account does not match the protected profile on this device."
+            "This iPhone has data saved for another account. Sign in with the account you used here before."
         )
     }
 
     @MainActor
-    private func makeAppModel(
+    func makeAppModel(
         authService: any OAuthSessionServicing,
         store: IntegratedPhase1Store? = nil
     ) -> AppModel {

@@ -27,6 +27,10 @@ nonisolated struct SynchronizationBackoff: Sendable {
     )
 }
 
+nonisolated enum SyncFenceError: Error, Sendable {
+    case staleOwner
+}
+
 actor SynchronizationEngine {
     private let database: LocalDatabase
     private let payloadProvider: any OutboundPayloadProviding
@@ -34,6 +38,7 @@ actor SynchronizationEngine {
     private let clock: any Phase1BClock
     private let random: any UnitIntervalRandom
     private let backoff: SynchronizationBackoff
+    private let authorizationCheck: (@Sendable () async throws -> Void)?
 
     init(
         database: LocalDatabase,
@@ -41,7 +46,8 @@ actor SynchronizationEngine {
         remote: any RemoteMutationGateway,
         clock: any Phase1BClock,
         random: any UnitIntervalRandom,
-        backoff: SynchronizationBackoff = .phase1B
+        backoff: SynchronizationBackoff = .phase1B,
+        authorizationCheck: (@Sendable () async throws -> Void)? = nil
     ) {
         self.database = database
         self.payloadProvider = payloadProvider
@@ -49,12 +55,15 @@ actor SynchronizationEngine {
         self.clock = clock
         self.random = random
         self.backoff = backoff
+        self.authorizationCheck = authorizationCheck
     }
 
     @discardableResult
     func synchronizeNext(profileID: UUID, authenticatedUserID: UUID) async throws -> Bool {
+        try await authorizationCheck?()
         var ownership = try await database.acquireSettingsWorkerLock()
         defer { withExtendedLifetime(ownership) {} }
+        try await authorizationCheck?()
         let recovered: Bool = if let ownership {
             try await database.recoverInterruptedSettings(
                 profileID: profileID,
@@ -64,6 +73,7 @@ actor SynchronizationEngine {
         } else {
             false
         }
+        try await authorizationCheck?()
         let startedAt = clock.now()
         guard var operation = try await database.claimNextOperation(
             profileID: profileID,
@@ -78,9 +88,13 @@ actor SynchronizationEngine {
 
         do {
             try Task.checkCancellation()
+            try await authorizationCheck?()
             let request = try await makeRequest(for: operation, authenticatedUserID: authenticatedUserID)
+            try Task.checkCancellation()
+            try await authorizationCheck?()
             var issuedOperation = request.operation
             let acknowledgment = try await remote.apply(request)
+            try await authorizationCheck?()
             try Task.checkCancellation()
             guard acknowledgment.idempotencyKey == operation.idempotencyKey,
                   acknowledgment.entityID == operation.entityID,
@@ -101,13 +115,17 @@ actor SynchronizationEngine {
             issuedOperation.lastErrorCategory = operation.lastErrorCategory
             issuedOperation.nextAttemptAt = operation.nextAttemptAt
             issuedOperation.updatedAt = operation.updatedAt
+            try await authorizationCheck?()
             try await database.acknowledgeRemoteMutation(
                 operation: operation,
                 acknowledgment: acknowledgment,
                 issuedOperation: issuedOperation
             )
             return true
+        } catch let error as SyncFenceError {
+            throw error
         } catch is CancellationError {
+            try await authorizationCheck?()
             operation.state = .failedRecoverable
             operation.lastErrorCategory = .cancelled
             operation.nextAttemptAt = clock.now()
@@ -115,10 +133,12 @@ actor SynchronizationEngine {
             try await database.saveOperation(operation)
             throw CancellationError()
         } catch let error as RemoteMutationError {
+            try await authorizationCheck?()
             apply(error: error, to: &operation)
             try await database.saveOperation(operation)
             return true
         } catch {
+            try await authorizationCheck?()
             operation.state = .failedRecoverable
             operation.lastErrorCategory = .network
             operation.nextAttemptAt = retryDate(for: operation)

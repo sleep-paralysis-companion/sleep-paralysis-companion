@@ -150,6 +150,16 @@ private actor SignOutTestAuthentication: OAuthSessionServicing {
         throw AuthenticationError.cancelled
     }
 
+    func acceptSignIn(_: AuthenticationSessionMaterial) async throws {}
+
+    func withdrawAcceptedSignInIfCurrentMatches(_: AuthenticationSessionMaterial) async throws {}
+
+    nonisolated var currentSDKOwnerID: UUID? {
+        nil
+    }
+
+    nonisolated func recordSignInSucceeded() {}
+
     func signOut() async throws {
         started.fulfill(); if fails {
             throw AuthenticationError.cancelled

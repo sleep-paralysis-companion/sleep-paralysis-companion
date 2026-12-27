@@ -42,63 +42,134 @@ final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
     }
 
     @MainActor
-    func testCleanInstallReachesExplicitProviderConfigurationBoundary() {
-        let app = freshApplication()
+    func testAuth2LogoutMismatchCancelOfflineAndRecoverToHome() throws {
+        let namespace = "ui-auth2-\(UUID().uuidString)"
+        let userA = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+        let logURL = FileManager.default.temporaryDirectory
+            .appending(path: "auth2-log-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: logURL) }
+
+        let app = authenticatedApplication(namespace: namespace, userID: userA, premiumActive: true)
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "sequence"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_INITIAL_PROVIDER"] = "google"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "user_b,cancel,offline,user_a"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_EXCHANGE_LOG"] = logURL.path
         app.launch()
+        defer { app.terminate() }
 
-        XCTAssertTrue(app.buttons["splash.continue"].waitForExistence(timeout: 8))
-        app.buttons["splash.continue"].tap()
+        XCTAssertTrue(app.buttons["Weekly"].waitForExistence(timeout: 15))
+        completeShowcaseOnboarding(in: app, isEntitled: true)
+        XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 12))
 
-        let buildProfileButton = app.buttons["Build my sleep profile"]
-        XCTAssertTrue(buildProfileButton.waitForExistence(timeout: 5))
-        buildProfileButton.tap()
+        // Seed a unique synthetic A marker in Edit Profile before logging out.
+        let markerA = "AUTH22-MARKER-A"
+        let meTab = app.buttons["Me"]
+        makeHittable(meTab, in: app)
+        meTab.tap()
+        let editProfile = app.buttons["Edit Profile"]
+        XCTAssertTrue(waitForExistenceByScrolling(editProfile, in: app))
+        makeHittable(editProfile, in: app)
+        editProfile.tap()
+        let nameField = app.textFields["profile.displayName"]
+        XCTAssertTrue(nameField.waitForExistence(timeout: 8))
+        nameField.tap()
+        nameField.typeText(markerA)
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.buttons["Edit Profile"].waitForExistence(timeout: 8))
 
-        XCTAssertTrue(buildProfileButton.waitForExistence(timeout: 5))
-        buildProfileButton.tap()
+        // Me -> Log Out
+        let logOutRow = app.buttons["me.logOut"]
+        XCTAssertTrue(waitForExistenceByScrolling(logOutRow, in: app))
+        makeHittable(logOutRow, in: app)
+        logOutRow.tap()
+        let confirmLogOut = app.buttons.matching(
+            NSPredicate(format: "label == 'Log Out' AND identifier != 'me.logOut'")
+        ).firstMatch
+        XCTAssertTrue(confirmLogOut.waitForExistence(timeout: 5), app.debugDescription)
+        confirmLogOut.tap()
 
-        XCTAssertTrue(buildProfileButton.waitForExistence(timeout: 5))
-        buildProfileButton.tap()
+        // Returning entry ("Welcome back"): no private Home while signed
+        // out, and the synthetic account never appears on this screen.
+        XCTAssertTrue(app.staticTexts["Welcome back"].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Use the account you used on this iPhone."].exists)
+        XCTAssertFalse(app.buttons["home.manualEpisode"].exists)
+        XCTAssertFalse(app.otherElements["app.tab.shell"].exists)
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'AAAAAAAA'")).firstMatch.exists
+        )
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", markerA)).firstMatch.exists
+        )
+        XCTAssertGreaterThanOrEqual(app.buttons["authentication.google"].frame.height, 44)
+        XCTAssertGreaterThanOrEqual(app.buttons["authentication.apple"].frame.height, 44)
+        capture("after-returning", app: app)
 
-        XCTAssertTrue(app.buttons["authentication.createAccount"].waitForExistence(timeout: 8))
+        // Google B -> mismatch with "Choose Google account"
+        let googleFrameBefore = app.buttons["authentication.google"].frame
+        let appleFrameBefore = app.buttons["authentication.apple"].frame
+        app.buttons["authentication.google"].tap()
+        let mismatchText = "This iPhone has data saved for another account. " +
+            "Sign in with the account you used here before."
+        XCTAssertTrue(app.staticTexts[mismatchText].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(app.buttons["authentication.google"].label, "Choose Google account")
         XCTAssertTrue(app.buttons["authentication.apple"].exists)
-        XCTAssertTrue(app.buttons["authentication.google"].exists)
-        XCTAssertFalse(app.textFields["authentication.fullName"].exists)
-        app.buttons["authentication.goToLogin"].tap()
-        XCTAssertTrue(app.staticTexts["Welcome Back"].waitForExistence(timeout: 3))
-        app.buttons["authentication.goToCreateAccount"].tap()
-        XCTAssertTrue(app.staticTexts["Create your account"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '@'")).firstMatch.exists)
+        XCTAssertEqual(app.buttons["authentication.google"].frame.minY, googleFrameBefore.minY, accuracy: 2)
+        XCTAssertEqual(app.buttons["authentication.apple"].frame.minY, appleFrameBefore.minY, accuracy: 2)
+        XCTAssertFalse(app.buttons["home.manualEpisode"].exists)
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", markerA)).firstMatch.exists
+        )
+        capture("after-mismatch-google", app: app)
+
+        // Cancel -> remains usable with the original provider hint kept:
+        // the cancelled copy stays neutral even though the access state
+        // still records the mismatch.
         app.buttons["authentication.google"].tap()
         XCTAssertTrue(
-            app.staticTexts[
-                "Provider sign-in will be available once configuration is complete."
-            ].waitForExistence(timeout: 3)
+            app.staticTexts["Sign-in was cancelled. Try again when you're ready."].waitForExistence(timeout: 8)
         )
+        XCTAssertEqual(app.buttons["authentication.google"].label, "Choose Google account")
+        XCTAssertTrue(app.buttons["authentication.google"].isEnabled)
+        XCTAssertTrue(app.buttons["authentication.apple"].isEnabled)
+        XCTAssertFalse(app.buttons["home.manualEpisode"].exists)
+        capture("after-cancelled", app: app)
+
+        // Offline -> remains usable with network feedback distinct from
+        // the mismatch copy, and still no private Home.
+        app.buttons["authentication.google"].tap()
+        XCTAssertTrue(
+            app.staticTexts["Network connection is unavailable. Check your connection and try again."]
+                .waitForExistence(timeout: 8)
+        )
+        XCTAssertTrue(app.buttons["authentication.google"].isEnabled)
+        XCTAssertFalse(app.buttons["home.manualEpisode"].exists)
+        capture("after-offline", app: app)
+
+        // Retry Google A -> original Home tab shell, no paywall. Verify the
+        // unique synthetic A marker is present again after recovery.
+        app.buttons["authentication.google"].tap()
+        XCTAssertTrue(app.otherElements["app.tab.shell"].waitForExistence(timeout: 12), app.debugDescription)
+        let homeTab = app.buttons["Home"]
+        XCTAssertTrue(homeTab.waitForExistence(timeout: 8))
+        homeTab.tap()
+        XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.buttons["Weekly"].exists)
         XCTAssertFalse(app.buttons["Start trial"].exists)
         XCTAssertFalse(app.staticTexts["Paywall"].exists)
-    }
-
-    @MainActor
-    func testAccessibilitySizeKeepsPrimaryIntroductionControlsReachable() {
-        let app = freshApplication(
-            arguments: [
-                "-UIPreferredContentSizeCategoryName",
-                "UICTContentSizeCategoryAccessibilityExtraExtraExtraLarge",
-                "-AppleInterfaceStyle",
-                "Dark",
-                "-UIAccessibilityReduceMotionEnabled",
-                "YES",
-            ]
+        let recoveredMe = app.buttons["Me"]
+        makeHittable(recoveredMe, in: app)
+        recoveredMe.tap()
+        XCTAssertTrue(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", markerA))
+                .firstMatch.waitForExistence(timeout: 8),
+            "Synthetic marker A must survive logout, mismatch, cancel, and offline retry."
         )
-        app.launch()
 
-        let splashAction = app.buttons["splash.continue"]
-        XCTAssertTrue(splashAction.waitForExistence(timeout: 8))
-        makeHittable(splashAction, in: app)
-        splashAction.tap()
-
-        let buildProfileAction = app.buttons["Build my sleep profile"]
-        XCTAssertTrue(buildProfileAction.waitForExistence(timeout: 5))
-        makeHittable(buildProfileAction, in: app)
+        let exchanges = try String(contentsOf: logURL, encoding: .utf8)
+            .split(separator: "\n")
+            .map(String.init)
+        XCTAssertEqual(exchanges, ["google", "google", "google", "google"])
     }
 
     @MainActor
@@ -550,6 +621,7 @@ extension ApplicationLaunchUITests {
         let app = authenticatedApplication(namespace: namespace, userID: userID, premiumActive: true)
         app.launchEnvironment["SPC_DISABLE_AUTH_CONFIGURATION"] = "1"
         app.launchEnvironment["SPC_UI_TEST_ME_REMINDER_DIRECTORY"] = directory.path
+        let notificationsHeading = app.staticTexts["me.notifications.heading"]
         let reminderSwitch = app.switches["me.bedtimeReminders.toggle"]
         let permissionMessage = app.staticTexts["me.bedtimeReminders.authorization"]
         let settingsButton = app.buttons["me.bedtimeReminders.openSettings"]
@@ -576,8 +648,12 @@ extension ApplicationLaunchUITests {
             let me = app.buttons["Me"]
             waitFor("Me tab is hittable") { me.exists && me.isHittable }
             me.tap()
+            XCTAssertTrue(notificationsHeading.waitForExistence(timeout: 8))
+            XCTAssertEqual(notificationsHeading.label, "Notifications")
             makeHittable(reminderSwitch, in: app)
             XCTAssertTrue(reminderSwitch.isHittable)
+            XCTAssertEqual(reminderSwitch.label, "Bedtime reminders")
+            XCTAssertLessThan(notificationsHeading.frame.maxY, reminderSwitch.frame.minY)
         }
 
         func checkWakeAlarm(_ phase: String) {

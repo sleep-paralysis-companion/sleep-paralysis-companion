@@ -13,6 +13,7 @@ final class ScriptedSupabaseAuthRefresher: SupabaseAuthRefreshing, @unchecked Se
     private var _behavior: Behavior
     private var _refreshCallCount = 0
     private var _lastRefreshTokenPassed: String?
+    private var _allRefreshTokensPassed: [String?] = []
 
     init(behavior: Behavior) {
         self._behavior = behavior
@@ -26,6 +27,12 @@ final class ScriptedSupabaseAuthRefresher: SupabaseAuthRefreshing, @unchecked Se
         queue.sync { _lastRefreshTokenPassed }
     }
 
+    /// Every refresh token argument in call order, so a test can prove no
+    /// earlier invocation carried a foreign token (not only the last one).
+    var allRefreshTokensPassed: [String?] {
+        queue.sync { _allRefreshTokensPassed }
+    }
+
     func setBehavior(_ behavior: Behavior) {
         queue.sync { _behavior = behavior }
     }
@@ -34,6 +41,7 @@ final class ScriptedSupabaseAuthRefresher: SupabaseAuthRefreshing, @unchecked Se
         let current = queue.sync { () -> Behavior in
             _refreshCallCount += 1
             _lastRefreshTokenPassed = refreshToken
+            _allRefreshTokensPassed.append(refreshToken)
             return _behavior
         }
 

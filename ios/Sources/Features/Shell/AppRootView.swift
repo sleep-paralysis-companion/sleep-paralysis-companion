@@ -2,8 +2,72 @@ import SwiftUI
 
 @MainActor
 struct AppRootView: View {
+    private let model: AppModel?
+    private let installation: InstallationSession?
+    @Environment(\.scenePhase) private var scenePhase
+    @SceneStorage("spc.navigation.v2") private var restoredNavigation = ""
+    @State private var verified = false
+
+    init(model: AppModel) {
+        self.model = model
+        installation = nil
+    }
+
+    #if DEBUG && SPC_ENV_DEVELOPMENT && targetEnvironment(simulator)
+        init(installation: InstallationSession) {
+            model = nil
+            self.installation = installation
+        }
+    #endif
+
+    var body: some View {
+        if let model {
+            SessionContent(model: model)
+        } else if let installation {
+            Group {
+                if scenePhase == .active, verified, let current = installation.current {
+                    SessionContent(model: current)
+                        .id(ObjectIdentifier(current))
+                } else {
+                    SessionShieldView()
+                }
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                verified = false
+                if phase == .active {
+                    installation.launch(restoring: restoredNavigation)
+                    verified = true
+                } else {
+                    installation.obscure()
+                }
+            }
+            .task(id: installation.closing) { [operation = installation.closing] in
+                guard let operation, !Task.isCancelled else { return }
+                installation.resume(operation)
+            }
+            .onChange(of: installation.current == nil) { _, sealed in
+                if sealed {
+                    restoredNavigation = ""
+                }
+            }
+        }
+    }
+}
+
+struct SessionShieldView: View {
+    var body: some View {
+        ZStack {
+            NightBackground()
+            ProgressView("Preparing your private setup")
+                .tint(.white)
+                .foregroundStyle(.white)
+        }
+    }
+}
+
+@MainActor
+private struct SessionContent: View {
     @Bindable var model: AppModel
-    private let activationStore = ManualEpisodeActivationStore.live()
 
     @Environment(\.scenePhase) private var scenePhase
     @SceneStorage("spc.navigation.v2") private var restoredNavigation = ""
@@ -20,6 +84,7 @@ struct AppRootView: View {
                     if let feedback = model.feedbackMessage,
                        model.launchDestination != .home,
                        model.launchDestination != .authentication,
+                       model.launchDestination != .recoverableError,
                        model.path.isEmpty
                     {
                         AppDismissibleFeedbackBanner(message: feedback) {
@@ -70,6 +135,7 @@ struct AppRootView: View {
             restoredNavigation = value
         }
         .onChange(of: scenePhase) { _, phase in
+            guard !model.usesInstallation else { return }
             model.handleScenePhase(phase)
             if phase == .active {
                 attemptManualEpisodeHandoff()
@@ -84,6 +150,8 @@ struct AppRootView: View {
     }
 
     private func attemptManualEpisodeHandoff() {
+        guard !model.usesInstallation else { return }
+        let activationStore = ManualEpisodeActivationStore.live()
         guard let activation = try? activationStore.firstPending(),
               model.requestSleepSessionAudioAction(activation.action ?? .startOrResume)
         else { return }
@@ -111,6 +179,8 @@ struct AppRootView: View {
         case .authentication:
             FigmaAuthenticationView(
                 state: model.authenticationState,
+                accessState: model.accountAccessState,
+                savedAccountHint: model.savedAccountEntryHint,
                 feedback: model.feedbackMessage,
                 isConfigured: model.isAuthenticationConfigured,
                 signIn: model.signIn
@@ -145,12 +215,18 @@ struct AppRootView: View {
         case .home:
             AppTabShellView(model: model)
         case .recoverableError:
+            let recovery = model.recoverableErrorPresentation
             AppStateView(
-                title: "Local data needs attention",
-                message: "Your protected local data could not be opened. Retry without replacing it.",
-                systemImage: "externaldrive.badge.exclamationmark",
-                actionTitle: "Try again",
-                action: { model.activate(restoredState: restoredNavigation) }
+                title: LocalizedStringKey(recovery.title),
+                message: LocalizedStringKey(recovery.message),
+                systemImage: recovery.systemImage,
+                actionTitle: recovery.actionTitle.map { LocalizedStringKey($0) },
+                action: recovery.actionTitle == nil
+                    ? nil
+                    : { model.retryRecoverableError(restoredState: restoredNavigation) },
+                isBusy: recovery.isBusy,
+                headingAccessibilityIdentifier: "recoverableError.title",
+                actionAccessibilityIdentifier: "recoverableError.retry"
             )
         }
     }

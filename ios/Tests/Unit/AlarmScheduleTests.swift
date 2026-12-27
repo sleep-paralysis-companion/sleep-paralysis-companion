@@ -13,6 +13,57 @@ final class AlarmScheduleTests: XCTestCase {
         AlarmLocalDate(year: 2026, month: 8, day: 16)
     }
 
+    func testEditorRoundTripPreservesAllWakeRoleCombinations() {
+        for original in [ScheduleUIModel.newSleep, ScheduleUIModel.newWakeOnly] {
+            for final in [false, true] {
+                for gentle in [nil, 10] {
+                    var draft = original
+                    draft.isEnabled = true
+                    draft.finalWakeAlarmEnabled = final
+                    draft.gentleWakeLeadMinutes = gentle
+                    let saved = draft.domainValue(profileID: UUID(), existing: nil, sortOrder: 0)
+                    let reopened = ScheduleUIModel(saved)
+                    XCTAssertEqual(reopened.finalWakeAlarmEnabled, final)
+                    XCTAssertEqual(reopened.gentleWakeLeadMinutes, gentle)
+                    XCTAssertEqual(reopened.bedtimeReminderLeadMinutes, draft.bedtimeReminderLeadMinutes)
+                    let roles = WakeAlarmPlanner.plans(for: saved).map(\.role)
+                    XCTAssertEqual(roles.contains(.finalWake), final)
+                    XCTAssertEqual(roles.contains(.gentleAudio), gentle != nil)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testTurningOffFinalAlarmCancelsOnlyThatRoleEvenWithDeniedPermission() async throws {
+        let scheduler = AuthorizedTestWakeAlarmScheduler()
+        let service = WakeAlarmService(scheduler: scheduler)
+        var schedule = SleepSchedule.defaultValue.alarmSchedule
+        let unrelated = UUID()
+        scheduler.activeAlarmIDs.insert(unrelated)
+        let initial = await service.reconcile(schedule: schedule, state: .init(scheduleID: schedule.id))
+        XCTAssertEqual(initial.1, .scheduled)
+        let final = try XCTUnwrap(initial.0.finalAlarmID.flatMap(UUID.init(uuidString:)))
+        let gentle = try XCTUnwrap(initial.0.gentleAlarmID.flatMap(UUID.init(uuidString:)))
+
+        scheduler.authorization = .denied
+        schedule.finalWakeAlarmEnabled = false
+        scheduler.failCancelIDs = [final]
+        let failed = await service.reconcile(schedule: schedule, state: initial.0)
+        XCTAssertEqual(failed.1, .failed)
+        XCTAssertEqual(failed.0.finalAlarmID, final.uuidString)
+        scheduler.failCancelIDs = []
+        let retried = await service.reconcile(schedule: schedule, state: failed.0)
+        XCTAssertEqual(retried.1, .denied)
+        XCTAssertNil(retried.0.finalAlarmID)
+        XCTAssertEqual(scheduler.activeAlarmIDs, [unrelated, gentle])
+
+        schedule.wakeReminderLeadMinutes = nil
+        let silent = await service.reconcile(schedule: schedule, state: retried.0)
+        XCTAssertEqual(silent.1, .notRequested)
+        XCTAssertEqual(scheduler.activeAlarmIDs, [unrelated])
+    }
+
     func testFullScheduleHasIndependentWakePlans() throws {
         let id = try XCTUnwrap(UUID(uuidString: "10000000-0000-4000-8000-000000000001"))
         let schedule = AlarmSchedule(

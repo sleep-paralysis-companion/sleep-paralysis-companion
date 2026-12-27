@@ -110,7 +110,7 @@ struct HomeView: View {
                     .map { "One time · \($0.formatted(date: .abbreviated, time: .omitted))" } ?? "One time")
                 : weekdaySummary(tonight.repeatWeekdaysMask),
             preWakeSummary: tonight.gentleWakeLeadMinutes.map { "\($0)m gentle" } ?? "No gentle wake",
-            soundSummary: tonight.wakeAudio.title,
+            soundSummary: tonight.finalWakeAlarmEnabled ? tonight.wakeAudio.title : "Final alarm off",
             isEnabled: tonight.isEnabled,
             onOpenEditor: {
                 AppHaptics.secondaryCTA(hapticsEnabled: model.settings?.hapticsEnabled != false)

@@ -68,7 +68,7 @@ final class LocalDatabaseTests: XCTestCase {
         }
         let database = try LocalDatabase(path: path)
         let version = try await database.schemaVersion()
-        XCTAssertEqual(version, 12)
+        XCTAssertEqual(version, 13)
         let operations = try await database.operations(profileID: profile.id)
         XCTAssertEqual(operations.count, 3)
         XCTAssertEqual(operations[0].id, superseded.id)

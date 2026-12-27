@@ -65,6 +65,7 @@ nonisolated struct AlarmPreferenceRecord: Codable, FetchableRecord, PersistableR
     var oneTimeLocalDate: String?
     var bedtimeReminderLeadMinutes: Int?
     var prewakeLeadMinutes: Int?
+    var finalWakeAlarmEnabled: Bool
     var wakeAudioKind: String
     var wakeAudioReference: String
     var displayOrder: Int

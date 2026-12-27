@@ -241,66 +241,26 @@ final class WakeAlarmServiceGate {
         let state = normalizedState(for: schedule, state: state)
         let plans = WakeAlarmPlanner.plans(for: schedule)
 
-        guard !plans.isEmpty else {
-            let cancelResult = cancelOwnedAlarmsTrackingRemaining(for: schedule, state: state)
-            if cancelResult.hadError {
-                return (
-                    updated(
-                        state,
-                        scheduleID: schedule.id,
-                        alarmIDs: (
-                            gentleAlarmID: cancelResult.gentleAlarmID,
-                            finalAlarmID: cancelResult.finalAlarmID
-                        ),
-                        systemState: .failed,
-                        result: .failed
-                    ),
-                    .failed
-                )
-            }
-            return (
-                updated(
-                    state,
-                    scheduleID: schedule.id,
-                    alarmIDs: (gentleAlarmID: nil, finalAlarmID: nil),
-                    systemState: .notScheduled,
-                    result: .none
-                ),
-                .notRequested
-            )
-        }
-
-        let resolvedSound = if let soundResolver {
+        let resolvedSound: SystemAudioAssetResolution? = if plans.isEmpty {
+            nil
+        } else if let soundResolver {
             soundResolver(schedule.wakeAudio)
         } else {
             resolveAlarmSound(for: schedule.wakeAudio)
         }
         guard let sound = resolvedSound else {
-            let cancelResult = cancelOwnedAlarmsTrackingRemaining(for: schedule, state: state)
-            if cancelResult.hadError {
-                return (
-                    updated(
-                        state,
-                        scheduleID: schedule.id,
-                        alarmIDs: (
-                            gentleAlarmID: cancelResult.gentleAlarmID,
-                            finalAlarmID: cancelResult.finalAlarmID
-                        ),
-                        systemState: .failed,
-                        result: .failed
-                    ),
-                    .failed
-                )
-            }
+            let remaining = cancelOwnedAlarmsTrackingRemaining(for: schedule, state: state)
+            let outcome: WakeAlarmSchedulingOutcome = plans.isEmpty ? .notRequested : .audioAssetUnavailable
+            let status: AlarmSystemState = plans.isEmpty ? .notScheduled : .needsAttention
             return (
                 updated(
                     state,
                     scheduleID: schedule.id,
-                    alarmIDs: (gentleAlarmID: nil, finalAlarmID: nil),
-                    systemState: .needsAttention,
-                    result: .failed
+                    alarmIDs: (gentleAlarmID: remaining.gentleAlarmID, finalAlarmID: remaining.finalAlarmID),
+                    systemState: remaining.hadError ? .failed : status,
+                    result: remaining.hadError || !plans.isEmpty ? .failed : .none
                 ),
-                .audioAssetUnavailable
+                remaining.hadError ? .failed : outcome
             )
         }
         let soundName = sound.fileName
@@ -314,11 +274,29 @@ final class WakeAlarmServiceGate {
             }
             let authorized = authorization == .authorized || requestedAuth == .authorized
             guard authorized else {
+                // Permission to add alarms may have changed since the last save.
+                // Still retire any role the person explicitly switched off.
+                let keepGentle = schedule.hasWakeAudioPlan
+                let keepFinal = schedule.hasFinalWakePlan
+                if !keepFinal || !keepGentle {
+                    let role: WakeAlarmEventRole = keepGentle ? .finalWake : .gentleAudio
+                    let persisted = persistedAlarmID(for: role, state: state)
+                    let stable = deterministicAlarmID(scheduleID: schedule.id, role: role)
+                    let obsolete = try scheduler.alarmIDs().filter { id in
+                        id == persisted || id == stable || (!keepFinal && id == schedule.id)
+                    }
+                    for id in obsolete {
+                        try scheduler.cancel(id: id)
+                    }
+                }
                 return (
                     updated(
                         state,
                         scheduleID: schedule.id,
-                        alarmIDs: (gentleAlarmID: state.gentleAlarmID, finalAlarmID: state.finalAlarmID),
+                        alarmIDs: (
+                            gentleAlarmID: keepGentle ? state.gentleAlarmID : nil,
+                            finalAlarmID: keepFinal ? state.finalAlarmID : nil
+                        ),
                         systemState: .denied,
                         result: .denied
                     ),

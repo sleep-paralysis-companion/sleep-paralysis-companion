@@ -119,6 +119,7 @@ nonisolated extension AlarmPreferenceRecord {
         oneTimeLocalDate = nil
         bedtimeReminderLeadMinutes = nil
         prewakeLeadMinutes = nil
+        finalWakeAlarmEnabled = true
         wakeAudioKind = "bundled"
         wakeAudioReference = value.alarmSoundFileName.map { "bundled:\($0)" }
             ?? "bundled:SPCWakeUpGentleLoop.caf"
@@ -146,6 +147,7 @@ nonisolated extension AlarmPreferenceRecord {
         oneTimeLocalDate = value.oneTimeDate?.iso8601String
         bedtimeReminderLeadMinutes = value.bedtimeReminderLeadMinutes
         prewakeLeadMinutes = value.wakeReminderLeadMinutes
+        finalWakeAlarmEnabled = value.finalWakeAlarmEnabled
         wakeAudioKind = value.wakeAudio.map(AlarmPreferenceRecord.audioKind) ?? "bundled"
         wakeAudioReference = value.wakeAudio.map(AlarmPreferenceRecord.audioReference)
             ?? "bundled:SPCWakeUpGentleLoop.caf"
@@ -205,7 +207,7 @@ nonisolated extension AlarmPreferenceRecord {
             oneTimeDate: schedule,
             bedtimeReminderLeadMinutes: bedtimeReminderLeadMinutes,
             wakeReminderLeadMinutes: prewakeLeadMinutes,
-            finalWakeAlarmEnabled: true,
+            finalWakeAlarmEnabled: finalWakeAlarmEnabled,
             wakeAudio: audio,
             snoozeMinutes: snoozeMinutes,
             isEnabled: enabledIntent,
