@@ -180,6 +180,19 @@ final class Auth221ExportAndRecoveryTests: XCTestCase {
         return (model, store)
     }
 
+    @MainActor
+    private func resetAfterSignInRefresh(_ scheduler: Auth22RecordingReminderScheduler) async -> Bool {
+        // Sign-in publishes Home before its separate reminder refresh finishes.
+        await waitForAppModel { scheduler.removalCount > 0 }
+        let count = scheduler.removalCount
+        guard count == 1 else {
+            XCTFail("Expected one sign-in reminder removal, observed \(count).")
+            return false
+        }
+        scheduler.resetCount()
+        return true
+    }
+
     /// 1a. Injected throwing removal on an existing protected synthetic ZIP:
     /// no false completion, no session clear, no .splash, no published URL,
     /// `exportsCompleted == false` persisted, then rebuild & retry over the
@@ -208,7 +221,7 @@ final class Auth221ExportAndRecoveryTests: XCTestCase {
             fileExists: StructuredExportFileOperations.live.fileExists
         ))
 
-        setup.scheduler.resetCount()
+        guard await resetAfterSignInRefresh(setup.scheduler) else { return }
         setup.model.deleteAllLocalData()
         await waitForAppModel {
             setup.model.launchDestination == .recoverableError && !setup.model.isDeletionCleanupRunning
@@ -308,7 +321,7 @@ final class Auth221ExportAndRecoveryTests: XCTestCase {
         try FileManager.default.createDirectory(at: setup.exportDirectory, withIntermediateDirectories: true)
         let zipURL = setup.exportDirectory.appendingPathComponent("spc-export-interrupted.zip")
         try Data("synthetic-export-zip".utf8).write(to: zipURL)
-        setup.scheduler.resetCount()
+        guard await resetAfterSignInRefresh(setup.scheduler) else { return }
 
         let removedOnce = NSLockBox(false)
         let faultStore = setup.faultStore
@@ -336,6 +349,7 @@ final class Auth221ExportAndRecoveryTests: XCTestCase {
         XCTAssertTrue(record.progress.remindersCompleted)
         XCTAssertTrue(record.progress.audioCompleted)
         XCTAssertFalse(record.progress.exportsCompleted)
+        XCTAssertEqual(setup.scheduler.removalCount, 1)
 
         faultStore.failCleanupWrites = false
         setup.model.retryRecoverableError()
