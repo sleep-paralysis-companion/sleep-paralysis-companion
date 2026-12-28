@@ -180,6 +180,10 @@ extension ApplicationLaunchUITests {
                 "YES",
             ]
         )
+        // Deterministic simulator-only sizing: the app applies genuine SwiftUI
+        // accessibility5 to the root when this flag meets a fresh UUID namespace.
+        // The scroll assertion below still verifies the effective layout independently.
+        app.launchEnvironment["SPC_UI_TEST_REQUIRE_AX3XL_LAYOUT"] = "1"
         app.launch()
 
         let splashAction = app.buttons["splash.continue"]
