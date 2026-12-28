@@ -574,10 +574,11 @@ final class AppModelAccessPolicyTests: XCTestCase {
         XCTAssertFalse(model.isPaywallPresented)
     }
 
-    func testEndOfOnboardingPaywallTriggersOnceForFreeUserAndNeverOnLaterScheduleEdits() async {
+    func testEndOfOnboardingPaywallTriggersOnceForFreeUserAndNeverOnLaterScheduleEdits() async throws {
         let session = Phase1BFixture.session(userID: UUID())
         let storeNamespace = "test-paywall-free-\(UUID().uuidString)"
         let store = makeTestPhase1Store(namespace: storeNamespace)
+        _ = try await store.resume(session: session)
         let mockService = MockSubscriptionService(initialStatus: .inactive)
         let analytics = SpyUsageAnalyticsRecorder()
         let model = makeTestAppModel(
@@ -643,9 +644,10 @@ final class AppModelAccessPolicyTests: XCTestCase {
         XCTAssertTrue(relaunchedModel.hasPresentedOnboardingPaywall)
     }
 
-    func testEndOfOnboardingPaywallIsSkippedWhenAlreadyEntitled() async {
+    func testEndOfOnboardingPaywallIsSkippedWhenAlreadyEntitled() async throws {
         let session = Phase1BFixture.session(userID: UUID())
         let store = makeTestPhase1Store(namespace: "test-paywall-entitled-\(UUID().uuidString)")
+        _ = try await store.resume(session: session)
         let mockService = MockSubscriptionService(initialStatus: .active)
         let model = makeTestAppModel(
             authService: ScriptedOAuthSessionService(restoreResult: .fresh(session)),

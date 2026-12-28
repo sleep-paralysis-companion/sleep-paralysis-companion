@@ -6,6 +6,96 @@ import XCTest
 /// files stay within the file length budget.
 extension ApplicationLaunchUITests {
     @MainActor
+    func testNewStoreWithSurvivingIdentityRequiresSignIn() {
+        checkNewStoreLaunch(survivingIdentity: true)
+    }
+
+    @MainActor
+    func testNewStoreWithoutIdentityRequiresSignIn() {
+        checkNewStoreLaunch(survivingIdentity: false)
+    }
+
+    @MainActor
+    func testNewStoreWithSurvivingIdentityRequiresSignInAtAX3XL() {
+        checkNewStoreLaunch(survivingIdentity: true, largeText: true)
+    }
+
+    @MainActor
+    func testNewStoreWithoutIdentityRequiresSignInAtAX3XL() {
+        checkNewStoreLaunch(survivingIdentity: false, largeText: true)
+    }
+
+    @MainActor
+    private func checkNewStoreLaunch(survivingIdentity: Bool, largeText: Bool = false) {
+        let arguments = largeText ? [
+            "-UIPreferredContentSizeCategoryName", UIContentSizeCategory.accessibilityExtraExtraExtraLarge.rawValue,
+        ] : []
+        let size = largeText ? "ax3xl" : "default"
+        let logURL = FileManager.default.temporaryDirectory
+            .appending(path: "new-store-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: logURL) }
+        let app = freshApplication(arguments: arguments)
+        let chosenID = UUID().uuidString
+        // Both scenarios use isolated storage. configured_sequence discards the initial
+        // identity, while sequence retains a previous Google user without seeding a profile.
+        app.launchEnvironment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] = UUID().uuidString
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = survivingIdentity ? "sequence" : "configured_sequence"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_INITIAL_PROVIDER"] = "google"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_USER_B"] = chosenID
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "cancel,user_b"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_EXCHANGE_LOG"] = logURL.path
+        app.launchEnvironment["SPC_UI_TEST_PREMIUM_ACTIVE"] = "0"
+        app.launch()
+        defer { app.terminate() }
+
+        let splash = app.buttons["splash.continue"]
+        XCTAssertTrue(splash.waitForExistence(timeout: 15))
+        makeHittable(splash, in: app)
+        splash.tap()
+        for title in ["Wake up gently!", "Support when you\nneed it most.", "A familiar voice\nguiding to calmness"] {
+            XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 8))
+            let next = app.buttons["Build my sleep profile"]
+            makeHittable(next, in: app)
+            next.tap()
+        }
+        XCTAssertTrue(app.staticTexts["Welcome"].waitForExistence(timeout: 8))
+        let google = app.buttons["authentication.google"]
+        let apple = app.buttons["authentication.apple"]
+        let weekly = app.buttons["Weekly"]
+        XCTAssertTrue(apple.exists)
+        XCTAssertFalse(weekly.exists)
+        waitForExchangeLog([], at: logURL)
+        makeHittable(google, in: app)
+        google.tap()
+        let cancelled = app.staticTexts["Sign-in was cancelled. Try again when you're ready."]
+        XCTAssertTrue(cancelled.waitForExistence(timeout: 8))
+        XCTAssertTrue(google.isEnabled && apple.isEnabled)
+        capture("new-store-cancel-\(size)", app: app)
+        XCTAssertFalse(weekly.exists)
+        waitForExchangeLog(["google"], at: logURL)
+        makeHittable(apple, in: app)
+        apple.tap()
+        XCTAssertTrue(weekly.waitForExistence(timeout: 12))
+        waitForExchangeLog(["google", "apple"], at: logURL)
+        makeHittable(weekly, in: app)
+        capture("new-store-question-\(size)", app: app)
+        weekly.tap()
+        let secondQuestion = app.buttons["I lie awake scared for a while"]
+        XCTAssertTrue(secondQuestion.waitForExistence(timeout: 8))
+        app.terminate()
+
+        // Ordinary relaunch uses the accepted Apple identity and the same local draft.
+        // Leave profile seeding off so a missing or incorrectly bound profile fails.
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "sequence"
+        app.launchEnvironment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] = chosenID
+        app.launchEnvironment["SPC_UI_TEST_AUTH_INITIAL_PROVIDER"] = "apple"
+        app.launch()
+        XCTAssertTrue(secondQuestion.waitForExistence(timeout: 15))
+        XCTAssertFalse(splash.exists)
+        waitForExchangeLog(["google", "apple"], at: logURL)
+    }
+
+    @MainActor
     func testAuth2AccessibilityAndAppearanceSnapshots() {
         let cases: [(String, [String])] = [
             ("after-ax3xl-fresh", [
@@ -83,7 +173,7 @@ extension ApplicationLaunchUITests {
         let app = freshApplication(
             arguments: [
                 "-UIPreferredContentSizeCategoryName",
-                "UICTContentSizeCategoryAccessibilityExtraExtraExtraLarge",
+                UIContentSizeCategory.accessibilityExtraExtraExtraLarge.rawValue,
                 "-AppleInterfaceStyle",
                 "Dark",
                 "-UIAccessibilityReduceMotionEnabled",
@@ -97,9 +187,41 @@ extension ApplicationLaunchUITests {
         makeHittable(splashAction, in: app)
         splashAction.tap()
 
+        // The accessibility layout scrolls. The default introduction uses a fixed canvas.
+        let title = "Wake up gently!"
+        XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.scrollViews.containing(.staticText, identifier: title).firstMatch.exists)
+        capture("introduction-ax3xl", app: app)
         let buildProfileAction = app.buttons["Build my sleep profile"]
         XCTAssertTrue(buildProfileAction.waitForExistence(timeout: 5))
         makeHittable(buildProfileAction, in: app)
+        capture("introduction-action-ax3xl", app: app)
+    }
+
+    @MainActor
+    func launchFreshRetryScenario(sequence: String, logURL: URL) -> XCUIApplication {
+        let app = freshApplication()
+        app.launchEnvironment["SPC_DISABLE_AUTH_CONFIGURATION"] = "0"
+        // Select isolated preferences. configured_sequence discards this identity at launch.
+        app.launchEnvironment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] = UUID().uuidString
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "configured_sequence"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = sequence
+        app.launchEnvironment["SPC_UI_TEST_AUTH_EXCHANGE_LOG"] = logURL.path
+        XCTAssertNil(app.launchEnvironment["SPC_UI_TEST_SEED_LINKED_PROFILE"])
+        app.launch()
+
+        XCTAssertTrue(app.buttons["splash.continue"].waitForExistence(timeout: 8))
+        app.buttons["splash.continue"].tap()
+        let buildProfileButton = app.buttons["Build my sleep profile"]
+        for title in ["Wake up gently!", "Support when you\nneed it most.", "A familiar voice\nguiding to calmness"] {
+            XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 5))
+            XCTAssertTrue(buildProfileButton.waitForExistence(timeout: 5))
+            buildProfileButton.tap()
+        }
+        XCTAssertTrue(app.staticTexts["Welcome"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["Weekly"].exists)
+        waitForExchangeLog([], at: logURL)
+        return app
     }
 
     @MainActor
@@ -108,22 +230,8 @@ extension ApplicationLaunchUITests {
             .appending(path: "auth2-rapid-\(UUID().uuidString).txt")
         defer { try? FileManager.default.removeItem(at: logURL) }
 
-        let app = freshApplication()
-        app.launchEnvironment["SPC_DISABLE_AUTH_CONFIGURATION"] = "0"
-        app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "configured_sequence"
-        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "delay:8000:offline,offline,user_a"
-        app.launchEnvironment["SPC_UI_TEST_AUTH_EXCHANGE_LOG"] = logURL.path
-        app.launch()
+        let app = launchFreshRetryScenario(sequence: "delay:8000:offline,offline,user_a", logURL: logURL)
         defer { app.terminate() }
-
-        XCTAssertTrue(app.buttons["splash.continue"].waitForExistence(timeout: 8))
-        app.buttons["splash.continue"].tap()
-        let buildProfileButton = app.buttons["Build my sleep profile"]
-        for _ in 0 ..< 3 {
-            XCTAssertTrue(buildProfileButton.waitForExistence(timeout: 5))
-            buildProfileButton.tap()
-        }
-        XCTAssertTrue(app.staticTexts["Welcome"].waitForExistence(timeout: 8))
         capture("after-fresh", app: app)
 
         // First tap starts the held exchange; the processing label proves
@@ -168,12 +276,14 @@ extension ApplicationLaunchUITests {
 
         // A fresh retry then succeeds with exactly one exchange per tap:
         // no double navigation and no paywall on the way to onboarding.
+        capture("rapid-offline-retry", app: app)
         google.tap()
         XCTAssertTrue(app.buttons["Weekly"].waitForExistence(timeout: 12), app.debugDescription)
         XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == 'Weekly'")).count, 1)
         XCTAssertFalse(app.buttons["Start trial"].exists)
         XCTAssertFalse(app.staticTexts["Paywall"].exists)
         waitForExchangeLog(["google", "google", "google"], at: logURL)
+        capture("rapid-question-one", app: app)
     }
 
     /// Bounded wait for a control to report disabled: the accessibility

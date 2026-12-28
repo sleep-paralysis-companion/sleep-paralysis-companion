@@ -23,8 +23,7 @@ final class OnboardingPersistenceTests: XCTestCase {
             wakeAlarms: wakeAlarms,
             subscriptionService: MockSubscriptionService(initialStatus: .active)
         )
-        model.activate()
-        try await waitUntil { model.launchDestination == .question(.episodeFrequency) }
+        try await startOnboarding(model)
         model.answer(frequency: .weekly)
         try await waitUntil { model.launchDestination == .question(.postEpisodeFeeling) }
         model.answer(feeling: .awakeScared)
@@ -216,8 +215,7 @@ final class OnboardingPersistenceTests: XCTestCase {
         let store = makeTestPhase1Store(namespace: namespace)
         let model = makeTestAppModel(authService: auth, store: store)
 
-        model.activate()
-        try await waitUntil { model.launchDestination == .question(.episodeFrequency) }
+        try await startOnboarding(model)
 
         model.answer(frequency: .rarely)
         try await waitUntil { model.launchDestination == .question(.postEpisodeFeeling) }
@@ -305,8 +303,7 @@ final class OnboardingPersistenceTests: XCTestCase {
             subscriptionService: subscription
         )
 
-        model.activate()
-        try await waitUntil { model.launchDestination == .question(.episodeFrequency) }
+        try await startOnboarding(model)
         model.answer(frequency: .weekly)
         try await waitUntil { model.launchDestination == .question(.postEpisodeFeeling) }
         model.answer(feeling: .awakeScared)
@@ -376,6 +373,22 @@ final class OnboardingPersistenceTests: XCTestCase {
         }
         let afterFault = try await database.profile(id: incomplete.id)
         XCTAssertEqual(afterFault?.displayName, "Incomplete User")
+    }
+
+    @MainActor
+    private func startOnboarding(_ model: AppModel) async throws {
+        model.activate()
+        try await waitUntil { model.launchDestination != .loading }
+        XCTAssertEqual(model.launchDestination, .splash)
+        XCTAssertNil(model.profileID)
+        model.continueFromSplash()
+        for page in FeatureIntroductionPage.allCases.indices {
+            XCTAssertEqual(model.launchDestination, .introduction(page))
+            model.advanceIntroduction(from: page)
+        }
+        XCTAssertEqual(model.launchDestination, .authentication)
+        model.signIn(provider: .apple)
+        try await waitUntil { model.launchDestination == .question(.episodeFrequency) }
     }
 
     @MainActor

@@ -258,6 +258,16 @@ final class Auth011PostAcceptanceRecoveryTests: XCTestCase {
             hook: { stage in stages.append(stage.rawValue) }
         ))
         _ = retryStore
+        retryModel.activate()
+        await waitForAppModel { retryModel.launchDestination != .loading }
+        XCTAssertEqual(retryModel.launchDestination, .splash)
+        XCTAssertNil(retryModel.userID)
+        XCTAssertNil(retryModel.profileID)
+        XCTAssertEqual(try orderStore.readIdentity()?.userID, userB)
+        XCTAssertEqual(stages.all, ["willActivate"])
+        await auth01AssertNoGatewayTraffic(gateway)
+        retryModel.continueFromSplash()
+        retryModel.skipIntroduction()
         retryModel.signIn(provider: .google)
         await waitForAppModel { retryModel.launchDestination == .question(.episodeFrequency) }
         XCTAssertEqual(retryModel.userID, userA)
@@ -415,6 +425,21 @@ final class Auth011PostAcceptanceRecoveryTests: XCTestCase {
         let probe = try LocalDatabase(path: auth01DatabasePath(namespace: harness.namespace))
         let failureOwner = try await probe.firstProfileAccountUserID()
         XCTAssertEqual(failureOwner, userA)
+
+        // This fault came after local activation. A cold launch can reopen the
+        // matching profile even without a gateway to drain the pending work.
+        let existing = try await probe.activeProfile()
+        let profileID = try XCTUnwrap(existing?.id)
+        let pending = try await probe.operations(profileID: profileID)
+        XCTAssertEqual(pending.count, 2)
+        let relaunched = makeTestAppModel(authService: harness.service, store: harness.store)
+        relaunched.activate()
+        await waitForAppModel { relaunched.launchDestination != .loading }
+        XCTAssertEqual(relaunched.launchDestination, .question(.episodeFrequency))
+        XCTAssertEqual(relaunched.profileID, profileID)
+        XCTAssertEqual(relaunched.userID, userA)
+        let preserved = try await probe.operations(profileID: profileID)
+        XCTAssertEqual(Set(preserved.map(\.id)), Set(pending.map(\.id)))
 
         // Retry: activation completes, the worker drains the same queue once,
         // and no duplicate operations appear (enqueue is idempotent).

@@ -72,25 +72,20 @@ extension ApplicationLaunchUITests {
         // 6. Me Tab -> Edit Profile -> Terminate & Relaunch -> Home
         returnToTabShell(in: app)
         app.buttons["Me"].tap()
-        sleep(1)
-        qaLog("b3-free-me-badge", app.staticTexts["me.badge.free"].exists, "FREE badge visible on Me", app: app)
+        let freeBadge = app.staticTexts["me.badge.free"].waitForExistence(timeout: 1)
+        qaLog("b3-free-me-badge", freeBadge, "FREE badge visible on Me", app: app)
         let editProfile = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Edit Profile'")).firstMatch
-        _ = scrollToElement(editProfile, in: app)
-        if editProfile.exists, editProfile.isHittable {
-            editProfile.tap()
-            let nameField = app.textFields["profile.displayName"]
-            if nameField.waitForExistence(timeout: 5) {
-                nameField.tap()
-                nameField.typeText("QA Free")
-                if app.buttons["Save"].exists {
-                    app.buttons["Save"].tap()
-                }
-                sleep(1)
-            }
-        }
+        guard waitForExistenceByScrolling(editProfile, in: app, timeout: 5),
+              tapVisibleMeRow(editProfile, in: app, checkpoint: "b3-free-edit-visible")
+        else { return XCTFail(app.debugDescription) }
+        let nameField = app.textFields["profile.displayName"]
+        guard nameField.waitForExistence(timeout: 5) else { return XCTFail(app.debugDescription) }
+        nameField.tap()
+        nameField.typeText("QA Free")
+        app.buttons["Save"].tap()
         qaLog(
             "b3-free-edit-profile",
-            app.staticTexts["Hi, QA Free"].exists,
+            app.staticTexts["Hi, QA Free"].waitForExistence(timeout: 1),
             "Greeting updated to Hi, QA Free",
             app: app
         )

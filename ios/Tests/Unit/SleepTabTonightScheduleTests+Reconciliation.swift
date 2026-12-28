@@ -231,28 +231,71 @@ extension SleepTabTonightScheduleTests {
             isEnabled: true
         )
 
-        XCTAssertTrue(model.saveScheduleUI(scheduleA))
-        XCTAssertTrue(model.saveScheduleUI(scheduleB))
-
         let aGentleID = WakeAlarmService.deterministicAlarmID(scheduleID: scheduleA.id, role: .gentleAudio)
         let aFinalID = WakeAlarmService.deterministicAlarmID(scheduleID: scheduleA.id, role: .finalWake)
+        let bGentleID = WakeAlarmService.deterministicAlarmID(scheduleID: scheduleB.id, role: .gentleAudio)
+        let bFinalID = WakeAlarmService.deterministicAlarmID(scheduleID: scheduleB.id, role: .finalWake)
+        let alphaIDs: Set<UUID> = [aGentleID, aFinalID]
+        let betaIDs: Set<UUID> = [bGentleID, bFinalID]
 
-        try await waitUntil {
-            wakeScheduler.activeAlarmIDs.contains(aGentleID)
-                && wakeScheduler.activeAlarmIDs.contains(aFinalID)
+        // Every save reconciles the whole list. Require a new scheduling result for
+        // every affected row before another save can publish a competing warning.
+        enum SaveFailure: Error {
+            case saveRejected, missingPendingState, saveFailed, commitMismatch
+        }
+        @MainActor
+        func saveAndReconcile(_ draft: ScheduleUIModel, tonight: Bool = false) async throws {
+            let ids = Set(model.alarmSchedules.map(\.id)).union([draft.id])
+            let previous = model.alarmSchedulingStates
+            let accepted = tonight
+                ? model.saveTonightScheduleDraft(draft, immediate: true)
+                : model.saveScheduleUI(draft)
+            guard accepted else { throw SaveFailure.saveRejected }
+            @MainActor
+            func outcome() -> ScheduleSaveOutcome {
+                tonight ? model.tonightScheduleSaveState : model.scheduleEditorSaveState
+            }
+            guard outcome() == .pending(scheduleID: draft.id) else { throw SaveFailure.missingPendingState }
+            let expected = ScheduleSaveOutcome.savedLocally(scheduleID: draft.id, isEnabled: draft.isEnabled)
+            var reconciled = false
+            try await waitUntil {
+                if case .failedLocally = outcome() {
+                    return true
+                }
+                reconciled = outcome() == expected && ids.allSatisfy { id in
+                    guard let state = model.alarmSchedulingStates[id] else { return false }
+                    return state.revision > (previous[id]?.revision ?? 0)
+                }
+                return reconciled
+            }
+            guard reconciled, outcome() == expected else { throw SaveFailure.saveFailed }
+            let rows = try await db.alarmSchedules(profileID: seededProfile.id)
+            let row = try XCTUnwrap(rows.first { $0.id == draft.id })
+            guard Set(rows.map(\.id)) == ids, row.isEnabled == draft.isEnabled,
+                  row.wakeMinute == draft.wakeMinute
+            else { throw SaveFailure.commitMismatch }
         }
 
+        try await saveAndReconcile(scheduleA)
+        try await saveAndReconcile(scheduleB)
+        guard wakeScheduler.activeAlarmIDs == alphaIDs.union(betaIDs),
+              model.alarmSchedulingStates[scheduleA.id]?.systemState == .scheduled,
+              model.alarmSchedulingStates[scheduleB.id]?.systemState == .scheduled,
+              model.scheduleReconciliationWarnings.isEmpty
+        else { return XCTFail("Expected both persisted schedules and all four roles before cancellation") }
+
         // Inject cancellation failure for Alpha Alarm's wake alarms
-        wakeScheduler.failCancelIDs = [aGentleID, aFinalID]
+        wakeScheduler.failCancelIDs = alphaIDs
 
         var disabledA = scheduleA
         disabledA.isEnabled = false
         model.setTonightSchedule(scheduleA)
-        XCTAssertTrue(model.saveTonightScheduleDraft(disabledA, immediate: true))
-
-        try await waitUntil {
-            model.scheduleReconciliationWarnings[scheduleA.id]?.service == .wakeAlarmCancellation
-        }
+        try await saveAndReconcile(disabledA, tonight: true)
+        guard model.scheduleReconciliationWarnings[scheduleA.id]?.service == .wakeAlarmCancellation,
+              model.feedbackMessage?.contains("Alpha Alarm") == true,
+              model.feedbackMessage?.contains("could not be cancelled") == true,
+              wakeScheduler.activeAlarmIDs == alphaIDs.union(betaIDs)
+        else { return XCTFail("Missing Alpha cancellation warning or retained roles after Off commit") }
 
         // Local Off choice is preserved, retry state is retained, warning is explicit & attributed
         XCTAssertFalse(model.alarmSchedules.first(where: { $0.id == scheduleA.id })?.isEnabled ?? true)
@@ -268,21 +311,25 @@ extension SleepTabTonightScheduleTests {
         // Saving an unrelated schedule B must NOT replace Alpha Alarm's outstanding warning with a success banner
         var editedB = scheduleB
         editedB.wakeMinute = 35
-        XCTAssertTrue(model.saveScheduleUI(editedB))
-        try await waitUntil {
-            model.alarmSchedules.first(where: { $0.id == scheduleB.id })?.wakeMinute == 35
-        }
-        XCTAssertEqual(model.scheduleReconciliationWarnings[scheduleA.id]?.service, .wakeAlarmCancellation)
-        XCTAssertTrue(model.feedbackMessage?.contains("Alpha Alarm") == true)
+        try await saveAndReconcile(editedB)
+        guard model.alarmSchedules.first(where: { $0.id == scheduleB.id })?.wakeMinute == 35,
+              model.scheduleReconciliationWarnings[scheduleA.id]?.service == .wakeAlarmCancellation,
+              model.feedbackMessage?.contains("Alpha Alarm") == true,
+              model.feedbackMessage?.contains("could not be cancelled") == true,
+              model.feedbackMessage?.contains("Tonight's alarm saved (off)") == false
+        else { return XCTFail("Beta refresh must retain Alpha's cancellation feedback") }
 
         // Clear fault and retry saving Alpha Alarm Off -> clears warning and cancels both roles
         wakeScheduler.failCancelIDs.removeAll()
-        XCTAssertTrue(model.saveScheduleUI(disabledA))
-        try await waitUntil {
-            model.scheduleReconciliationWarnings[scheduleA.id] == nil
-                && !wakeScheduler.activeAlarmIDs.contains(aGentleID)
-                && !wakeScheduler.activeAlarmIDs.contains(aFinalID)
-        }
+        try await saveAndReconcile(disabledA)
+        XCTAssertNil(model.scheduleReconciliationWarnings[scheduleA.id])
+        XCTAssertEqual(wakeScheduler.activeAlarmIDs, betaIDs)
+        let cleared = try XCTUnwrap(model.alarmSchedulingStates[scheduleA.id])
+        XCTAssertTrue(cleared.systemAlarmIDs.isEmpty)
+        let finalRows = try await db.alarmSchedules(profileID: seededProfile.id)
+        let beta = try XCTUnwrap(finalRows.first { $0.id == scheduleB.id })
+        XCTAssertTrue(beta.isEnabled)
+        XCTAssertEqual(beta.wakeMinute, 35)
         XCTAssertEqual(model.alarmSchedulingStates[scheduleA.id]?.systemState, .notScheduled)
         XCTAssertNil(model.feedbackMessage)
     }

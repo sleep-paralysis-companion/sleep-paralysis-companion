@@ -721,8 +721,9 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
 
         // Verify Privacy & Data screen
         let privacyButton = app.buttons["me.row.privacyData"]
-        XCTAssertTrue(privacyButton.waitForExistence(timeout: 6))
-        privacyButton.tap()
+        guard privacyButton.waitForExistence(timeout: 6),
+              tapVisibleMeRow(privacyButton, in: app, checkpoint: "billing-privacy-visible")
+        else { return XCTFail(app.debugDescription) }
         XCTAssertTrue(app.navigationBars["Data and privacy"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["Delete all local app data"].waitForExistence(timeout: 4))
         capture("data-privacy-dark", app: app)
@@ -730,8 +731,9 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
 
         // Verify Help and Legal billing & refund links
         let helpButton = app.buttons["me.row.helpLegal"]
-        XCTAssertTrue(helpButton.waitForExistence(timeout: 6))
-        helpButton.tap()
+        guard helpButton.waitForExistence(timeout: 6),
+              tapVisibleMeRow(helpButton, in: app, checkpoint: "billing-help-visible")
+        else { return XCTFail(app.debugDescription) }
         XCTAssertTrue(app.navigationBars["Help and legal"].waitForExistence(timeout: 8))
         let manageLink = app.links["helpLegal.manageSubscriptions"]
         let manageButton = app.buttons["helpLegal.manageSubscriptions"]

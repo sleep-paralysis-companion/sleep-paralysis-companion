@@ -689,8 +689,7 @@ final class AppModel {
     private func performActivation(restoredState: String) async {
         startupRecoveryKind = nil
         deletionCleanupFailure = nil
-        // An interrupted local deletion never runs an ordinary restore:
-        // restore would recreate a profile from the surviving identity.
+        // An interrupted local deletion must finish before inspecting any profile.
         // Fail closed with the protected cleanup record (AUTH-2.2).
         if await blockActivationIfLocalDeletionPending() {
             return
@@ -716,16 +715,26 @@ final class AppModel {
         await loadSubscriptionsAndRefreshEntitlements()
         do {
             try Task.checkCancellation()
-            let restored = try await authentication.restore()
+            #if DEBUG
+                try await AppCompositionRoot.seedAuthenticatedUITestProfileIfRequested(in: store)
+            #endif
+            // Credentials can outlive the app container. Only attempt refresh or
+            // legacy migration when this installation already has a linked owner.
+            let localProfileID = try await store.automaticRestoreProfileID()
             try Task.checkCancellation()
-            guard let restoreResult = restored else {
-                savedAccountEntryHint = await (try? store.savedAccountEntryHint()) ?? .empty
+            let restored = localProfileID == nil ? nil : try await authentication.restore()
+            try Task.checkCancellation()
+            guard let localProfileID, let restoreResult = restored else {
+                let hint = try await store.savedAccountEntryHint()
+                try Task.checkCancellation()
+                savedAccountEntryHint = hint
                 launchDestination = .splash
                 authenticationState = authentication.isConfigured ? .ready : .configurationRequired
                 accountAccessState = .signedOut
                 return
             }
             try await resume(
+                profileID: localProfileID,
                 session: restoreResult.session,
                 restoredState: restoredState,
                 credentialRecovery: restoreResult.allowsCredentialRecovery
@@ -4589,14 +4598,18 @@ final class AppModel {
         feedbackMessage = nil
     }
 
-    /// Restore-path activation: the stored identity is already durable,
-    /// so local activation and publication may proceed together.
+    /// Recheck the preflight profile in the activation transaction.
     private func resume(
+        profileID: UUID,
         session: AuthenticationSessionMaterial,
         restoredState: String,
         credentialRecovery: Bool
     ) async throws {
-        let snapshot = try await store.resume(session: session, credentialRecovery: credentialRecovery)
+        let snapshot = try await store.resume(
+            session: session,
+            credentialRecovery: credentialRecovery,
+            restoringProfileID: profileID
+        )
         try Task.checkCancellation()
         publish(snapshot: snapshot, session: session, restoredState: restoredState)
     }

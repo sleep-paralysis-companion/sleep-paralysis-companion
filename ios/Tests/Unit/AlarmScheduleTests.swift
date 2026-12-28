@@ -381,7 +381,9 @@ final class AlarmScheduleTests: XCTestCase {
             result: .success(session),
             restoreResult: .fresh(session)
         )
-        let model = makeTestAppModel(authService: auth, store: makeTestPhase1Store(namespace: namespace))
+        let store = makeTestPhase1Store(namespace: namespace)
+        _ = try await store.resume(session: session)
+        let model = makeTestAppModel(authService: auth, store: store)
         model.activate()
         try await waitUntil { model.profileID != nil && model.launchDestination != .loading }
         model.setLaunchDestinationForTesting(.home)
@@ -473,13 +475,43 @@ final class AlarmScheduleTests: XCTestCase {
         disabledDraft.wakeHour = 5
         disabledDraft.wakeMinute = 30
         disabledDraft.isEnabled = false
-        XCTAssertTrue(model.saveScheduleUI(disabledDraft))
+        let disabledID = disabledDraft.id
+        guard model.saveScheduleUI(disabledDraft) else {
+            return XCTFail("Disabled schedule save was rejected: \(model.scheduleEditorSaveState)")
+        }
+
+        // An accepted editor save is pending until the independent SQLite reader sees it.
+        let expectedIDs = Set([alpha.id, beta.id, gamma.id, disabledID])
+        try await waitUntil {
+            if case let .failedLocally(id, message) = model.scheduleEditorSaveState, id == disabledID {
+                throw NSError(domain: "DisabledScheduleSave", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+            }
+            let rows = try await db.alarmSchedules(profileID: profileID)
+            return rows.count == 4 && rows.contains { $0.id == disabledID && !$0.isEnabled }
+        }
+        let committed = try await db.alarmSchedules(profileID: profileID)
+        let disabled = try XCTUnwrap(committed.first { $0.id == disabledID })
+        guard committed.count == 4, Set(committed.map(\.id)) == expectedIDs,
+              disabled.name == disabledDraft.name, !disabled.isEnabled,
+              disabled.wakeHour == alphaRow.wakeHour, disabled.wakeMinute == alphaRow.wakeMinute
+        else {
+            return XCTFail("Committed schedules did not preserve the disabled draft and the three original IDs")
+        }
 
         // 6. Relaunch preserves all 4 schedules
         let relaunched = makeTestAppModel(authService: auth, store: makeTestPhase1Store(namespace: namespace))
         relaunched.activate()
-        try await waitUntil { relaunched.profileID != nil && relaunched.alarmSchedules.count == 4 }
-        XCTAssertEqual(Set(relaunched.alarmSchedules.map(\.name)), ["Alpha", "Beta", "Gamma", "Disabled Same Time"])
+        try await waitUntil { relaunched.profileID == profileID && relaunched.alarmSchedules.count == 4 }
+        let restored = try XCTUnwrap(relaunched.alarmSchedules.first { $0.id == disabledID })
+        guard Set(relaunched.alarmSchedules.map(\.id)) == expectedIDs,
+              !restored.isEnabled, restored.name == disabled.name
+        else {
+            return XCTFail("Relaunch did not restore the four committed IDs and disabled schedule")
+        }
+        let names = Set(relaunched.alarmSchedules.map(\.name))
+        guard names == ["Alpha", "Beta", "Gamma", "Disabled Same Time"] else {
+            return XCTFail("Unexpected schedule names after relaunch: \(names)")
+        }
 
         // 7. Delete Beta, fill up to 8-item cap, verify 9th is rejected, delete one and re-add
         relaunched.deleteScheduleUI(editedBeta)
@@ -517,13 +549,17 @@ final class AlarmScheduleTests: XCTestCase {
     @MainActor
     private func waitUntil(
         timeoutNanoseconds: UInt64 = 2_000_000_000,
-        condition: @escaping @MainActor () async -> Bool
+        line: UInt = #line,
+        condition: @escaping @MainActor () async throws -> Bool
     ) async throws {
         let start = DispatchTime.now().uptimeNanoseconds
-        while await !condition() {
+        while try await !condition() {
             if DispatchTime.now().uptimeNanoseconds - start > timeoutNanoseconds {
-                XCTFail("Timed out waiting for condition")
-                return
+                throw NSError(
+                    domain: "AlarmScheduleTests",
+                    code: Int(line),
+                    userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for condition at line \(line)"]
+                )
             }
             try await Task.sleep(nanoseconds: 20_000_000)
         }

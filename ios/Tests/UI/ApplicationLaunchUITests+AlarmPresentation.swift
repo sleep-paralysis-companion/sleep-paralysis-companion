@@ -294,7 +294,9 @@ extension ApplicationLaunchUITests {
         capture("manage-new-full-alarm", app: app)
         let finalWake = app.switches["schedule.editor.finalWakeAlarm"].firstMatch
         XCTAssertTrue(finalWake.waitForExistence(timeout: 5))
-        makeHittable(finalWake, in: app)
+        guard revealFinalWakeSwitch(finalWake, in: app) else {
+            return XCTFail("Final wake switch is outside the editor viewport. \(app.debugDescription)")
+        }
         XCTAssertEqual(finalWake.value as? String, "1")
         finalWake.tap()
         XCTAssertEqual(finalWake.value as? String, "0")

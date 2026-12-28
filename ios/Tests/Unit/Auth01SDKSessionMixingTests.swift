@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 @testable import SleepParalysisCompanion
 import Supabase
 import XCTest
@@ -700,5 +701,93 @@ extension Auth01SDKSessionMixingTests {
         XCTAssertEqual(try counting.readIdentity()?.userID, userB)
         XCTAssertEqual(counting.writeCount, writesBefore)
         XCTAssertEqual(counting.totalDeleteCount, 0)
+    }
+}
+
+extension Auth01SDKSessionMixingTests {
+    private enum SurvivingCredentials {
+        case fresh, identityOnly, legacy, offline
+    }
+
+    @MainActor
+    private func checkNewStore(_ credentials: SurvivingCredentials) async throws {
+        let gateway = Auth01RecordingGateway()
+        let analytics = Auth01RecordingAnalytics()
+        let authenticator = ScriptedSupabaseOAuthAuthenticator(behavior: .failure(AuthenticationError.cancelled))
+        let refresher = try ScriptedSupabaseAuthRefresher(
+            behavior: credentials == .legacy
+                ? .success(sdkSession(userA, expiresAt: sdkFreshExpiry()))
+                : .failure(URLError(.notConnectedToInternet))
+        )
+        let harness = makeAuth01Harness(
+            authenticator: authenticator, refresher: refresher, remote: gateway, now: fixedNow
+        )
+        switch credentials {
+        case .fresh:
+            try writeStoredA(harness, expiresAt: freshExpiry())
+            try seedSDK(harness, userID: userA, expiresAt: sdkFreshExpiry())
+        case .identityOnly:
+            try writeStoredA(harness, expiresAt: freshExpiry())
+        case .offline:
+            try writeStoredA(harness, expiresAt: fixedNow.addingTimeInterval(-3600))
+        case .legacy:
+            let legacy = AuthenticationSessionMaterial(
+                userID: userA,
+                provider: .apple,
+                accessToken: Auth01Markers.accessA,
+                refreshToken: Auth01Markers.refreshA,
+                expiresAt: freshExpiry()
+            )
+            try harness.keychain.write(
+                JSONEncoder().encode(legacy),
+                service: SessionKeychainIdentity.service,
+                account: SessionKeychainIdentity.legacyAccount
+            )
+        }
+        let originalIdentity = try harness.sessionStore.readIdentity()
+        let originalLegacy = try harness.sessionStore.readLegacyMaterial()
+        let model = makeTestAppModel(
+            authService: harness.service, store: harness.store, analytics: analytics
+        )
+        model.activate()
+        await waitForAppModel { model.launchDestination != .loading }
+        XCTAssertEqual(model.launchDestination, .splash)
+        XCTAssertNil(model.profileID)
+        XCTAssertNil(model.userID)
+        XCTAssertEqual(model.accountAccessState, .signedOut)
+        XCTAssertTrue(analytics.identifiedUserIDs.compactMap(\.self).isEmpty)
+        XCTAssertEqual(authenticator.callCount, 0)
+        XCTAssertEqual(refresher.refreshCallCount, 0)
+        XCTAssertTrue(try harness.sessionStore.readIdentity() == originalIdentity)
+        XCTAssertTrue(try harness.sessionStore.readLegacyMaterial() == originalLegacy)
+        XCTAssertEqual(harness.client.auth.currentSession?.user.id, credentials == .fresh ? userA : nil)
+        let database = try LocalDatabase(path: auth01DatabasePath(namespace: harness.namespace))
+        let profile = try await database.activeProfile()
+        XCTAssertNil(profile?.id)
+        let queued = try await database.pool.read { db in
+            try Int.fetchOne(db, sql: "SELECT count(*) FROM sync_operations")
+        }
+        XCTAssertEqual(queued, 0)
+        await auth01AssertNoGatewayTraffic(gateway)
+    }
+
+    @MainActor
+    func testNewStoreWithFreshSDKAndIdentityRequiresExplicitSignIn() async throws {
+        try await checkNewStore(.fresh)
+    }
+
+    @MainActor
+    func testNewStoreWithIdentityOnlyRequiresExplicitSignIn() async throws {
+        try await checkNewStore(.identityOnly)
+    }
+
+    @MainActor
+    func testNewStoreWithLegacyMaterialRequiresExplicitSignIn() async throws {
+        try await checkNewStore(.legacy)
+    }
+
+    @MainActor
+    func testNewStoreWithOfflineIdentityRequiresExplicitSignIn() async throws {
+        try await checkNewStore(.offline)
     }
 }

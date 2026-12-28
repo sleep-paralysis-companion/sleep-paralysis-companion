@@ -483,12 +483,34 @@ final class Auth221ExportAndRecoveryTests: XCTestCase {
     /// 2a. Locked startup without a pending deletion keeps the exact unlock
     /// instruction in `recoverableErrorPresentation` and retries cleanly.
     @MainActor
-    func testLockedStartupWithoutPendingDeletionShowsUnlockGuidanceAndRetries() async {
-        let authService = ScriptedOAuthSessionService(
-            restoreError: AuthenticationError.keychainFailure
+    func testLockedStartupWithoutPendingDeletionShowsUnlockGuidanceAndRetries() async throws {
+        let authenticator = ScriptedSupabaseOAuthAuthenticator(behavior: .failure(AuthenticationError.cancelled))
+        let harness = makeAuth01Harness(authenticator: authenticator, now: fixedNow)
+        let session = sessionMaterial(userID: userA)
+        let profile = try await harness.store.resume(session: session).profile
+        try await harness.store.saveDraft(QuestionnaireDraft(
+            id: UUID(),
+            profileID: profile.id,
+            accountUserID: userA,
+            episodeFrequency: .weekly,
+            postEpisodeFeeling: nil,
+            calmingPersonContext: nil,
+            createdAt: fixedNow,
+            updatedAt: fixedNow
+        ))
+        let faultStore = Auth21FaultSessionStore(keychain: harness.keychain)
+        try faultStore.writeIdentity(AuthenticationIdentityRecord(session: session))
+        faultStore.failReads = true
+        let authService = SupabaseOAuthSessionService(
+            client: harness.client,
+            sessionStore: faultStore,
+            oauthAuthenticator: authenticator,
+            logger: NoOpPrivacySafeLogger(),
+            clock: FixedClock(value: fixedNow)
         )
         let model = makeTestAppModel(
             authService: authService,
+            store: harness.store,
             structuredExportDirectory: makeTempExportDirectory()
         )
 
@@ -510,6 +532,14 @@ final class Auth221ExportAndRecoveryTests: XCTestCase {
         )
         XCTAssertEqual(presentation.actionTitle, "Try again")
         XCTAssertFalse(presentation.isBusy)
+        XCTAssertNil(model.profileID)
+
+        faultStore.failReads = false
+        model.retryRecoverableError()
+        await waitForAppModel { model.launchDestination == .question(.postEpisodeFeeling) }
+        XCTAssertEqual(model.profileID, profile.id)
+        XCTAssertEqual(model.userID, userA)
+        XCTAssertNil(model.startupRecoveryKind)
     }
 
     /// 2b. Locked cleanup-record read with NO pending marker uses neutral
@@ -557,12 +587,15 @@ final class Auth221ExportAndRecoveryTests: XCTestCase {
 
     /// 2c. Ordinary database/local-data open failure preserves DB-open guidance.
     @MainActor
-    func testOrdinaryDatabaseFailureShowsLocalDataGuidance() async {
-        let authService = ScriptedOAuthSessionService(
-            restoreError: LocalDatabaseError.corruptOrUnreadable
-        )
+    func testOrdinaryDatabaseFailureShowsLocalDataGuidance() async throws {
+        let namespace = "auth221-corrupt-\(UUID().uuidString)"
+        let url = try LocalStoreLocation(namespace: namespace).databaseURL()
+        let damaged = Data(repeating: 0xAB, count: 4096)
+        try damaged.write(to: url, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         let model = makeTestAppModel(
-            authService: authService,
+            authService: ScriptedOAuthSessionService(restoreResult: .fresh(sessionMaterial(userID: userA))),
+            store: makeTestPhase1Store(namespace: namespace),
             structuredExportDirectory: makeTempExportDirectory()
         )
 
@@ -575,6 +608,8 @@ final class Auth221ExportAndRecoveryTests: XCTestCase {
         XCTAssertEqual(presentation.title, "Local data needs attention")
         XCTAssertEqual(presentation.message, "Your protected local data could not be opened. Nothing was replaced.")
         XCTAssertEqual(presentation.actionTitle, "Try again")
+        XCTAssertNil(model.profileID)
+        XCTAssertEqual(try Data(contentsOf: url), damaged)
     }
 
     /// 2d. Locked cleanup-record read WITH a legacy Boolean marker shows

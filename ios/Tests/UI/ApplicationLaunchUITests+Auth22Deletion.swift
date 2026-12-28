@@ -76,6 +76,11 @@ extension ApplicationLaunchUITests {
         let dataPrivacy = app.buttons["me.row.privacyData"]
         XCTAssertTrue(waitForExistenceByScrolling(dataPrivacy, in: app))
         makeHittable(dataPrivacy, in: app)
+        // The schedule permission banner can cover this row after scrolling.
+        let dismiss = app.buttons["Dismiss message"].firstMatch
+        if dismiss.exists, dismiss.isHittable {
+            dismiss.tap()
+        }
         dataPrivacy.tap()
         let deleteRow = app.buttons["Delete all local app data"]
         XCTAssertTrue(waitForExistenceByScrolling(deleteRow, in: app))
@@ -141,27 +146,14 @@ extension ApplicationLaunchUITests {
             .appending(path: "auth22-inflight-\(UUID().uuidString).txt")
         defer { try? FileManager.default.removeItem(at: logURL) }
 
-        let app = freshApplication()
-        app.launchEnvironment["SPC_DISABLE_AUTH_CONFIGURATION"] = "0"
-        app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "configured_sequence"
-        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "delay:5000:offline,user_a"
-        app.launchEnvironment["SPC_UI_TEST_AUTH_EXCHANGE_LOG"] = logURL.path
-        app.launch()
+        let app = launchFreshRetryScenario(sequence: "delay:5000:offline,user_a", logURL: logURL)
         defer { app.terminate() }
-
-        XCTAssertTrue(app.buttons["splash.continue"].waitForExistence(timeout: 8))
-        app.buttons["splash.continue"].tap()
-        let buildProfileButton = app.buttons["Build my sleep profile"]
-        for _ in 0 ..< 3 {
-            XCTAssertTrue(buildProfileButton.waitForExistence(timeout: 5))
-            buildProfileButton.tap()
-        }
-        XCTAssertTrue(app.staticTexts["Welcome"].waitForExistence(timeout: 8))
 
         let google = app.buttons["authentication.google"]
         google.tap()
         XCTAssertTrue(app.buttons["Signing in with Google…"].waitForExistence(timeout: 3))
         waitForDisabled(google)
+        waitForDisabled(app.buttons["authentication.apple"])
 
         // Background WHILE the controlled exchange is genuinely outstanding.
         XCUIDevice.shared.press(.home)
@@ -170,11 +162,17 @@ extension ApplicationLaunchUITests {
         let offlineMessage = "Network connection is unavailable. Check your connection and try again."
         XCTAssertTrue(app.staticTexts[offlineMessage].waitForExistence(timeout: 12))
         XCTAssertTrue(google.isEnabled)
+        XCTAssertTrue(app.buttons["authentication.apple"].isEnabled)
         waitForExchangeLog(["google"], at: logURL)
 
+        capture("inflight-offline-retry", app: app)
         google.tap()
         XCTAssertTrue(app.buttons["Weekly"].waitForExistence(timeout: 12))
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == 'Weekly'")).count, 1)
+        XCTAssertFalse(app.buttons["Start trial"].exists)
+        XCTAssertFalse(app.staticTexts["Paywall"].exists)
         waitForExchangeLog(["google", "google"], at: logURL)
+        capture("inflight-question-one", app: app)
     }
 
     @MainActor

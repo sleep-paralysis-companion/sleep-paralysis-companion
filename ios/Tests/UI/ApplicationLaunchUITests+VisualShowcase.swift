@@ -31,6 +31,7 @@ extension ApplicationLaunchUITests {
         capture("05-authentication-configuration-boundary", app: freshApp)
         freshApp.terminate()
 
+        XCTContext.runActivity(named: "Switch to a separate fixture with injected identity and linked profile") { _ in }
         let app = authenticatedApplication(namespace: namespace, userID: userID, premiumActive: false)
         app.launch()
         _ = app.buttons["Weekly"].waitForExistence(timeout: 15)

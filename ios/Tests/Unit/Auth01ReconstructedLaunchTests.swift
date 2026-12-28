@@ -55,6 +55,65 @@ final class Auth01ReconstructedLaunchTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testNewStoreAllowsExplicitGoogleBAfterCancellingWithSurvivingAppleA() async throws {
+        let key = "reinstall-\(UUID().uuidString)"
+        let (client, storage) = makeAuth01IsolatedClient(storageKey: key)
+        let identities = KeychainSessionStore(keychain: LockedKeychain())
+        let provider = Auth01PersistenceMirroringAuthenticator(
+            storage: storage, storageKey: key, behavior: .failure(AuthenticationError.cancelled)
+        )
+        let service = SupabaseOAuthSessionService(
+            client: client,
+            sessionStore: identities,
+            oauthAuthenticator: provider,
+            logger: NoOpPrivacySafeLogger(),
+            clock: FixedClock(value: fixedNow)
+        )
+        let expiry = Date().addingTimeInterval(3600)
+        try identities.writeIdentity(AuthenticationIdentityRecord(userID: userA, provider: .apple, expiresAt: expiry))
+        try seedAuth01SDKSession(Auth01SDKSessionSeed(
+            storage: storage,
+            storageKey: key,
+            userID: userA,
+            provider: .apple,
+            accessMarker: Auth01Markers.accessA,
+            refreshMarker: Auth01Markers.refreshA,
+            expiresAt: expiry
+        ))
+        let model = makeTestAppModel(authService: service)
+        model.activate()
+        await waitForAppModel { model.launchDestination != .loading }
+        XCTAssertEqual(model.launchDestination, .splash)
+        model.continueFromSplash()
+        model.skipIntroduction()
+        model.signIn(provider: .google)
+        await model.activeSignInTask?.value
+        XCTAssertEqual(model.authenticationState, .cancelled)
+        XCTAssertEqual(model.launchDestination, .authentication)
+        XCTAssertNil(model.profileID)
+        XCTAssertNil(model.userID)
+        XCTAssertEqual(client.auth.currentSession?.user.id, userA)
+        XCTAssertEqual(try identities.readIdentity()?.userID, userA)
+
+        // Only the explicit provider callback replaces the SDK session.
+        try provider.setBehavior(.success(Auth01Markers.sdkSession(
+            userID: userB,
+            provider: .google,
+            accessMarker: Auth01Markers.accessB,
+            refreshMarker: Auth01Markers.refreshB,
+            expiresAt: expiry
+        )))
+        model.signIn(provider: .google)
+        await model.activeSignInTask?.value
+        XCTAssertEqual(model.launchDestination, .question(.episodeFrequency))
+        XCTAssertEqual(model.userID, userB)
+        XCTAssertNotNil(model.profileID)
+        XCTAssertEqual(client.auth.currentSession?.user.id, userB)
+        XCTAssertEqual(try identities.readIdentity()?.userID, userB)
+        XCTAssertEqual(try identities.readIdentity()?.provider, .google)
+    }
+
     /// Phase 1 on a first fixture generation: complete A onboarding, add a
     /// sentinel plus its pending mutation, sign out through the real AppModel
     /// action, authenticate as B, and observe local rejection. Returns only

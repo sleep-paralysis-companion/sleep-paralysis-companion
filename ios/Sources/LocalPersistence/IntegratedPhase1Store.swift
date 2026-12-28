@@ -96,6 +96,14 @@ actor IntegratedPhase1Store {
         try await databaseInstance().savedAccountEntryHint()
     }
 
+    func automaticRestoreProfileID() async throws -> UUID? {
+        guard let profile = try await databaseInstance().activeProfile(),
+              profile.ownership == .accountLinked, profile.accountLinkState == .linked
+        else { return nil }
+        guard profile.accountUserID != nil else { throw LocalDatabaseError.corruptOrUnreadable }
+        return profile.id
+    }
+
     /// Read-only profile lookup for deletion-cleanup retry (AUTH-2.1):
     /// resolves the profile that still owns local artifacts when the
     /// in-memory session is already closed. Performs no writes.
@@ -128,7 +136,8 @@ actor IntegratedPhase1Store {
     func resume(
         session: AuthenticationSessionMaterial,
         credentialRecovery: Bool = false,
-        attemptID: UUID? = nil
+        attemptID: UUID? = nil,
+        restoringProfileID: UUID? = nil
     ) async throws -> Phase1ResumeSnapshot {
         if let attemptID {
             latestResumeAttemptID = attemptID
@@ -142,7 +151,8 @@ actor IntegratedPhase1Store {
             userID: session.userID,
             provider: session.provider,
             sessionExpiresAt: session.expiresAt,
-            now: Date()
+            now: Date(),
+            restoringProfileID: restoringProfileID
         )
         if credentialRecovery {
             _ = try? await database.recoverCredentialParkedOperations(

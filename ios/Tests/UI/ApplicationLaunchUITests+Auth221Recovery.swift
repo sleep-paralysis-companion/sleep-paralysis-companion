@@ -6,7 +6,7 @@ import XCTest
 extension ApplicationLaunchUITests {
     @MainActor
     func testLockedStartupShowsUnlockGuidanceAndRetriesCleanly() {
-        let app = freshApplication()
+        let app = authenticatedApplication(premiumActive: false)
         app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "locked_restore"
         app.launch()
         defer { app.terminate() }
@@ -27,7 +27,7 @@ extension ApplicationLaunchUITests {
         capture("auth221-locked-startup", app: app)
 
         retry.tap()
-        XCTAssertTrue(app.buttons["splash.continue"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["Weekly"].waitForExistence(timeout: 10), app.debugDescription)
     }
 
     @MainActor

@@ -152,6 +152,12 @@ final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
         XCTAssertTrue(app.otherElements["app.tab.shell"].waitForExistence(timeout: 12), app.debugDescription)
         let homeTab = app.buttons["Home"]
         XCTAssertTrue(homeTab.waitForExistence(timeout: 8))
+        // Restoring the saved schedule can present a permission warning.
+        let dismiss = app.buttons["Dismiss message"].firstMatch
+        if dismiss.exists, dismiss.isHittable {
+            dismiss.tap()
+        }
+        XCTAssertTrue(homeTab.wait(for: \.isHittable, toEqual: true, timeout: 5))
         homeTab.tap()
         XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 8), app.debugDescription)
         XCTAssertFalse(app.buttons["Weekly"].exists)
@@ -371,12 +377,12 @@ final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
 
         app.buttons["Me"].tap()
         let editProfile = app.buttons["Edit Profile"]
-        XCTAssertTrue(waitForExistenceByScrolling(editProfile, in: app))
-        makeHittable(editProfile, in: app)
-        editProfile.tap()
+        guard waitForExistenceByScrolling(editProfile, in: app),
+              tapVisibleMeRow(editProfile, in: app, checkpoint: "b2-1-edit-visible")
+        else { return XCTFail(app.debugDescription) }
 
         let nameField = app.textFields["profile.displayName"]
-        XCTAssertTrue(nameField.waitForExistence(timeout: 8))
+        guard nameField.waitForExistence(timeout: 8) else { return XCTFail(app.debugDescription) }
         nameField.tap()
         nameField.typeText("QA Free")
         app.buttons["Save"].tap()

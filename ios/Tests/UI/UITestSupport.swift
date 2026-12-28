@@ -24,6 +24,7 @@ extension SPCUITestHelper where Self: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["SPC_LOCAL_STORE_NAMESPACE"] = namespace
         app.launchEnvironment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] = userID
+        app.launchEnvironment["SPC_UI_TEST_SEED_LINKED_PROFILE"] = "1"
         if let showcaseRoute {
             app.launchEnvironment["SPC_UI_TEST_SHOWCASE_ROUTE"] = showcaseRoute
         }
@@ -120,6 +121,67 @@ extension SPCUITestHelper where Self: XCTestCase {
             }
         }
         XCTFail("Could not bring \(element) fully into the visible viewport. \(app.debugDescription)")
+    }
+
+    @MainActor
+    func tapVisibleMeRow(_ row: XCUIElement, in app: XCUIApplication, checkpoint: String) -> Bool {
+        let page = app.scrollViews.firstMatch
+        let tab = app.buttons["Me"]
+        let warning = app.staticTexts["feedback.banner"].firstMatch
+        let dismiss = app.buttons["Dismiss message"].firstMatch
+        guard page.exists, tab.exists, row.exists else { return false }
+        for _ in 0 ..< 6 {
+            let frame = row.frame
+            let viewport = page.frame.intersection(app.frame)
+            let top = max(viewport.minY, app.statusBars.firstMatch.exists ? app.statusBars.firstMatch.frame.maxY : 0)
+            let bottom = min(viewport.maxY, tab.frame.minY) - 12
+            if warning.exists, warning.frame.intersects(frame), dismiss.exists, dismiss.isHittable {
+                dismiss.tap()
+                continue
+            }
+            let visibleTop = max(top, warning.exists ? warning.frame.maxY : top) + 12
+            if frame.minY >= visibleTop, frame.maxY <= bottom, row.isHittable {
+                capture(checkpoint, app: app)
+                row.tap()
+                return true
+            }
+            let limit = viewport.height * 0.35
+            let distance = min(limit, max(-limit, frame.midY - (visibleTop + bottom) / 2))
+            let start = page.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: distance > 0 ? 0.7 : 0.3))
+            start.press(
+                forDuration: 0.1,
+                thenDragTo: start.withOffset(CGVector(dx: 0, dy: -distance)),
+                withVelocity: .slow,
+                thenHoldForDuration: 0.2
+            )
+        }
+        return false
+    }
+
+    @MainActor
+    func revealFinalWakeSwitch(_ toggle: XCUIElement, in app: XCUIApplication) -> Bool {
+        let scroll = app.scrollViews.containing(.switch, identifier: "schedule.editor.finalWakeAlarm").firstMatch
+        guard scroll.exists else { return false }
+        // The header and any permission banner sit above the editor's scroll view.
+        // Drag in its outer gutter so a time wheel cannot consume the gesture.
+        for _ in 0 ..< 4 {
+            let viewport = scroll.frame.intersection(app.frame).insetBy(dx: 0, dy: 12)
+            let frame = toggle.frame
+            guard viewport.height > frame.height, !frame.isEmpty else { return false }
+            if viewport.contains(frame) {
+                return toggle.isHittable
+            }
+            let limit = viewport.height * 0.45
+            let distance = min(limit, max(-limit, frame.midY - viewport.midY))
+            let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.035, dy: distance > 0 ? 0.75 : 0.25))
+            start.press(
+                forDuration: 0.1,
+                thenDragTo: start.withOffset(CGVector(dx: 0, dy: -distance)),
+                withVelocity: .slow,
+                thenHoldForDuration: 0.15
+            )
+        }
+        return scroll.frame.intersection(app.frame).contains(toggle.frame) && toggle.isHittable
     }
 
     @MainActor

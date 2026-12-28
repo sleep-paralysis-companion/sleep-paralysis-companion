@@ -203,6 +203,29 @@ enum AppCompositionRoot {
     }
 
     #if DEBUG
+        /// Authenticated UI journeys start with synthetic linked local data.
+        /// Identity alone deliberately never requests this fixture.
+        static func seedAuthenticatedUITestProfileIfRequested(in store: IntegratedPhase1Store) async throws {
+            let env = ProcessInfo.processInfo.environment
+            guard env["SPC_UI_TEST_SEED_LINKED_PROFILE"] == "1",
+                  let namespace = env["SPC_LOCAL_STORE_NAMESPACE"],
+                  namespace.count <= 64,
+                  namespace.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }),
+                  UUID(uuidString: String(namespace.suffix(36))) != nil,
+                  let userID = env["SPC_UI_TEST_AUTHENTICATED_USER_ID"].flatMap(UUID.init(uuidString:)),
+                  try await store.savedAccountEntryHint() == .empty
+            else { return }
+            let provider = env["SPC_UI_TEST_AUTH_INITIAL_PROVIDER"]
+                .flatMap(AuthenticationProvider.init(rawValue:)) ?? .apple
+            _ = try await store.resume(session: AuthenticationSessionMaterial(
+                userID: userID,
+                provider: provider,
+                accessToken: "ui-test-only",
+                refreshToken: "ui-test-only",
+                expiresAt: .distantFuture
+            ))
+        }
+
         private static func subscriptionFixture(named name: String) -> SubscriptionEntitlementStatus? {
             let now = Date()
             let fixtureDate = now.addingTimeInterval(30 * 86400)

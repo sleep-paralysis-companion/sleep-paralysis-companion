@@ -438,7 +438,7 @@ struct MeProfileView: View {
                 .foregroundStyle(HomeScreenPalette.textSecondary.opacity(0.75))
                 .padding(.bottom, 10)
             row("person.fill", "Account", accessibilityIdentifier: "me.row.account") { model.open(.account) }
-            row("pencil", "Edit Profile") { model.open(.editProfile) }
+            row("pencil", "Edit Profile", fullHitArea: true) { model.open(.editProfile) }
             row("lock.shield.fill", "Privacy & Data", accessibilityIdentifier: "me.row.privacyData") {
                 model.open(.dataPrivacy)
             }

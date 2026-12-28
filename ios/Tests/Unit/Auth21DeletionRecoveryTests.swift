@@ -409,11 +409,10 @@ final class Auth21DeletionRecoveryTests: XCTestCase {
         XCTAssertNil(cleanProfile)
     }
 
-    /// Control documenting why the pending flag exists: without it, a
-    /// surviving identity with an empty database passes through restore,
-    /// recreates a profile, and enqueues work. The flag blocks this path.
+    /// Without a cleanup marker an empty database enters ordinary onboarding.
+    /// Pending cleanup above must still block that route and finish the deletion.
     @MainActor
-    func testRestoreWithoutDeletionPendingRecreatesProfile() async throws {
+    func testRestoreWithoutDeletionPendingRequiresExistingProfile() async throws {
         let harness = makeAuth01Harness(
             authenticator: ScriptedSupabaseOAuthAuthenticator(behavior: .failure(AuthenticationError.cancelled)),
             now: fixedNow
@@ -426,14 +425,23 @@ final class Auth21DeletionRecoveryTests: XCTestCase {
 
         let model = makeRebuiltModel(harness: harness)
         model.activate()
-        await waitForAppModel { model.launchDestination == .question(.episodeFrequency) }
-        XCTAssertEqual(model.userID, userA)
-        let profileID = try XCTUnwrap(model.profileID)
-        let recreatedProfile = try await rebuiltStore(harness: harness).profileID(forAccountUserID: userA)
-        XCTAssertEqual(recreatedProfile, profileID)
-        let probe = try LocalDatabase(path: auth01DatabasePath(namespace: harness.namespace))
-        let recreatedOps = try await probe.operations(profileID: profileID)
-        XCTAssertFalse(recreatedOps.isEmpty)
+        await waitForAppModel { model.launchDestination != .loading }
+        XCTAssertEqual(model.launchDestination, .splash)
+        XCTAssertNil(model.userID)
+        XCTAssertNil(model.profileID)
+        XCTAssertEqual(try harness.sessionStore.readIdentity()?.userID, userA)
+        let store = rebuiltStore(harness: harness)
+        let hint = try await store.savedAccountEntryHint()
+        XCTAssertEqual(hint, .empty)
+
+        // Positive control with the same identity and an existing local owner.
+        let profile = try await store.resume(session: Phase1BFixture.session(userID: userA)).profile
+        let returning = makeRebuiltModel(harness: harness)
+        returning.activate()
+        await waitForAppModel { returning.launchDestination != .loading }
+        XCTAssertEqual(returning.launchDestination, .question(.episodeFrequency))
+        XCTAssertEqual(returning.userID, userA)
+        XCTAssertEqual(returning.profileID, profile.id)
     }
 
     @MainActor

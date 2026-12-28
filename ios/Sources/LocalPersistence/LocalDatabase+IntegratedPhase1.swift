@@ -43,11 +43,22 @@ extension LocalDatabase {
         userID: UUID,
         provider: AuthenticationProvider,
         sessionExpiresAt: Date,
-        now: Date
+        now: Date,
+        restoringProfileID: UUID? = nil
     ) throws -> LocalProfile {
         var result: LocalProfile?
         try write { database in
-            if var existing = try LocalProfileRecord.order(Column("createdAt")).fetchOne(database) {
+            let first = try LocalProfileRecord.order(Column("createdAt")).fetchOne(database)
+            // Only explicit acceptance may create or link. The profile could have
+            // changed while the SDK was refreshing the stored credentials.
+            if let restoringProfileID {
+                guard let first, first.id == restoringProfileID.uuidString,
+                      first.accountUserID == userID.uuidString,
+                      first.ownership == ProfileOwnership.accountLinked.rawValue,
+                      first.accountLinkState == AccountLinkState.linked.rawValue
+                else { throw AuthenticationError.wrongAccount }
+            }
+            if var existing = first {
                 if let accountUserID = existing.accountUserID, accountUserID != userID.uuidString {
                     throw AuthenticationError.wrongAccount
                 }

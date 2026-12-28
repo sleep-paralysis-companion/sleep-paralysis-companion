@@ -26,7 +26,9 @@ extension SleepTabTonightScheduleTests {
             result: .success(session),
             restoreResult: .fresh(session)
         )
-        let model = makeTestAppModel(authService: auth, store: makeTestPhase1Store(namespace: namespace))
+        let store = makeTestPhase1Store(namespace: namespace)
+        _ = try await store.resume(session: session)
+        let model = makeTestAppModel(authService: auth, store: store)
         model.activate()
         try await waitUntil { model.profileID != nil && model.launchDestination != .loading }
         model.setLaunchDestinationForTesting(.home)

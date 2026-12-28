@@ -4,6 +4,50 @@ import GRDB
 import XCTest
 
 final class ColdLaunchTests: XCTestCase {
+    @MainActor
+    func testSurvivingIdentityCannotLinkGuestOnLaunch() async throws {
+        let namespace = "guest-\(UUID().uuidString)"
+        let database = try LocalDatabase(path: LocalStoreLocation(namespace: namespace).databaseURL().path)
+        let guest = Phase1BFixture.profile()
+        try await database.createProfile(guest, settings: Phase1BFixture.settings())
+        let model = makeTestAppModel(
+            authService: ScriptedOAuthSessionService(restoreResult: .fresh(Phase1BFixture.session())),
+            store: makeTestPhase1Store(namespace: namespace)
+        )
+        model.activate()
+        await waitForAppModel { model.launchDestination != .loading }
+        XCTAssertEqual(model.launchDestination, .splash)
+        XCTAssertNil(model.userID)
+        let retained = try await database.activeProfile()
+        XCTAssertEqual(retained, guest)
+        let operations = try await database.operations(profileID: guest.id)
+        XCTAssertTrue(operations.isEmpty)
+    }
+
+    @MainActor
+    func testRestoreNeverRecreatesProfileRemovedDuringActivation() async throws {
+        let namespace = "removed-\(UUID().uuidString)"
+        let store = makeTestPhase1Store(namespace: namespace)
+        let session = Phase1BFixture.session()
+        let profileID = try await store.resume(session: session).profile.id
+        let database = try LocalDatabase(path: LocalStoreLocation(namespace: namespace).databaseURL().path)
+        await store.setResumeInterception { stage in
+            if stage == .willActivate {
+                try await database.removeProfileFromDevice(profileID: profileID, expectedUserID: session.userID)
+            }
+        }
+        let model = makeTestAppModel(
+            authService: ScriptedOAuthSessionService(restoreResult: .fresh(session)),
+            store: store
+        )
+        model.activate()
+        await waitForAppModel { model.launchDestination != .loading }
+        XCTAssertEqual(model.accountAccessState, .wrongAccount)
+        XCTAssertNil(model.userID)
+        let remaining = try await database.activeProfile()
+        XCTAssertNil(remaining)
+    }
+
     private func seedBuild35(namespace: String) async throws {
         let path = try LocalStoreLocation(namespace: namespace).databaseURL().path
         let session = Phase1BFixture.session()
@@ -297,12 +341,9 @@ final class ColdLaunchTests: XCTestCase {
     }
 
     @MainActor
-    func testActivateKeychainFailureLandsOnRecoverableErrorWithoutSigningOut() async {
-        let store = IntegratedPhase1Store(
-            location: LocalStoreLocation(namespace: "test-keychain-lock-\(UUID().uuidString)"),
-            preferences: AccountBoundPreferencesStore(keychain: LockedKeychain()),
-            remote: ScriptedRemoteMutationGateway(.acknowledge)
-        )
+    func testActivateKeychainFailureLandsOnRecoverableErrorWithoutSigningOut() async throws {
+        let store = makeTestPhase1Store(namespace: "test-keychain-lock-\(UUID().uuidString)")
+        _ = try await store.resume(session: Phase1BFixture.session())
         let authService = ScriptedOAuthSessionService(
             restoreError: AuthenticationError.keychainFailure
         )
