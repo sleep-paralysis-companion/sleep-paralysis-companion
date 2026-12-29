@@ -133,12 +133,40 @@ final class SubscriptionEntitlementEvidenceUITests: XCTestCase, SPCUITestHelper 
         let subscription = app.staticTexts["me.separateSubscription"]
         XCTAssertTrue(waitForExistenceByScrolling(subscription, in: app))
         XCTAssertTrue(subscription.label.contains("Annual subscription"))
-        makeHittable(subscription, in: app)
+        revealSubscriptionEvidence(subscription, in: app)
         capture("12a-accessibility-xxxl-subscription", app: app)
         let manage = app.buttons["me.manageSubscription"]
         XCTAssertTrue(waitForExistenceByScrolling(manage, in: app))
-        makeHittable(manage, in: app)
+        revealSubscriptionEvidence(manage, in: app)
         capture("12b-accessibility-xxxl-management", app: app)
+    }
+
+    @MainActor
+    private func revealSubscriptionEvidence(_ element: XCUIElement, in app: XCUIApplication) {
+        let page = app.scrollViews.containing(element.elementType, identifier: element.identifier).firstMatch
+        let tab = app.buttons["Me"]
+        XCTAssertTrue(page.exists && tab.isHittable, app.debugDescription)
+        // A full swipe can move the entire control from behind the tabs to above the screen.
+        // Drag in the gutter and stop before releasing so the page doesn't coast past it.
+        for _ in 0 ..< 8 {
+            let bounds = page.frame.intersection(app.frame)
+            let top = bounds.minY + bounds.height * 0.1
+            let bottom = min(bounds.maxY, tab.frame.minY) - 12
+            let frame = element.frame
+            if !frame.isEmpty, bounds.contains(frame), frame.minY >= top, frame.maxY <= bottom, element.isHittable {
+                return
+            }
+            let limit = bounds.height * 0.35
+            let distance = min(limit, max(-limit, frame.midY - (top + bottom) / 2))
+            let start = page.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: distance > 0 ? 0.7 : 0.3))
+            start.press(
+                forDuration: 0.1,
+                thenDragTo: start.withOffset(CGVector(dx: 0, dy: -distance)),
+                withVelocity: .slow,
+                thenHoldForDuration: 0.2
+            )
+        }
+        XCTFail("Could not bring \(element) fully into the visible Me viewport. \(app.debugDescription)")
     }
 
     @MainActor

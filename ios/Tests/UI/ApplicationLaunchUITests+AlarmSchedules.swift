@@ -260,6 +260,15 @@ extension ApplicationLaunchUITests {
             premiumActive: true
         )
         relaunchedOff.launch()
+        // Saving from Sleep starts Unwind even with the alarm off. A restored
+        // session covers the tabs, which still exist in the accessibility tree.
+        let session = relaunchedOff.otherElements["sleepSession.active"]
+        let restoredSession = session.waitForExistence(timeout: 8)
+        if restoredSession {
+            relaunchedOff.buttons["sleepSession.minimize"].tap()
+            XCTAssertTrue(session.waitForNonExistence(timeout: 5))
+        }
+        XCTAssertTrue(relaunchedOff.buttons["Sleep"].wait(for: \.isHittable, toEqual: true, timeout: 5))
         relaunchedOff.buttons["Sleep"].tap()
         let relaunchedToggle = relaunchedOff.buttons["sleep.alarmToggle"]
         XCTAssertTrue(relaunchedToggle.waitForExistence(timeout: 8))
@@ -297,6 +306,19 @@ extension ApplicationLaunchUITests {
         let didRing = relaunchedOff.buttons["Stop alarm"].waitForExistence(timeout: waitRemaining)
         XCTAssertFalse(didRing, "Explicitly Off alarm must NOT ring through its due minute")
         capture("b2-3-non-firing-confirmed", app: relaunchedOff)
+
+        // Keep monitoring through the full due minute before ending this test's
+        // session. Its Live Activity can otherwise outlive the app process.
+        if restoredSession {
+            relaunchedOff.buttons["Home"].tap()
+            let resume = relaunchedOff.buttons["sleepSession.start"]
+            XCTAssertTrue(resume.wait(for: \.isHittable, toEqual: true, timeout: 8))
+            resume.tap()
+            XCTAssertTrue(session.waitForExistence(timeout: 8))
+            ensureEndSessionButtonVisible(in: relaunchedOff, sleepSession: session)
+            relaunchedOff.buttons["sleepSession.end"].tap()
+            XCTAssertTrue(session.waitForNonExistence(timeout: 5))
+        }
         relaunchedOff.terminate()
     }
 }
