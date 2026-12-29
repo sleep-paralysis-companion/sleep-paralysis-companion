@@ -170,36 +170,53 @@ extension ApplicationLaunchUITests {
 
     @MainActor
     func testAccessibilitySizeKeepsPrimaryIntroductionControlsReachable() {
+        // Establish the fixed layout on the first launch after the unit-test host exits.
+        // Use a separate process and store for the accessibility launch.
+        let title = "Wake up gently!"
+        let compact = launchIntroduction(size: .large)
+        XCTAssertTrue(compact.staticTexts[title].waitForExistence(timeout: 5))
+        XCTAssertFalse(compact.scrollViews.containing(.staticText, identifier: title).firstMatch.exists)
+        let compactHeight = compact.staticTexts[title].frame.height
+        XCTAssertGreaterThan(compactHeight, 0)
+        capture("introduction-default", app: compact)
+        compact.terminate()
+        XCTAssertTrue(compact.wait(for: .notRunning, timeout: 5))
+
+        let app = launchIntroduction(size: .accessibilityExtraExtraExtraLarge)
+        defer { app.terminate() }
+        XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 5))
+        let scroller = app.scrollViews.containing(.staticText, identifier: title).firstMatch
+        XCTAssertTrue(scroller.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(app.staticTexts[title].frame.height, compactHeight)
+        capture("introduction-ax3xl", app: app)
+        let buildProfileAction = app.buttons["Build my sleep profile"]
+        XCTAssertTrue(buildProfileAction.waitForExistence(timeout: 5))
+        makeHittable(buildProfileAction, in: app)
+        capture("introduction-action-ax3xl", app: app)
+    }
+
+    @MainActor
+    private func launchIntroduction(size: UIContentSizeCategory) -> XCUIApplication {
         let app = freshApplication(
             arguments: [
                 "-UIPreferredContentSizeCategoryName",
-                UIContentSizeCategory.accessibilityExtraExtraExtraLarge.rawValue,
+                size.rawValue,
                 "-AppleInterfaceStyle",
                 "Dark",
                 "-UIAccessibilityReduceMotionEnabled",
                 "YES",
             ]
         )
-        // Deterministic simulator-only sizing: the app applies genuine SwiftUI
-        // accessibility5 to the root when this flag meets a fresh UUID namespace.
-        // The scroll assertion below still verifies the effective layout independently.
-        app.launchEnvironment["SPC_UI_TEST_REQUIRE_AX3XL_LAYOUT"] = "1"
+        if size == .accessibilityExtraExtraExtraLarge {
+            app.launchEnvironment["SPC_UI_TEST_REQUIRE_AX3XL_LAYOUT"] = "1"
+        }
         app.launch()
 
         let splashAction = app.buttons["splash.continue"]
         XCTAssertTrue(splashAction.waitForExistence(timeout: 8))
         makeHittable(splashAction, in: app)
         splashAction.tap()
-
-        // The accessibility layout scrolls. The default introduction uses a fixed canvas.
-        let title = "Wake up gently!"
-        XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.scrollViews.containing(.staticText, identifier: title).firstMatch.exists)
-        capture("introduction-ax3xl", app: app)
-        let buildProfileAction = app.buttons["Build my sleep profile"]
-        XCTAssertTrue(buildProfileAction.waitForExistence(timeout: 5))
-        makeHittable(buildProfileAction, in: app)
-        capture("introduction-action-ax3xl", app: app)
+        return app
     }
 
     @MainActor
