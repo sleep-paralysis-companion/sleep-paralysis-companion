@@ -358,11 +358,16 @@ final class Auth22DeletionRetryRegressionTests: XCTestCase {
 
         let setup = try await makeSignedInSetup(scheduler: scheduler)
         addTeardownBlock { self.removeAudioFixture(profileID: setup.profileID) }
+        // Home is published before the sign-in reminder refresh finishes. Only
+        // deletion's removal should park, after its target has been captured.
+        await waitForAppModel { scheduler.removalCount == 1 }
         scheduler.resetCount()
         scheduler.parkGate = reminderGate
 
         setup.model.deleteAllLocalData()
         await reminderGate.waitUntilEntered(count: 1)
+        XCTAssertEqual(setup.model.deletionCleanupRecord?.target.userID, userA)
+        XCTAssertEqual(scheduler.removalCount, 1)
 
         // Replace A with B BEFORE clearLocalSessionAfterDeletion ever runs.
         try setup.harness.sessionStore.writeIdentity(AuthenticationIdentityRecord(
@@ -374,8 +379,9 @@ final class Auth22DeletionRetryRegressionTests: XCTestCase {
 
         reminderGate.releaseAll()
         await waitForAppModel {
-            setup.model.launchDestination == .splash || setup.model.launchDestination == .recoverableError
+            setup.model.launchDestination == .recoverableError && !setup.model.isDeletionCleanupRunning
         }
+        XCTAssertEqual(setup.model.deletionCleanupFailure, .ownershipConflict)
 
         XCTAssertEqual(
             try setup.harness.sessionStore.readIdentity()?.userID,
