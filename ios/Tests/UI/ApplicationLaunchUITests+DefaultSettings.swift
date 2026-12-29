@@ -223,6 +223,7 @@ extension ApplicationLaunchUITests {
         }
 
         func assertReturnedToMe() {
+            XCTAssertTrue(phone.waitForNonExistence(timeout: 5))
             XCTAssertTrue(settings.waitForExistence(timeout: 5))
             XCTAssertFalse(keepEditing.exists)
         }
@@ -234,9 +235,11 @@ extension ApplicationLaunchUITests {
         }
 
         func swipeBack() {
+            // Let the interactive pop settle at the far edge before lifting.
+            // A quick release can cancel the transition after Me is visible.
             let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.40))
-            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.40))
-            edge.press(forDuration: 0.05, thenDragTo: end)
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.40))
+            edge.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.25)
         }
 
         app.buttons["Me"].tap()
@@ -279,8 +282,8 @@ extension ApplicationLaunchUITests {
         XCTAssertTrue(keepEditing.waitForExistence(timeout: 5), app.debugDescription)
         capture("05-edge-swipe-support-prompt", app: app)
         keepEditing.tap()
+        XCTAssertTrue(keepEditing.waitForNonExistence(timeout: 5))
         selectSupport("Quick Sleep")
-        sleep(1)
         swipeBack()
         assertReturnedToMe()
         capture("06-reverted-support-clean-edge-swipe", app: app)
