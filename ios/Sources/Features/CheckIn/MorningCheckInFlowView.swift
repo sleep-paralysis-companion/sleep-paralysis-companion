@@ -6,6 +6,8 @@ struct MorningCheckInFlowView: View {
     @State private var form = MorningCheckInForm()
     @State private var step = MorningCheckInStep.episode
     @State private var isSaving = false
+    @State private var saveErrorMessage: String?
+    @State private var lastAttemptWasSkipping = false
 
     var body: some View {
         ZStack {
@@ -110,6 +112,41 @@ struct MorningCheckInFlowView: View {
             .buttonStyle(.plain)
             .disabled(isSaving)
             .accessibilityIdentifier("morningCheckIn.skip")
+
+            if let saveErrorMessage {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(saveErrorMessage)
+                        .font(AppTypographyRole.footnote)
+                        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.72))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("morningCheckIn.saveError")
+
+                    if let existingToday = model.todayCheckIn {
+                        Button("Edit today's check-in") {
+                            model.completeMorningCheckIn()
+                            model.selectCheckIn(existingToday)
+                        }
+                        .font(AppTypographyRole.control)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color(red: 0.39, green: 0.27, blue: 0.75))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .accessibilityIdentifier("morningCheckIn.editToday")
+                    } else if let occurrence = form.occurrence {
+                        Button("Retry save") {
+                            saveAndShowAffirmation(for: occurrence, isSkipping: lastAttemptWasSkipping)
+                        }
+                        .font(AppTypographyRole.control)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color(red: 0.39, green: 0.27, blue: 0.75))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .disabled(isSaving)
+                        .accessibilityIdentifier("morningCheckIn.retry")
+                    }
+                }
+                .padding(.top, 4)
+            }
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -144,6 +181,7 @@ struct MorningCheckInFlowView: View {
             }
         }
         .buttonStyle(.plain)
+        .disabled(isSaving)
         .accessibilityLabel(title == "YES" ? "Yes, I had an episode" : "No, I did not have an episode")
     }
 
@@ -265,24 +303,25 @@ struct MorningCheckInFlowView: View {
     }
 
     private func saveAndShowAffirmation(for occurrence: EpisodeOccurrence, isSkipping: Bool = false) {
+        guard !isSaving else { return }
         isSaving = true
+        lastAttemptWasSkipping = isSkipping
+        saveErrorMessage = nil
         Task {
             let saved = await model.submitCheckIn(form)
-            if isSkipping {
-                model.clearFeedback()
-            }
             isSaving = false
-            if saved || isSkipping {
+            if saved {
+                if isSkipping {
+                    model.clearFeedback()
+                }
                 AppHaptics.success(hapticsEnabled: model.settings?.hapticsEnabled != false)
                 withAnimation(.easeInOut(duration: 0.24)) {
                     step = .affirmation(occurrence)
                 }
             } else {
-                // Even if remote sync had issues, if local persistence succeeded, advance
-                AppHaptics.success(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                withAnimation(.easeInOut(duration: 0.24)) {
-                    step = .affirmation(occurrence)
-                }
+                AppHaptics.warning(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                saveErrorMessage = model.feedbackMessage
+                    ?? "The check-in could not be saved. Your answers remain on screen."
             }
         }
     }

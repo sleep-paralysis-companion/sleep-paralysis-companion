@@ -202,7 +202,8 @@ struct AudioPlayerStatusBanner: View {
             Text(message)
                 .font(AppFont.inter(size: 12, relativeTo: .caption, weight: .medium))
                 .foregroundStyle(.white)
-                .lineLimit(3)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if canRetry {
@@ -236,6 +237,7 @@ struct AudioPlayerStatusBanner: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(Color.orange.opacity(0.35), lineWidth: 1)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("audioPlayer.statusBanner")
     }
 }

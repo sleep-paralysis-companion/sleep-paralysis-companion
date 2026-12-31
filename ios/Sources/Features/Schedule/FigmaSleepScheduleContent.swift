@@ -1,5 +1,31 @@
 import SwiftUI
 
+struct FinalWakeAlarmToggle: View {
+    @Binding var isOn: Bool
+    let gentleMinutes: Int?
+    let identifier: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(isOn: $isOn) {
+                Label("Final wake alarm", systemImage: isOn ? "alarm.fill" : "alarm")
+                    .font(AppTypographyRole.control)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .tint(HomeScreenPalette.accent)
+            .frame(minHeight: 48)
+            .accessibilityIdentifier(identifier)
+            if !isOn {
+                Text(gentleMinutes.map { "Gentle audio is still set for \($0) minutes before wake-up." }
+                    ?? "Both wake sounds are off.")
+                    .font(AppTypographyRole.footnote)
+                    .foregroundStyle(.white.opacity(0.78))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct FigmaSleepScheduleContent: View {
     @Binding var schedule: SleepSchedule
     let isOnboarding: Bool
@@ -48,6 +74,13 @@ struct FigmaSleepScheduleContent: View {
                     SleepTimeWheelPicker(hour: $schedule.wakeHour, minute: $schedule.wakeMinute)
                         .padding(.top, 14)
 
+                    FinalWakeAlarmToggle(
+                        isOn: $schedule.finalWakeAlarmEnabled,
+                        gentleMinutes: schedule.wakeReminderLeadMinutes,
+                        identifier: "schedule.finalWakeAlarm"
+                    )
+                    .padding(.top, 12)
+
                     reminderDays
                         .padding(.top, 18)
 
@@ -55,14 +88,11 @@ struct FigmaSleepScheduleContent: View {
                         .padding(.top, 26)
 
                     if schedule.wakeAlarmIsRequested, wakeAlarmOutcome == .audioAssetUnavailable {
-                        Text(
-                            "Your wake-up reminder choice is saved. Gentle audio will become available "
-                                + "once it is added to the app."
-                        )
-                        .font(AppTypographyRole.footnote)
-                        .foregroundStyle(Color(red: 0.64, green: 0.60, blue: 0.78))
-                        .padding(.top, 12)
-                        .accessibilityIdentifier("schedule.wakeReminder.assetUnavailable")
+                        Text("Your wake-up settings are saved, but the selected sound is unavailable on this device.")
+                            .font(AppTypographyRole.footnote)
+                            .foregroundStyle(Color(red: 0.64, green: 0.60, blue: 0.78))
+                            .padding(.top, 12)
+                            .accessibilityIdentifier("schedule.wakeReminder.assetUnavailable")
                     }
 
                     saveButton
@@ -194,14 +224,8 @@ struct FigmaSleepScheduleContent: View {
                 .frame(maxWidth: .infinity, minHeight: 64)
         }
         .foregroundStyle(.white)
-        .background(
-            LinearGradient(
-                colors: [Color(red: 0.40, green: 0.28, blue: 0.83), Color(red: 0.20, green: 0.49, blue: 0.84)],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 24))
+        .background(NightPrimaryAction.gradient)
+        .clipShape(RoundedRectangle(cornerRadius: NightPrimaryAction.cornerRadius))
         .disabled(!schedule.isValid || schedule.weekdaysMask == 0)
         .opacity(schedule.isValid && schedule.weekdaysMask != 0 ? 1 : 0.48)
         .accessibilityIdentifier("schedule.save")

@@ -2,8 +2,72 @@ import SwiftUI
 
 @MainActor
 struct AppRootView: View {
+    private let model: AppModel?
+    private let installation: InstallationSession?
+    @Environment(\.scenePhase) private var scenePhase
+    @SceneStorage("spc.navigation.v2") private var restoredNavigation = ""
+    @State private var verified = false
+
+    init(model: AppModel) {
+        self.model = model
+        installation = nil
+    }
+
+    #if DEBUG && SPC_ENV_DEVELOPMENT && targetEnvironment(simulator)
+        init(installation: InstallationSession) {
+            model = nil
+            self.installation = installation
+        }
+    #endif
+
+    var body: some View {
+        if let model {
+            SessionContent(model: model).id(ObjectIdentifier(model))
+        } else if let installation {
+            Group {
+                if scenePhase == .active, verified, let current = installation.current {
+                    SessionContent(model: current)
+                        .id(ObjectIdentifier(current))
+                } else {
+                    SessionShieldView()
+                }
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                verified = false
+                if phase == .active {
+                    installation.launch(restoring: restoredNavigation)
+                    verified = true
+                } else {
+                    installation.obscure()
+                }
+            }
+            .task(id: installation.closing) { [operation = installation.closing] in
+                guard let operation, !Task.isCancelled else { return }
+                installation.resume(operation)
+            }
+            .onChange(of: installation.current == nil) { _, sealed in
+                if sealed {
+                    restoredNavigation = ""
+                }
+            }
+        }
+    }
+}
+
+struct SessionShieldView: View {
+    var body: some View {
+        ZStack {
+            NightBackground()
+            ProgressView("Preparing your private setup")
+                .tint(.white)
+                .foregroundStyle(.white)
+        }
+    }
+}
+
+@MainActor
+private struct SessionContent: View {
     @Bindable var model: AppModel
-    private let activationStore = ManualEpisodeActivationStore.live()
 
     @Environment(\.scenePhase) private var scenePhase
     @SceneStorage("spc.navigation.v2") private var restoredNavigation = ""
@@ -16,6 +80,18 @@ struct AppRootView: View {
             )
         ) {
             launchContent
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if let feedback = model.feedbackMessage,
+                       model.launchDestination != .home,
+                       model.launchDestination != .authentication,
+                       model.launchDestination != .recoverableError,
+                       model.path.isEmpty
+                    {
+                        AppDismissibleFeedbackBanner(message: feedback) {
+                            model.clearFeedback()
+                        }
+                    }
+                }
                 .enableNativeBackGesture()
                 .navigationDestination(for: AppRoute.self, destination: destination)
         }
@@ -38,14 +114,30 @@ struct AppRootView: View {
         ) {
             MorningAlarmFlowContainerView(model: model)
         }
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { model.isPaywallPresented },
+                set: {
+                    if !$0 {
+                        model.dismissPaywall()
+                    }
+                }
+            )
+        ) {
+            PaywallView(model: model, presentation: .inApp, sessionID: model.paywallSessionID)
+                .id(model.paywallSessionID)
+        }
         .task {
-            model.activate(restoredState: restoredNavigation)
+            if model.launchDestination == .loading {
+                model.activate(restoredState: restoredNavigation)
+            }
             attemptManualEpisodeHandoff()
         }
         .onChange(of: model.restorationValue) { _, value in
             restoredNavigation = value
         }
         .onChange(of: scenePhase) { _, phase in
+            guard !model.usesInstallation else { return }
             model.handleScenePhase(phase)
             if phase == .active {
                 attemptManualEpisodeHandoff()
@@ -57,25 +149,11 @@ struct AppRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             attemptManualEpisodeHandoff()
         }
-        .safeAreaInset(edge: .top) {
-            if let feedback = model.feedbackMessage,
-               model.launchDestination != .authentication
-            {
-                HStack {
-                    AppFeedbackBanner(message: feedback)
-                    Button {
-                        model.clearFeedback()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                    }
-                    .accessibilityLabel("Dismiss message")
-                }
-                .padding(.horizontal)
-            }
-        }
     }
 
     private func attemptManualEpisodeHandoff() {
+        guard !model.usesInstallation else { return }
+        let activationStore = ManualEpisodeActivationStore.live()
         guard let activation = try? activationStore.firstPending(),
               model.requestSleepSessionAudioAction(activation.action ?? .startOrResume)
         else { return }
@@ -103,6 +181,8 @@ struct AppRootView: View {
         case .authentication:
             FigmaAuthenticationView(
                 state: model.authenticationState,
+                accessState: model.accountAccessState,
+                savedAccountHint: model.savedAccountEntryHint,
                 feedback: model.feedbackMessage,
                 isConfigured: model.isAuthenticationConfigured,
                 signIn: model.signIn
@@ -128,22 +208,39 @@ struct AppRootView: View {
             PersonalAudioSetupView(model: model, isOnboarding: true)
         case .sleepSchedule:
             SleepScheduleView(model: model, isOnboarding: true)
+        case .chooseYourPlan:
+            PaywallView(model: model, presentation: .onboarding) {
+                model.skipOnboardingPlan()
+            }
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationBarBackButtonHidden(true)
         case .home:
             AppTabShellView(model: model)
         case .recoverableError:
+            let recovery = model.recoverableErrorPresentation
             AppStateView(
-                title: "Local data needs attention",
-                message: "Your protected local data could not be opened. Retry without replacing it.",
-                systemImage: "externaldrive.badge.exclamationmark",
-                actionTitle: "Try again",
-                action: { model.activate(restoredState: restoredNavigation) }
+                title: LocalizedStringKey(recovery.title),
+                message: LocalizedStringKey(recovery.message),
+                systemImage: recovery.systemImage,
+                actionTitle: recovery.actionTitle.map { LocalizedStringKey($0) },
+                action: recovery.actionTitle == nil
+                    ? nil
+                    : { model.retryRecoverableError(restoredState: restoredNavigation) },
+                isBusy: recovery.isBusy,
+                headingAccessibilityIdentifier: "recoverableError.title",
+                actionAccessibilityIdentifier: "recoverableError.retry"
             )
         }
     }
 
+    @ViewBuilder
     private func destination(_ route: AppRoute) -> some View {
-        AppRouteDestinationView(model: model, route: route)
-            .enableNativeBackGesture()
+        if route == .defaultSettings {
+            AppRouteDestinationView(model: model, route: route)
+        } else {
+            AppRouteDestinationView(model: model, route: route)
+                .enableNativeBackGesture()
+        }
     }
 }
 
@@ -153,6 +250,22 @@ private struct AppRouteDestinationView: View {
     let route: AppRoute
 
     var body: some View {
+        destinationBody
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let feedback = model.feedbackMessage,
+                   model.path.last == route,
+                   route != .audioPlayer,
+                   route != .alarmHistory
+                {
+                    AppDismissibleFeedbackBanner(message: feedback, isSuccess: model.feedbackIsSuccess) {
+                        model.clearFeedback()
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var destinationBody: some View {
         switch route {
         case .audioLibrary:
             PersonalAudioSetupView(model: model)
@@ -188,6 +301,10 @@ private struct AppRouteDestinationView: View {
                 },
                 onSelectTonight: { schedule in
                     model.setTonightSchedule(schedule)
+                },
+                feedbackMessage: model.feedbackMessage,
+                onDismissFeedback: {
+                    model.clearFeedback()
                 }
             )
             .toolbar(.hidden, for: .navigationBar)
@@ -199,22 +316,29 @@ private struct AppRouteDestinationView: View {
                 hapticsEnabled: model.settings?.hapticsEnabled != false,
                 onCancel: dismissScheduleRoute,
                 onSave: { schedule in
-                    let currentPath = model.path
-                    let saved = model.saveScheduleUI(schedule, autoStartUnwind: true)
-                    if !saved {
-                        model.setPath(currentPath)
-                        AppHaptics.warning(hapticsEnabled: model.settings?.hapticsEnabled != false)
-                    }
+                    model.saveScheduleUI(schedule, autoStartUnwind: false)
                 },
                 onDelete: { schedule in
                     model.deleteScheduleUI(schedule)
                     dismissScheduleRoute()
                 }
             )
+            .onChange(of: model.scheduleEditorSaveState) { _, newState in
+                switch newState {
+                case .savedLocally:
+                    AppHaptics.success(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                case .failedLocally:
+                    AppHaptics.warning(hapticsEnabled: model.settings?.hapticsEnabled != false)
+                default:
+                    break
+                }
+            }
             .toolbar(.hidden, for: .navigationBar)
             .navigationBarBackButtonHidden(true)
         case .morningCheckIn:
             MorningCheckInView(model: model)
+        case .checkInHistory:
+            HistoryView(model: model)
         case .checkInDetail:
             CheckInDetailView(model: model)
         case .editQuestionnaire:

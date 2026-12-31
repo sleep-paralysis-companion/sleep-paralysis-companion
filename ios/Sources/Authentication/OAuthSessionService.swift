@@ -39,13 +39,85 @@ nonisolated enum SessionRestoreResult: Equatable, Sendable {
             material
         }
     }
+
+    /// True only for a restore backed by a usable, verified matching
+    /// credential (AUTH-1C prerequisite A): the no-SDK `.fresh` fallback
+    /// carries empty material, which keeps local access but must never
+    /// re-arm parked work. Offline-preserved material never qualifies.
+    var allowsCredentialRecovery: Bool {
+        switch self {
+        case let .fresh(material), let .refreshed(material):
+            !material.accessToken.isEmpty && !material.refreshToken.isEmpty
+        case .preservedOffline:
+            false
+        }
+    }
 }
 
 nonisolated protocol OAuthSessionServicing: AccountDeletionSessionSigningOut {
     var isConfigured: Bool { get }
     func restore() async throws -> SessionRestoreResult?
+    /// Candidate only; see `acceptSignIn(_:)` for durable acceptance (AUTH-1B).
     func signIn(provider: AuthenticationProvider) async throws -> AuthenticationSessionMaterial
+    /// Attempt-scoped candidate (AUTH-1C); see the attempt extension.
+    func signIn(provider: AuthenticationProvider, attemptID: UUID) async throws -> AuthenticationSessionMaterial
+    /// Durable acceptance of a validated candidate (AUTH-1B).
+    func acceptSignIn(_ material: AuthenticationSessionMaterial) async throws
+    /// Attempt-scoped durable acceptance (AUTH-1C).
+    func acceptSignIn(_ material: AuthenticationSessionMaterial, attemptID: UUID) async throws
+    /// Removes a just-accepted identity only when it still matches the given
+    /// candidate (AUTH-1B.1 rollback after a failed post-acceptance activation).
+    /// Never touches a newer replacement session. Idempotent.
+    func withdrawAcceptedSignInIfCurrentMatches(_ material: AuthenticationSessionMaterial) async throws
+    /// Attempt-scoped rollback (AUTH-1C).
+    func withdrawAcceptedSignInIfCurrentMatches(
+        _ material: AuthenticationSessionMaterial,
+        attemptID: UUID
+    ) async throws
+    /// Owner currently held by the shared SDK session, if any (AUTH-1B.2:
+    /// rechecked after activation before publication). No credential material.
+    var currentSDKOwnerID: UUID? { get }
+    /// Records durable-acceptance success only after post-acceptance
+    /// activation completes (AUTH-1B.2). Never reported before activation
+    /// succeeds.
+    func recordSignInSucceeded()
+    func clearLocalSessionAfterDeletion(expectedUserID: UUID) async throws
+    func clearLocalSessionAfterDeletion(target: LocalDeletionCleanupTarget) async throws
+    func captureDeletionCleanupTarget(userID: UUID, profileID: UUID) async throws -> LocalDeletionCleanupTarget
+    func validateDeletionCleanupTarget(_ target: LocalDeletionCleanupTarget) async throws
+    func readDeletionCleanupState() async throws -> LocalDeletionCleanupRecord?
+    func writeDeletionCleanupState(_ state: LocalDeletionCleanupRecord) async throws
+    func deleteDeletionCleanupState() async throws
+    /// Owner of the locally stored app identity, if any, for
+    /// deletion-cleanup retry (AUTH-2.1). Returned in memory only — never
+    /// logged, never exposed in UI.
+    func storedSessionOwner() async throws -> UUID?
     func reauthenticateForDeletion() async throws -> ReauthenticatedSession
+}
+
+extension OAuthSessionServicing {
+    /// Untracked fallback for conformers without attempt ownership: the
+    /// caller (AppModel) still arbitrates attempts at its own boundary.
+    func signIn(
+        provider: AuthenticationProvider,
+        attemptID: UUID
+    ) async throws -> AuthenticationSessionMaterial {
+        _ = attemptID
+        return try await signIn(provider: provider)
+    }
+
+    func acceptSignIn(_ material: AuthenticationSessionMaterial, attemptID: UUID) async throws {
+        _ = attemptID
+        try await acceptSignIn(material)
+    }
+
+    func withdrawAcceptedSignInIfCurrentMatches(
+        _ material: AuthenticationSessionMaterial,
+        attemptID: UUID
+    ) async throws {
+        _ = attemptID
+        try await withdrawAcceptedSignInIfCurrentMatches(material)
+    }
 }
 
 actor UnavailableOAuthSessionService: OAuthSessionServicing {
@@ -60,7 +132,24 @@ actor UnavailableOAuthSessionService: OAuthSessionServicing {
         throw Phase1ActionError.configurationRequired
     }
 
+    func acceptSignIn(_ material: AuthenticationSessionMaterial) async throws {
+        _ = material
+        throw Phase1ActionError.configurationRequired
+    }
+
+    func withdrawAcceptedSignInIfCurrentMatches(_ material: AuthenticationSessionMaterial) async throws {
+        _ = material
+        throw Phase1ActionError.configurationRequired
+    }
+
+    nonisolated var currentSDKOwnerID: UUID? {
+        nil
+    }
+
+    nonisolated func recordSignInSucceeded() {}
+
     func signOut() async throws {}
+    func clearLocalSessionAfterDeletion(expectedUserID _: UUID) async throws {}
     func reauthenticateForDeletion() async throws -> ReauthenticatedSession {
         throw Phase1ActionError.configurationRequired
     }
@@ -84,8 +173,22 @@ actor UnavailableOAuthSessionService: OAuthSessionServicing {
             return session()
         }
 
-        func signOut() async throws {}
+        func acceptSignIn(_ material: AuthenticationSessionMaterial) async throws {
+            _ = material
+        }
 
+        func withdrawAcceptedSignInIfCurrentMatches(_ material: AuthenticationSessionMaterial) async throws {
+            _ = material
+        }
+
+        nonisolated var currentSDKOwnerID: UUID? {
+            userID
+        }
+
+        nonisolated func recordSignInSucceeded() {}
+
+        func signOut() async throws {}
+        func clearLocalSessionAfterDeletion(expectedUserID _: UUID) async throws {}
         func reauthenticateForDeletion() async throws -> ReauthenticatedSession {
             let material = session()
             return ReauthenticatedSession(
@@ -110,59 +213,6 @@ actor UnavailableOAuthSessionService: OAuthSessionServicing {
     }
 #endif
 
-nonisolated protocol SupabaseAuthRefreshing: Sendable {
-    func refreshSession(refreshToken: String?) async throws -> Session
-}
-
-nonisolated struct DefaultSupabaseAuthRefresher: SupabaseAuthRefreshing {
-    private let client: SupabaseClient
-
-    init(client: SupabaseClient) {
-        self.client = client
-    }
-
-    func refreshSession(refreshToken: String?) async throws -> Session {
-        if let refreshToken {
-            try await client.auth.refreshSession(refreshToken: refreshToken)
-        } else {
-            try await client.auth.refreshSession()
-        }
-    }
-}
-
-nonisolated protocol SupabaseOAuthAuthenticating: Sendable {
-    func signInWithOAuth(provider: AuthenticationProvider) async throws -> Session
-}
-
-nonisolated struct DefaultSupabaseOAuthAuthenticator: SupabaseOAuthAuthenticating {
-    private let client: SupabaseClient
-    private let appleSignInHandler: any NativeAppleSignInHandling
-
-    init(
-        client: SupabaseClient,
-        appleSignInHandler: (any NativeAppleSignInHandling)? = nil
-    ) {
-        self.client = client
-        self.appleSignInHandler = appleSignInHandler ?? NativeAppleSignInHandler()
-    }
-
-    func signInWithOAuth(provider: AuthenticationProvider) async throws -> Session {
-        switch provider {
-        case .apple:
-            let appleResult = try await appleSignInHandler.signIn()
-            return try await client.auth.signInWithIdToken(
-                credentials: OpenIDConnectCredentials(
-                    provider: .apple,
-                    idToken: appleResult.idToken,
-                    nonce: appleResult.rawNonce
-                )
-            )
-        case .google:
-            return try await client.auth.signInWithOAuth(provider: .google)
-        }
-    }
-}
-
 nonisolated enum SessionRefreshErrorClassification: Equatable, Sendable {
     case network
     case definitiveRejection
@@ -172,13 +222,21 @@ nonisolated enum SessionRefreshErrorClassification: Equatable, Sendable {
 actor SupabaseOAuthSessionService: OAuthSessionServicing {
     nonisolated let isConfigured = true
 
-    private let client: SupabaseClient
-    private let sessionStore: any SessionSecretStore
+    // Visible to the acceptance extension for the AUTH-1D sign-out guard
+    // (file-length relocation; same module only).
+    let client: SupabaseClient
+    let sessionStore: any SessionSecretStore
     private let authRefresher: any SupabaseAuthRefreshing
     private let oauthAuthenticator: any SupabaseOAuthAuthenticating
-    private let logger: any PrivacySafeLogging
+    let logger: any PrivacySafeLogging
     private let clock: any Phase1BClock
     private let authStateObservation = TaskCancellationBox()
+    /// AUTH-1C: latest registered attempt / accepting attempt (non-secret, unpersisted).
+    var currentInteractiveAttemptID: UUID?
+    var acceptedAttemptID: UUID?
+    /// AUTH-2.1 test-only suspension for `clearLocalSessionAfterDeletion`
+    /// (see the acceptance extension). Never set in production.
+    var deletionCleanupInterception: (@Sendable () async throws -> Void)?
 
     init(
         client: SupabaseClient,
@@ -219,32 +277,76 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
         return nil
     }
 
+    /// AUTH-1A preflight: a conflicting SDK owner is rejected before any
+    /// credential is combined; stored identity, SDK session, and local
+    /// data are preserved with no deletion, sign-out, or network call.
+    private func rejectConflictingSDKSession(
+        _ sdkSession: Session?,
+        storedUserID: UUID
+    ) throws {
+        if let sdkSession, sdkSession.user.id != storedUserID {
+            throw AuthenticationError.wrongAccount
+        }
+    }
+
+    /// False when the stored identity was replaced/removed in flight;
+    /// read failures propagate (never treated as signed out).
+    private func storedIdentityStillMatches(_ stored: AuthenticationIdentityRecord) throws -> Bool {
+        guard let current = try sessionStore.readIdentity() else {
+            return false
+        }
+        return current.userID == stored.userID
+    }
+
+    /// Post-suspension revalidation (AUTH-1A.1): replacement, removal,
+    /// and SDK conflicts throw `wrongAccount`; locked reads propagate.
+    private func revalidateOwnership(for stored: AuthenticationIdentityRecord) throws {
+        guard try storedIdentityStillMatches(stored) else {
+            throw AuthenticationError.wrongAccount
+        }
+        try rejectConflictingSDKSession(currentSDKSession(), storedUserID: stored.userID)
+    }
+
     private func restoreStoredIdentity(
         _ stored: AuthenticationIdentityRecord
     ) async throws -> SessionRestoreResult {
         let now = clock.now()
         let sdkSession = currentSDKSession()
+        try rejectConflictingSDKSession(sdkSession, storedUserID: stored.userID)
         if stored.expiresAt > now.addingTimeInterval(60) {
-            if let sdkSession, sdkSession.user.id == stored.userID {
-                return .fresh(Self.material(from: sdkSession, provider: stored.provider))
+            if let sdkSession {
+                // Matching owner is guaranteed by preflight. Fresh SDK
+                // material may be returned directly; an expired SDK
+                // session must not be presented as fresh, so it falls
+                // through to the refresh path below.
+                let sdkExpiry = Date(timeIntervalSince1970: TimeInterval(sdkSession.expiresAt))
+                if sdkExpiry > now.addingTimeInterval(60) {
+                    return .fresh(Self.material(from: sdkSession, provider: stored.provider))
+                }
+            } else {
+                let fallback = AuthenticationSessionMaterial(
+                    userID: stored.userID,
+                    provider: stored.provider,
+                    accessToken: "",
+                    refreshToken: "",
+                    expiresAt: stored.expiresAt
+                )
+                return .fresh(fallback)
             }
-            let fallback = AuthenticationSessionMaterial(
-                userID: stored.userID,
-                provider: stored.provider,
-                accessToken: sdkSession?.accessToken ?? "",
-                refreshToken: sdkSession?.refreshToken ?? "",
-                expiresAt: stored.expiresAt
-            )
-            return .fresh(fallback)
         }
 
         if let material = freshMaterialFromSDKSession(sdkSession, for: stored, now: now) {
             return .fresh(material)
         }
 
+        // Preflight above guarantees the SDK session is absent or owned by
+        // the stored identity, so only that owner's token can be passed.
+        // Passing nil with a conflicting SDK session would make the SDK
+        // fall back to the conflicting credential, which must never happen.
+        let refreshToken = sdkSession.flatMap { $0.user.id == stored.userID ? $0.refreshToken : nil }
         let session: Session
         do {
-            session = try await fetchRefreshedSession(refreshToken: sdkSession?.refreshToken)
+            session = try await fetchRefreshedSession(refreshToken: refreshToken)
         } catch {
             return try await handleStoredIdentityRefreshError(
                 error,
@@ -253,9 +355,11 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
             )
         }
 
+        try Task.checkCancellation()
+        try revalidateOwnership(for: stored)
         guard session.user.id == stored.userID else {
-            try? sessionStore.delete()
-            try? await client.auth.signOut()
+            // Genuine mismatch: purge only the app identity (never SDK signOut).
+            try sessionStore.deleteIdentity()
             throw AuthenticationError.wrongAccount
         }
 
@@ -300,6 +404,11 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
         stored: AuthenticationIdentityRecord,
         previousSDKSession: Session?
     ) async throws -> SessionRestoreResult {
+        if error is CancellationError {
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
+        try revalidateOwnership(for: stored)
         let classification = Self.classifyRefreshError(error)
         switch classification {
         case .network, .unclassified:
@@ -324,35 +433,60 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
             {
                 return .refreshed(material)
             }
-            try? sessionStore.delete()
-            try? await client.auth.signOut()
+            // Genuine rejection (owner revalidated): purge identity only.
+            try sessionStore.deleteIdentity()
             logger.record(.restorePurgedOnRejection, category: .authentication)
             throw AuthenticationError.expired
         }
     }
 
+    /// Legacy revalidation: legacy owner unchanged, no modern identity
+    /// appeared, SDK owner matching; locked reads propagate.
+    private func revalidateLegacyOwnership(for legacy: AuthenticationSessionMaterial) throws {
+        if try sessionStore.readIdentity() != nil {
+            throw AuthenticationError.wrongAccount
+        }
+        guard try sessionStore.readLegacyMaterial()?.userID == legacy.userID else {
+            throw AuthenticationError.wrongAccount
+        }
+        try rejectConflictingSDKSession(currentSDKSession(), storedUserID: legacy.userID)
+    }
+
     private func restoreLegacyMaterial(
         _ legacy: AuthenticationSessionMaterial
     ) async throws -> SessionRestoreResult {
+        // Never migrate a legacy identity over a conflicting SDK session.
+        try rejectConflictingSDKSession(currentSDKSession(), storedUserID: legacy.userID)
         let session: Session
         do {
             session = try await authRefresher.refreshSession(refreshToken: legacy.refreshToken)
         } catch {
+            if error is CancellationError {
+                throw CancellationError()
+            }
+            try Task.checkCancellation()
+            // Post-await state decides: a modern identity or a changed
+            // legacy record supersedes this attempt on every branch.
+            // Read failures propagate as keychainFailure.
+            try revalidateLegacyOwnership(for: legacy)
             let classification = Self.classifyRefreshError(error)
             switch classification {
             case .network, .unclassified:
                 return .preservedOffline(legacy, classification: classification)
             case .definitiveRejection:
-                try? sessionStore.delete()
-                try? await client.auth.signOut()
+                // Narrow cleanup: only the legacy record, never the
+                // modern identity, and never SDK signOut (it targets
+                // the SDK's current session, globally by default).
+                try sessionStore.deleteLegacyMaterial()
                 logger.record(.restorePurgedOnRejection, category: .authentication)
                 throw AuthenticationError.expired
             }
         }
 
+        try Task.checkCancellation()
+        try revalidateLegacyOwnership(for: legacy)
         guard session.user.id == legacy.userID else {
-            try? sessionStore.delete()
-            try? await client.auth.signOut()
+            try sessionStore.deleteLegacyMaterial()
             throw AuthenticationError.wrongAccount
         }
 
@@ -557,53 +691,6 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
         return .externalProviderUnavailable
     }
 
-    func signIn(provider: AuthenticationProvider) async throws -> AuthenticationSessionMaterial {
-        logger.record(.signInStarted, category: .authentication)
-        do {
-            let material = try await authenticate(provider: provider)
-            let identity = AuthenticationIdentityRecord(session: material)
-            do {
-                try sessionStore.writeIdentity(identity)
-                try? sessionStore.deleteLegacyMaterial()
-            } catch {
-                try? await client.auth.signOut()
-                throw AuthenticationError.keychainFailure
-            }
-            logger.record(.signInSucceeded, category: .authentication)
-            return material
-        } catch let error as AuthenticationError {
-            logSignInOutcome(for: error)
-            throw error
-        } catch {
-            let mapped = Self.classifySignInError(error)
-            logSignInOutcome(for: mapped)
-            throw mapped
-        }
-    }
-
-    private func logSignInOutcome(for error: AuthenticationError) {
-        switch error {
-        case .cancelled:
-            // Canceled login produces no log noise.
-            break
-        case .networkUnavailable:
-            logger.record(.signInNetworkUnavailable, category: .authentication)
-        case .externalProviderUnavailable:
-            logger.record(.signInProviderUnavailable, category: .authentication)
-        case .serverRejected:
-            logger.record(.signInServerRejected, category: .authentication)
-        case .keychainFailure, .invalidState, .invalidNonce, .missingChallenge,
-             .unsupportedProvider, .providerCollision, .wrongAccount, .expired, .revoked:
-            logger.record(.signInFailedUnclassified, category: .authentication)
-        }
-    }
-
-    func signOut() async throws {
-        try await client.auth.signOut()
-        try sessionStore.delete()
-        logger.record(.signOutCompleted, category: .authentication)
-    }
-
     func reauthenticateForDeletion() async throws -> ReauthenticatedSession {
         let (storedProvider, storedUserID) = if let stored = try sessionStore.readIdentity() {
             (stored.provider, stored.userID)
@@ -618,7 +705,7 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
             guard refreshed.userID == storedUserID,
                   refreshed.provider == storedProvider
             else {
-                try? await client.auth.signOut()
+                // No SDK sign-out on mismatch (see `acceptSignIn`).
                 throw AuthenticationError.wrongAccount
             }
             let identity = AuthenticationIdentityRecord(session: refreshed)
@@ -643,8 +730,18 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
         }
     }
 
-    private nonisolated func currentSDKSession() -> Session? {
+    static func verifyProvisional(_ candidate: Session, in client: AuthClient) throws {
+        guard !candidate.isExpired, client.currentSession == candidate else { throw AuthenticationError.wrongAccount }
+    }
+
+    nonisolated func currentSDKSession() -> Session? {
         client.auth.currentSession
+    }
+
+    /// AUTH-1B.2 pre-publication recheck source: the owner currently held by
+    /// the shared SDK session, if any. No credential material leaves the SDK.
+    nonisolated var currentSDKOwnerID: UUID? {
+        client.auth.currentSession?.user.id
     }
 
     private func syncRefreshedSessionExpiry(_ session: Session) {
@@ -661,10 +758,14 @@ actor SupabaseOAuthSessionService: OAuthSessionServicing {
         try? sessionStore.writeIdentity(updated)
     }
 
-    private func authenticate(
-        provider: AuthenticationProvider
+    func authenticate(
+        provider: AuthenticationProvider,
+        selectAccount: Bool = false
     ) async throws -> AuthenticationSessionMaterial {
-        let session = try await oauthAuthenticator.signInWithOAuth(provider: provider)
+        let session = try await oauthAuthenticator.signInWithOAuth(
+            provider: provider,
+            selectAccount: selectAccount
+        )
         return Self.material(from: session, provider: provider)
     }
 

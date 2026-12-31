@@ -48,6 +48,7 @@ nonisolated extension AppSettingsRecord {
         hapticsEnabled = value.hapticsEnabled
         lastSelectedHistoryPeriod = value.lastSelectedHistoryPeriod.rawValue
         diagnosticsEnabled = value.diagnosticsEnabled
+        bedtimeRemindersEnabled = value.bedtimeRemindersEnabled
         defaultSleepSupport = value.defaultSleepSupport.rawValue
         defaultPostEpisodeSupport = value.defaultPostEpisodeSupport.rawValue
         updatedAt = value.updatedAt.timeIntervalSince1970
@@ -70,6 +71,7 @@ nonisolated extension AppSettingsRecord {
             hapticsEnabled: hapticsEnabled,
             lastSelectedHistoryPeriod: period,
             diagnosticsEnabled: diagnosticsEnabled,
+            bedtimeRemindersEnabled: bedtimeRemindersEnabled,
             defaultSleepSupport: sleepSupport,
             defaultPostEpisodeSupport: postEpisodeSupport,
             updatedAt: Date(timeIntervalSince1970: updatedAt),
@@ -117,6 +119,7 @@ nonisolated extension AlarmPreferenceRecord {
         oneTimeLocalDate = nil
         bedtimeReminderLeadMinutes = nil
         prewakeLeadMinutes = nil
+        finalWakeAlarmEnabled = true
         wakeAudioKind = "bundled"
         wakeAudioReference = value.alarmSoundFileName.map { "bundled:\($0)" }
             ?? "bundled:SPCWakeUpGentleLoop.caf"
@@ -144,6 +147,7 @@ nonisolated extension AlarmPreferenceRecord {
         oneTimeLocalDate = value.oneTimeDate?.iso8601String
         bedtimeReminderLeadMinutes = value.bedtimeReminderLeadMinutes
         prewakeLeadMinutes = value.wakeReminderLeadMinutes
+        finalWakeAlarmEnabled = value.finalWakeAlarmEnabled
         wakeAudioKind = value.wakeAudio.map(AlarmPreferenceRecord.audioKind) ?? "bundled"
         wakeAudioReference = value.wakeAudio.map(AlarmPreferenceRecord.audioReference)
             ?? "bundled:SPCWakeUpGentleLoop.caf"
@@ -203,7 +207,7 @@ nonisolated extension AlarmPreferenceRecord {
             oneTimeDate: schedule,
             bedtimeReminderLeadMinutes: bedtimeReminderLeadMinutes,
             wakeReminderLeadMinutes: prewakeLeadMinutes,
-            finalWakeAlarmEnabled: true,
+            finalWakeAlarmEnabled: finalWakeAlarmEnabled,
             wakeAudio: audio,
             snoozeMinutes: snoozeMinutes,
             isEnabled: enabledIntent,

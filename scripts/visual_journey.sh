@@ -45,6 +45,7 @@ xcodebuild \
   -configuration Development \
   -destination "$SIMULATOR_DESTINATION" \
   -derivedDataPath "$REPOSITORY_ROOT/ios/.generated/DerivedData" \
+  -parallel-testing-enabled NO \
   -resultBundlePath "$RESULT_BUNDLE" \
   GCC_TREAT_WARNINGS_AS_ERRORS=YES \
   test \

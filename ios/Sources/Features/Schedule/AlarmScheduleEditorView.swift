@@ -17,6 +17,7 @@ struct AlarmScheduleEditorView: View {
     @State private var isDeleteConfirmationPresented = false
     @State private var isAudioExpanded = false
     @State private var selectedNotificationAssetID: String
+    @State private var changedNotificationSound = false
 
     init(
         schedule: ScheduleUIModel? = nil,
@@ -33,8 +34,8 @@ struct AlarmScheduleEditorView: View {
         self.onSave = onSave
         self.onDelete = onDelete
         var initialDraft = schedule ?? .newSleep
-        if initialDraft.gentleWakeLeadMinutes == nil {
-            initialDraft.gentleWakeLeadMinutes = 15
+        if schedule == nil {
+            initialDraft.name = ""
         }
         if initialDraft.isWakeOnly {
             initialDraft.updateWakeOnlyNextOccurrence()
@@ -50,35 +51,42 @@ struct AlarmScheduleEditorView: View {
         ZStack {
             NightBackground()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    header
-                    editorTypePicker
+            VStack(spacing: 12) {
+                header
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
 
-                    if draft.isWakeOnly {
-                        wakeOnlyFields
-                    } else {
-                        sleepScheduleFields
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        scheduleSwitch
+                        ScheduleModeSelector(selection: kindBinding, prefix: "schedule.editor")
+                        ScheduleAlarmFields(
+                            draft: $draft,
+                            kind: draft.kind,
+                            prefix: "schedule.editor",
+                            hapticsEnabled: hapticsEnabled
+                        ) {
+                            audioSection
+                        }
+                        optionsCard
+                        saveButton
+
+                        if originalSchedule != nil, onDelete != nil {
+                            deleteButton
+                        }
                     }
-
-                    optionsCard
-
-                    saveButton
-
-                    if originalSchedule != nil, onDelete != nil {
-                        deleteButton
-                    }
+                    .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 18 : 20)
+                    .padding(.bottom, 34)
+                    .frame(maxWidth: 600, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 18 : 24)
-                .padding(.top, 18)
-                .padding(.bottom, 34)
-                .frame(maxWidth: 600, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                .scrollDismissesKeyboard(.interactively)
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
         }
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("schedule.editor")
         .onChange(of: draft.wakeHour) { _, _ in
             if draft.isWakeOnly {
@@ -126,91 +134,37 @@ struct AlarmScheduleEditorView: View {
             Button("Save", action: save)
                 .font(AppFont.inter(size: 16, relativeTo: .headline, weight: .semibold))
                 .foregroundStyle(draft.isValid ? Color(red: 0.72, green: 0.60, blue: 1) : Color.white.opacity(0.35))
+                .frame(minWidth: 44, minHeight: 44)
                 .disabled(!draft.isValid)
                 .accessibilityIdentifier("schedule.editor.headerSave")
         }
     }
 
-    private var editorTypePicker: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text("Alarm type")
-                .font(AppTypographyRole.label)
-                .foregroundStyle(Color.white.opacity(0.58))
-
-            Picker("Alarm type", selection: kindBinding) {
-                Text("Sleep schedule").tag(ScheduleUIKind.sleep)
-                Text("Wake only").tag(ScheduleUIKind.wakeOnly)
-            }
-            .pickerStyle(.segmented)
-            .tint(Color(red: 0.45, green: 0.22, blue: 0.92))
-            .accessibilityIdentifier("schedule.editor.kind")
+    private var scheduleSwitch: some View {
+        let toggle = AlarmEnabledToggle(
+            isEnabled: draft.isEnabled,
+            accessibilityIdentifier: "schedule.editor.enabled"
+        ) {
+            draft.isEnabled.toggle()
+            AppHaptics.toggleChanged(isOn: draft.isEnabled, hapticsEnabled: hapticsEnabled)
         }
-    }
+        .accessibilityLabel("Enable schedule")
+        .accessibilityHint("Applies when you save this schedule.")
 
-    // MARK: - Sleep Schedule Fields
+        let label = Text("Turn on after saving")
+            .font(AppTypographyRole.control)
+            .foregroundStyle(Color.white.opacity(0.85))
 
-    private var sleepScheduleFields: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            ScheduleEditorCard {
-                VStack(alignment: .leading, spacing: 14) {
-                    scheduleSectionHeader(
-                        title: "Bedtime",
-                        symbol: "moon.fill",
-                        color: Color(red: 0.72, green: 0.58, blue: 1)
-                    )
-
-                    ScheduleTimeWheelPicker(hour: $draft.bedtimeHour, minute: $draft.bedtimeMinute)
-
-                    Divider().overlay(Color.white.opacity(0.10))
-
-                    bedtimeNotificationSoundMenu
-                }
+        return ViewThatFits(in: .horizontal) {
+            HStack {
+                label
+                Spacer(minLength: 8)
+                toggle
             }
-
-            ScheduleEditorCard {
-                VStack(alignment: .leading, spacing: 14) {
-                    scheduleSectionHeader(
-                        title: "Wake up time",
-                        symbol: "sun.max.fill",
-                        color: Color(red: 1, green: 0.67, blue: 0.24)
-                    )
-                    ScheduleTimeWheelPicker(hour: $draft.wakeHour, minute: $draft.wakeMinute)
-                }
+            VStack(alignment: .leading, spacing: 6) {
+                label
+                toggle
             }
-
-            ScheduleEditorCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Repeat days")
-                        .font(AppFont.inter(size: 16, relativeTo: .headline, weight: .semibold))
-                    WeekdaySelector(mask: $draft.repeatWeekdaysMask)
-                    Text(weekdaySummary(draft.repeatWeekdaysMask))
-                        .font(AppTypographyRole.footnote)
-                        .foregroundStyle(Color.white.opacity(0.55))
-                }
-            }
-        }
-    }
-
-    // MARK: - Wake Only Fields
-
-    private var wakeOnlyFields: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            ScheduleEditorCard {
-                VStack(alignment: .leading, spacing: 14) {
-                    scheduleSectionHeader(
-                        title: "Wake up time",
-                        symbol: "clock.fill",
-                        color: Color(red: 1, green: 0.67, blue: 0.24)
-                    )
-                    ScheduleTimeWheelPicker(hour: $draft.wakeHour, minute: $draft.wakeMinute)
-                }
-            }
-
-            Text("This alarm will ring once at the next upcoming \(formattedWakeTime), then turn itself off.")
-                .font(AppTypographyRole.footnote)
-                .foregroundStyle(Color.white.opacity(0.55))
-                .padding(.horizontal, 4)
-                .accessibilityIdentifier("schedule.editor.wakeOnlyExplanation")
         }
     }
 
@@ -236,42 +190,10 @@ struct AlarmScheduleEditorView: View {
                         .accessibilityIdentifier("schedule.editor.name")
                 }
 
-                Divider().overlay(Color.white.opacity(0.10))
-
-                // Bedtime reminder lead time
                 if !draft.isWakeOnly {
-                    reminderMenu(
-                        title: "Bedtime reminder",
-                        selection: $draft.bedtimeReminderLeadMinutes,
-                        options: [5, 10, 15, 30, 60],
-                        identifier: "schedule.editor.bedtimeReminder"
-                    )
                     Divider().overlay(Color.white.opacity(0.10))
+                    bedtimeNotificationSoundMenu
                 }
-
-                // Wake-up window (gentle pre-wake lead)
-                wakeUpWindowMenu
-
-                Divider().overlay(Color.white.opacity(0.10))
-
-                // Audio Selection
-                audioSection
-
-                Divider().overlay(Color.white.opacity(0.10))
-
-                // Enabled Toggle
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Turn on after saving")
-                            .font(AppTypographyRole.control)
-                        Text(draft.isEnabled ? "This alarm will be scheduled." : "Save it as off for now.")
-                            .font(AppTypographyRole.footnote)
-                            .foregroundStyle(Color.white.opacity(0.55))
-                    }
-                    Spacer(minLength: 8)
-                    ScheduleEditorToggle(isOn: $draft.isEnabled)
-                }
-                .accessibilityIdentifier("schedule.editor.enabled")
             }
         }
     }
@@ -368,34 +290,16 @@ struct AlarmScheduleEditorView: View {
 
     // MARK: - Helpers
 
-    private func scheduleSectionHeader(title: String, symbol: String, color: Color) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(color)
-                .frame(width: 24)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(AppFont.latoBold(size: 20, relativeTo: .title3))
-        }
-    }
-
     private var bedtimeNotificationSoundMenu: some View {
         Menu {
             Button("Gentle chime (SPCNotification)") {
                 selectedNotificationAssetID = SystemAudioAssets.defaultNotificationAssetID
-                AlarmSoundSelectionStore.selectNotification(
-                    assetID: SystemAudioAssets.defaultNotificationAssetID,
-                    fileName: SystemAudioAssets.defaultNotificationFileName
-                )
+                changedNotificationSound = true
             }
 
             Button("System default sound") {
                 selectedNotificationAssetID = "system-default"
-                AlarmSoundSelectionStore.selectNotification(
-                    assetID: "system-default",
-                    fileName: "default"
-                )
+                changedNotificationSound = true
             }
         } label: {
             HStack(spacing: 12) {
@@ -434,66 +338,6 @@ struct AlarmScheduleEditorView: View {
             : "Gentle chime (SPCNotification)"
     }
 
-    private var wakeUpWindowMenu: some View {
-        reminderMenu(
-            title: "Wake-up window",
-            selection: Binding(
-                get: { draft.gentleWakeLeadMinutes ?? 15 },
-                set: { draft.gentleWakeLeadMinutes = $0 }
-            ),
-            options: [5, 10, 15, 30],
-            identifier: "schedule.editor.wakeUpWindow",
-            includeOff: false
-        )
-    }
-
-    private func reminderMenu(
-        title: String,
-        selection: Binding<Int?>,
-        options: [Int],
-        identifier: String,
-        includeOff: Bool = true
-    ) -> some View {
-        let isWakeUpWindow = title == "Wake-up window"
-        let displaySuffix = isWakeUpWindow ? " min" : " min before"
-        let menuSuffix = isWakeUpWindow ? " min" : " minutes before"
-
-        return Menu {
-            if includeOff {
-                Button("Off") { selection.wrappedValue = nil }
-            }
-            ForEach(options, id: \.self) { option in
-                Button("\(option)\(menuSuffix)") {
-                    selection.wrappedValue = option
-                }
-            }
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: title == "Bedtime reminder" ? "bell.fill" : "sunrise.fill")
-                    .foregroundStyle(Color(red: 0.72, green: 0.57, blue: 1))
-                    .frame(width: 26)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(AppTypographyRole.control)
-                    Text(selection.wrappedValue.map { "\($0)\(displaySuffix)" } ?? "Off")
-                        .font(AppTypographyRole.footnote)
-                        .foregroundStyle(Color.white.opacity(0.55))
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.white.opacity(0.45))
-                    .accessibilityHidden(true)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(selection.wrappedValue.map { "\($0)\(menuSuffix)" } ?? "Off")
-        .accessibilityIdentifier(identifier)
-    }
-
     private var kindBinding: Binding<ScheduleUIKind> {
         Binding(
             get: { draft.kind },
@@ -507,21 +351,9 @@ struct AlarmScheduleEditorView: View {
                     if draft.repeatWeekdaysMask == 0 {
                         draft.repeatWeekdaysMask = 0b0111_1111
                     }
-                    if draft.bedtimeReminderLeadMinutes == nil {
-                        draft.bedtimeReminderLeadMinutes = 15
-                    }
-                    if draft.gentleWakeLeadMinutes == nil {
-                        draft.gentleWakeLeadMinutes = 15
-                    }
                 }
             }
         )
-    }
-
-    private var formattedWakeTime: String {
-        let displayedHour = ((draft.wakeHour + 11) % 12) + 1
-        let isPM = draft.wakeHour >= 12
-        return String(format: "%d:%02d %@", displayedHour, draft.wakeMinute, isPM ? "PM" : "AM")
     }
 
     private var audioChoices: [ScheduleUIAudioSelection] {
@@ -581,7 +413,14 @@ struct AlarmScheduleEditorView: View {
             return
         }
         AppHaptics.primaryCTA(hapticsEnabled: hapticsEnabled)
-        AppHaptics.success(hapticsEnabled: hapticsEnabled)
+        if changedNotificationSound, !draft.isWakeOnly {
+            AlarmSoundSelectionStore.selectNotification(
+                assetID: selectedNotificationAssetID,
+                fileName: selectedNotificationAssetID == "system-default"
+                    ? "default"
+                    : SystemAudioAssets.defaultNotificationFileName
+            )
+        }
         onSave(draft)
     }
 }

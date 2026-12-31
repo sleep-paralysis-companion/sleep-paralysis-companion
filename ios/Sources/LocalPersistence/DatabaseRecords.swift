@@ -25,6 +25,7 @@ nonisolated struct AppSettingsRecord: Codable, FetchableRecord, PersistableRecor
     var hapticsEnabled: Bool
     var lastSelectedHistoryPeriod: String
     var diagnosticsEnabled: Bool
+    var bedtimeRemindersEnabled: Bool
     var defaultSleepSupport: String
     var defaultPostEpisodeSupport: String
     var updatedAt: Double
@@ -64,6 +65,7 @@ nonisolated struct AlarmPreferenceRecord: Codable, FetchableRecord, PersistableR
     var oneTimeLocalDate: String?
     var bedtimeReminderLeadMinutes: Int?
     var prewakeLeadMinutes: Int?
+    var finalWakeAlarmEnabled: Bool
     var wakeAudioKind: String
     var wakeAudioReference: String
     var displayOrder: Int

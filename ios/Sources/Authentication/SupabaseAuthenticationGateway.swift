@@ -27,20 +27,27 @@ actor SupabaseAuthenticationGateway: AuthenticationGateway {
         credential: NativeIdentityCredential,
         challenge: OAuthChallenge
     ) async throws -> AuthenticationSessionMaterial {
+        let session = try await Self.exchangeSession(client.auth, credential: credential, nonce: challenge.rawNonce)
+        return material(from: session, provider: credential.provider)
+    }
+
+    /// The caller supplies an attempt-private client for provisional exchanges.
+    static func exchangeSession(
+        _ auth: AuthClient, credential: NativeIdentityCredential, nonce: String
+    ) async throws -> Session {
         let provider: OpenIDConnectCredentials.Provider = switch credential.provider {
         case .apple:
             .apple
         case .google:
             .google
         }
-        let session = try await client.auth.signInWithIdToken(
+        return try await auth.signInWithIdToken(
             credentials: OpenIDConnectCredentials(
                 provider: provider,
                 idToken: credential.idToken,
-                nonce: challenge.rawNonce
+                nonce: nonce
             )
         )
-        return material(from: session, provider: credential.provider)
     }
 
     func refresh(_ session: AuthenticationSessionMaterial) async throws -> AuthenticationSessionMaterial {

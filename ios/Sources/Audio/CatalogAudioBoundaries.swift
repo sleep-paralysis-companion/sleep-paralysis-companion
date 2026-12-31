@@ -102,15 +102,19 @@ actor CatalogAudioFileStore: CatalogAudioFileStoring {
 
     init(
         rootURL: URL? = nil,
+        accountFolder: String? = nil,
         protection: any ProtectedFileApplying = SystemProtectedFileApplicator()
     ) {
         let defaultRoot = FileManager.default.urls(
             for: .cachesDirectory,
             in: .userDomainMask
         ).first ?? FileManager.default.temporaryDirectory
-        self.rootURL = rootURL ?? defaultRoot
+        let base = rootURL ?? defaultRoot
             .appendingPathComponent("SleepParalysisCompanion", isDirectory: true)
             .appendingPathComponent("CatalogAudio", isDirectory: true)
+        self.rootURL = accountFolder.map {
+            base.deletingLastPathComponent().appendingPathComponent("CatalogAudio-" + $0, isDirectory: true)
+        } ?? base
         self.protection = protection
     }
 

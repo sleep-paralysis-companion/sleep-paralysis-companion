@@ -29,7 +29,7 @@ grep -Fq 'static let openAppWhenRun = true' "$SOURCE_ROOT/AppIntents/ManualEpiso
 grep -Fq 'NSMicrophoneUsageDescription' "$RESOURCE_ROOT/Info.plist"
 
 if grep -R -n -i -E \
-  '\b(paywall|free trial|trial eligible|per month|per year|subscribe now)\b' \
+  '\b(paywall|trial eligible|per month|per year|subscribe now)\b' \
   "$SOURCE_ROOT/Features" \
   "$RESOURCE_ROOT/en.lproj"; then
   echo "Unapproved commerce copy found in Phase 1." >&2

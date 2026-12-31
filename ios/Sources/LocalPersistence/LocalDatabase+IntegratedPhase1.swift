@@ -1,16 +1,77 @@
 import Foundation
 import GRDB
 
+nonisolated struct Phase1ResumeSnapshot: Sendable {
+    let profile: LocalProfile
+    let questionnaireDraft: QuestionnaireDraft?
+    let persona: PersonaAnswerAggregate?
+    let clips: [PersonalAudioClipMetadata]
+    let audioDefault: LocalRecoveryAudioDefault?
+    let schedule: SleepSchedule
+    let schedules: [AlarmSchedule]
+    let checkIns: [SubmittedCheckIn]
+    let settings: AppSettings
+    let partnerContact: PartnerContact?
+}
+
 extension LocalDatabase {
+    /// Read-only sign-in entry hint derived strictly from the saved local
+    /// profile and its account binding (AUTH-2). Never exposes an email,
+    /// identifier, or profile content, and never reflects a rejected candidate.
+    func savedAccountEntryHint() throws -> SavedAccountEntryHint {
+        try pool.read { database in
+            guard let profile = try LocalProfileRecord.order(Column("createdAt")).fetchOne(database) else {
+                return .empty
+            }
+            let binding = try AccountBindingRecord.filter(Column("profileID") == profile.id).fetchOne(database)
+            let provider = binding.flatMap { AuthenticationProvider(rawValue: $0.provider) }
+            return SavedAccountEntryHint(hasSavedProfile: true, provider: provider)
+        }
+    }
+
+    /// Read-only ownership probe for sign-in preparation (AUTH-1B): the
+    /// account linked to the first local profile, if any. Performs no
+    /// writes, so a rejected candidate creates no profile, queue work,
+    /// or sync worker.
+    func firstProfileAccountUserID() throws -> UUID? {
+        try pool.read { database in
+            let record = try LocalProfileRecord.order(Column("createdAt")).fetchOne(database)
+            guard let raw = record?.accountUserID else { return nil }
+            return UUID(uuidString: raw)
+        }
+    }
+
+    /// Read-only profile lookup for post-activation recovery tests (AUTH-1B.2):
+    /// the local profile ID owned by the given account, if any. Performs no
+    /// writes.
+    func profileID(forAccountUserID userID: UUID) throws -> UUID? {
+        try pool.read { database in
+            let record = try LocalProfileRecord.filter(Column("accountUserID") == userID.uuidString).fetchOne(database)
+            guard let raw = record?.id else { return nil }
+            return UUID(uuidString: raw)
+        }
+    }
+
     func activateAuthenticatedProfile(
         userID: UUID,
         provider: AuthenticationProvider,
         sessionExpiresAt: Date,
-        now: Date
+        now: Date,
+        restoringProfileID: UUID? = nil
     ) throws -> LocalProfile {
         var result: LocalProfile?
         try write { database in
-            if var existing = try LocalProfileRecord.order(Column("createdAt")).fetchOne(database) {
+            let first = try LocalProfileRecord.order(Column("createdAt")).fetchOne(database)
+            // Only explicit acceptance may create or link. The profile could have
+            // changed while the SDK was refreshing the stored credentials.
+            if let restoringProfileID {
+                guard let first, first.id == restoringProfileID.uuidString,
+                      first.accountUserID == userID.uuidString,
+                      first.ownership == ProfileOwnership.accountLinked.rawValue,
+                      first.accountLinkState == AccountLinkState.linked.rawValue
+                else { throw AuthenticationError.wrongAccount }
+            }
+            if var existing = first {
                 if let accountUserID = existing.accountUserID, accountUserID != userID.uuidString {
                     throw AuthenticationError.wrongAccount
                 }
@@ -105,8 +166,32 @@ extension LocalDatabase {
             else {
                 throw AuthenticationError.wrongAccount
             }
-            profile.onboardingCompletedAt = completedAt.timeIntervalSince1970
-            try profile.update(database)
+            if profile.onboardingCompletedAt == nil {
+                profile.onboardingCompletedAt = completedAt.timeIntervalSince1970
+                try profile.update(database)
+            }
         }
+    }
+
+    func updateProfileDisplayName(
+        _ displayName: String,
+        profileID: UUID,
+        userID: UUID
+    ) throws -> LocalProfile {
+        var updated: LocalProfile?
+        try write { database in
+            guard var record = try LocalProfileRecord.fetchOne(database, key: profileID.uuidString) else {
+                throw LocalDatabaseError.corruptOrUnreadable
+            }
+            guard record.accountUserID == userID.uuidString else {
+                throw AuthenticationError.wrongAccount
+            }
+            record.displayName = displayName
+            record.revision += 1
+            try record.update(database)
+            updated = try record.domainValue()
+        }
+        guard let updated else { throw LocalDatabaseError.writeFailed }
+        return updated
     }
 }

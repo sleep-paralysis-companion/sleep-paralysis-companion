@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Security
+import Supabase
 
 /// # Authentication Foundation (Stack A — Native ID-Token & Deletion Foundation)
 ///
@@ -28,6 +29,62 @@ nonisolated enum SessionKeychainIdentity {
     static let account = "supabase-identity"
     static let identityAccount = "supabase-identity"
     static let legacyAccount = "supabase-session"
+    static let deletionCleanupAccount = "local-deletion-cleanup-state"
+}
+
+/// Minimal, non-secret authority snapshot for an authorized local-deletion
+/// request (AUTH-2.2). Stores no tokens, emails, filenames, or wellness data:
+/// legacy session material is represented solely by a SHA-256 hex digest.
+nonisolated struct LocalDeletionCleanupTarget: Equatable, Codable, Sendable {
+    let userID: UUID
+    let profileID: UUID
+    let identitySnapshot: AuthenticationIdentityRecord?
+    let legacyDigest: String?
+    let acceptedAttemptID: UUID?
+
+    static func legacyDigest(for material: AuthenticationSessionMaterial) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(material)) ?? Data()
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Durable step progress for an authorized local-deletion request (AUTH-2.2).
+/// Every step is idempotent for the originally bound target so an interruption
+/// between a mutation and persisting its completion flag is safe to retry.
+nonisolated struct LocalDeletionCleanupProgress: Equatable, Codable, Sendable {
+    var remindersCompleted = false
+    var audioCompleted = false
+    var exportsCompleted = false
+    var databaseCompleted = false
+    var paywallFlagCompleted = false
+    var sessionCompleted = false
+
+    var allCompleted: Bool {
+        remindersCompleted &&
+            audioCompleted &&
+            exportsCompleted &&
+            databaseCompleted &&
+            paywallFlagCompleted &&
+            sessionCompleted
+    }
+}
+
+nonisolated enum LocalDeletionFailureKind: String, Equatable, Codable, Sendable {
+    case retryableStep
+    case storageLocked
+    case ownershipConflict
+    case unverifiedLegacyMarker
+}
+
+/// Protected Keychain record binding a pending local deletion to its original
+/// request and target across suspension and relaunch (AUTH-2.2).
+nonisolated struct LocalDeletionCleanupRecord: Equatable, Codable, Sendable {
+    let requestID: UUID
+    let target: LocalDeletionCleanupTarget
+    var progress: LocalDeletionCleanupProgress
+    var lastFailure: LocalDeletionFailureKind?
 }
 
 nonisolated struct AuthenticationIdentityRecord: Equatable, Codable, Sendable {
@@ -210,7 +267,27 @@ nonisolated protocol SessionSecretStore: Sendable {
     func writeIdentity(_ identity: AuthenticationIdentityRecord) throws
     func readLegacyMaterial() throws -> AuthenticationSessionMaterial?
     func deleteLegacyMaterial() throws
+    /// Deletes only the modern identity record, leaving any legacy
+    /// record intact. Restore cleanup uses this narrow scope.
+    func deleteIdentity() throws
     func delete() throws
+    func readDeletionCleanupState() throws -> LocalDeletionCleanupRecord?
+    func writeDeletionCleanupState(_ state: LocalDeletionCleanupRecord) throws
+    func deleteDeletionCleanupState() throws
+}
+
+nonisolated extension SessionSecretStore {
+    func readDeletionCleanupState() throws -> LocalDeletionCleanupRecord? {
+        nil
+    }
+
+    func writeDeletionCleanupState(_: LocalDeletionCleanupRecord) throws {
+        throw AuthenticationError.keychainFailure
+    }
+
+    func deleteDeletionCleanupState() throws {
+        throw AuthenticationError.keychainFailure
+    }
 }
 
 actor AuthenticationCoordinator {
@@ -381,5 +458,78 @@ actor AuthenticationCoordinator {
             throw AuthenticationError.keychainFailure
         }
         return providerRevocationFailed ? .signedOutProviderGrantNotRevoked : .signedOut
+    }
+}
+
+nonisolated protocol SupabaseAuthRefreshing: Sendable {
+    func refreshSession(refreshToken: String?) async throws -> Session
+}
+
+nonisolated struct DefaultSupabaseAuthRefresher: SupabaseAuthRefreshing {
+    private let client: SupabaseClient
+
+    init(client: SupabaseClient) {
+        self.client = client
+    }
+
+    func refreshSession(refreshToken: String?) async throws -> Session {
+        // Gate 0: nil/empty must never resolve an ambient SDK session;
+        // throw the SDK's own missing-session outcome with no request.
+        guard let refreshToken, !refreshToken.isEmpty else {
+            throw AuthError.sessionMissing
+        }
+        return try await client.auth.refreshSession(refreshToken: refreshToken)
+    }
+}
+
+nonisolated protocol SupabaseOAuthAuthenticating: Sendable {
+    func signInWithOAuth(provider: AuthenticationProvider) async throws -> Session
+    func signInWithOAuth(provider: AuthenticationProvider, selectAccount: Bool) async throws -> Session
+}
+
+extension SupabaseOAuthAuthenticating {
+    func signInWithOAuth(provider: AuthenticationProvider, selectAccount: Bool) async throws -> Session {
+        _ = selectAccount
+        return try await signInWithOAuth(provider: provider)
+    }
+}
+
+nonisolated struct DefaultSupabaseOAuthAuthenticator: SupabaseOAuthAuthenticating {
+    private let client: SupabaseClient
+    private let appleSignInHandler: any NativeAppleSignInHandling
+
+    init(
+        client: SupabaseClient,
+        appleSignInHandler: (any NativeAppleSignInHandling)? = nil
+    ) {
+        self.client = client
+        self.appleSignInHandler = appleSignInHandler ?? NativeAppleSignInHandler()
+    }
+
+    static func googleQueryParams(selectAccount: Bool) -> [(name: String, value: String?)] {
+        selectAccount ? [(name: "prompt", value: "select_account")] : []
+    }
+
+    func signInWithOAuth(provider: AuthenticationProvider) async throws -> Session {
+        try await signInWithOAuth(provider: provider, selectAccount: false)
+    }
+
+    func signInWithOAuth(provider: AuthenticationProvider, selectAccount: Bool) async throws -> Session {
+        switch provider {
+        case .apple:
+            let appleResult = try await appleSignInHandler.signIn()
+            return try await client.auth.signInWithIdToken(
+                credentials: OpenIDConnectCredentials(
+                    provider: .apple,
+                    idToken: appleResult.idToken,
+                    nonce: appleResult.rawNonce
+                )
+            )
+        case .google:
+            return try await client.auth.signInWithOAuth(
+                provider: .google,
+                queryParams: Self.googleQueryParams(selectAccount: selectAccount)
+            )
+        }
     }
 }

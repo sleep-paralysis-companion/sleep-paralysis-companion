@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GRDB
 
@@ -21,6 +22,7 @@ nonisolated struct DeletePersonaRequest: Sendable {
 
 actor LocalDatabase {
     let pool: DatabasePool
+    private let settingsWorkerLockPath: String
     private let writeFault: any LocalWriteFaultInjecting
 
     init(
@@ -51,6 +53,7 @@ actor LocalDatabase {
             }
             try LocalSchema.migrator().migrate(databasePool)
             pool = databasePool
+            settingsWorkerLockPath = URL(fileURLWithPath: path).resolvingSymlinksInPath().path + ".settings-worker.lock"
             self.writeFault = writeFault
         } catch let error as LocalDatabaseError {
             throw error
@@ -59,6 +62,22 @@ actor LocalDatabase {
         } catch {
             throw LocalDatabaseError.migrationFailed
         }
+    }
+
+    /// The stable, empty sidecar is never unlinked: every handle and process must
+    /// lock the same inode, including while a different worker is delivering.
+    func acquireSettingsWorkerLock() throws -> SettingsWorkerLock? {
+        let descriptor = open(settingsWorkerLockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw LocalDatabaseError.writeFailed }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            let failure = errno
+            close(descriptor)
+            if failure == EWOULDBLOCK || failure == EAGAIN {
+                return nil
+            }
+            throw LocalDatabaseError.writeFailed
+        }
+        return SettingsWorkerLock(descriptor: descriptor)
     }
 
     func schemaVersion() throws -> Int {
@@ -103,6 +122,22 @@ actor LocalDatabase {
         try write { try AppSettingsRecord(settings).save($0) }
     }
 
+    func updateBedtimeRemindersEnabled(_ enabled: Bool, profileID: UUID) throws {
+        try write { database in
+            try database.execute(
+                sql: """
+                UPDATE app_settings
+                SET bedtimeRemindersEnabled = ?
+                WHERE profileID = ?
+                """,
+                arguments: [enabled, profileID.uuidString]
+            )
+            guard database.changesCount == 1 else {
+                throw LocalDatabaseError.writeFailed
+            }
+        }
+    }
+
     func saveAlarm(_ alarm: AlarmPreference) throws {
         guard (0 ... 23).contains(alarm.localHour),
               (0 ... 59).contains(alarm.localMinute),
@@ -123,6 +158,7 @@ actor LocalDatabase {
                 record.oneTimeLocalDate = existing.oneTimeLocalDate
                 record.bedtimeReminderLeadMinutes = existing.bedtimeReminderLeadMinutes
                 record.prewakeLeadMinutes = existing.prewakeLeadMinutes
+                record.finalWakeAlarmEnabled = existing.finalWakeAlarmEnabled
                 record.wakeAudioKind = existing.wakeAudioKind
                 record.wakeAudioReference = existing.wakeAudioReference
                 record.displayOrder = existing.displayOrder
@@ -637,6 +673,31 @@ actor LocalDatabase {
         }
     }
 
+    /// Scoped local-data deletion bound to the originally authorized user and
+    /// profile (AUTH-2.2). Refuses without modifying a single row if any
+    /// stored profile belongs to a different user or profile ID; succeeds
+    /// idempotently when the profile table is already empty.
+    func deleteLocalData(expectedUserID: UUID, expectedProfileID: UUID) throws {
+        try write { database in
+            let profiles = try LocalProfileRecord.fetchAll(database)
+            if !profiles.isEmpty {
+                let allMatch = profiles.allSatisfy {
+                    $0.id == expectedProfileID.uuidString &&
+                        $0.accountUserID == expectedUserID.uuidString
+                }
+                guard allMatch else {
+                    throw AuthenticationError.wrongAccount
+                }
+                try database.execute(
+                    sql: "DELETE FROM local_profiles WHERE id = ? AND accountUserID = ?",
+                    arguments: [expectedProfileID.uuidString, expectedUserID.uuidString]
+                )
+            }
+            try database.execute(sql: "DELETE FROM audio_cache_v2")
+            try database.execute(sql: "DELETE FROM audio_catalog")
+        }
+    }
+
     func write(_ body: (Database) throws -> Void) throws {
         do {
             try writeFault.beforeWrite()
@@ -702,6 +763,15 @@ actor LocalDatabase {
     private func normalizedNote(_ note: String?) -> String? {
         note?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+}
+
+final nonisolated class SettingsWorkerLock: Sendable {
+    private let descriptor: Int32
+    init(descriptor: Int32) {
+        self.descriptor = descriptor
+    }
+
+    deinit { flock(descriptor, LOCK_UN); close(descriptor) }
 }
 
 nonisolated protocol LocalWriteFaultInjecting: Sendable {

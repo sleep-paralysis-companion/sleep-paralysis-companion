@@ -278,4 +278,166 @@ final class MorningCheckInMatrixTests: XCTestCase {
         let model = makeTestAppModel(store: store)
         return (model, profile.id)
     }
+
+    @MainActor
+    func testSameDaySecondCheckInOppositeBranchPreservesFirstAndOffersEdit() async throws {
+        let namespace = "b2-4-dup-\(UUID().uuidString)"
+        let location = LocalStoreLocation(namespace: namespace)
+        defer {
+            if let dbURL = try? location.databaseURL() {
+                try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
+            }
+        }
+        let db = try LocalDatabase(path: location.databaseURL().path)
+        let userID = UUID()
+        let profile = try await db.activateAuthenticatedProfile(
+            userID: userID,
+            provider: .apple,
+            sessionExpiresAt: Date().addingTimeInterval(3600),
+            now: Date()
+        )
+        let analytics = SpyUsageAnalyticsRecorder()
+        let model = makeTestAppModel(
+            store: makeTestPhase1Store(namespace: namespace),
+            analytics: analytics
+        )
+        model.setSessionForTesting(profileID: profile.id, userID: userID)
+
+        // 1. First submission (.yes)
+        var yesForm = MorningCheckInForm()
+        yesForm.occurrence = .yes
+        yesForm.presentState = .stillShaken
+        yesForm.spcOutcome = .calmer
+        yesForm.postEpisodeSupport = .calmingAudio
+        let firstSaved = await model.submitCheckIn(yesForm)
+        XCTAssertTrue(firstSaved)
+        XCTAssertEqual(model.checkIns.count, 1)
+        XCTAssertEqual(analytics.events.filter { $0.event == .dailyCheckInSubmitted }.count, 1)
+
+        // 2. Second submission on same local day (.no) fails without overwriting or tracking analytics
+        var noForm = MorningCheckInForm()
+        noForm.occurrence = .no
+        noForm.sleepHelpOutcome = .audioHelped
+        let secondSaved = await model.submitCheckIn(noForm)
+        XCTAssertFalse(secondSaved)
+        XCTAssertEqual(model.checkIns.count, 1)
+        XCTAssertEqual(model.checkIns.first?.occurrence, .yes)
+        XCTAssertEqual(model.feedbackMessage, "You already logged a check-in today. Edit today's check-in instead.")
+        XCTAssertEqual(analytics.events.filter { $0.event == .dailyCheckInSubmitted }.count, 1)
+
+        // 3. Edit today's record succeeds and preserves uniqueness
+        let firstRecord = try XCTUnwrap(model.todayCheckIn)
+        let editSaved = await model.submitCheckIn(noForm, editing: firstRecord)
+        XCTAssertTrue(editSaved)
+        XCTAssertEqual(model.checkIns.count, 1)
+        XCTAssertEqual(model.checkIns.first?.id, firstRecord.id)
+        XCTAssertEqual(model.checkIns.first?.occurrence, .no)
+        XCTAssertEqual(model.checkIns.first?.revision, 2)
+
+        let dbRows = try await db.checkIns(profileID: profile.id)
+        XCTAssertEqual(dbRows.count, 1)
+        XCTAssertEqual(dbRows.first?.occurrence, .no)
+    }
+
+    @MainActor
+    func testCheckInWriteFailureVsQueuedSyncAndDateRollover() async throws {
+        let namespace = "b2-4-fail-\(UUID().uuidString)"
+        let location = LocalStoreLocation(namespace: namespace)
+        defer {
+            if let dbURL = try? location.databaseURL() {
+                try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
+            }
+        }
+        let dbURL = try location.databaseURL()
+        let failingDB = try LocalDatabase(path: dbURL.path, writeFault: FailingLocalWrite())
+        let userID = UUID()
+        let workingDB = try LocalDatabase(path: dbURL.path)
+        let profile = try await workingDB.activateAuthenticatedProfile(
+            userID: userID,
+            provider: .apple,
+            sessionExpiresAt: Date().addingTimeInterval(3600),
+            now: Date()
+        )
+
+        // Direct DB write fault leaves check-ins empty
+        let faultCheckIn = SubmittedCheckIn(
+            id: UUID(),
+            profileID: profile.id,
+            reportedForLocalDate: "2026-12-14",
+            reportedTimezoneID: TimeZone.current.identifier,
+            occurrence: .yes,
+            perceivedIntensity: nil,
+            presentState: .exhausted,
+            spcOutcome: nil,
+            postEpisodeSupport: nil,
+            sleepHelpOutcome: nil,
+            note: nil,
+            createdAt: Date(),
+            updatedAt: Date(),
+            revision: 1,
+            deletedAt: nil
+        )
+        do {
+            try await failingDB.submitCheckIn(faultCheckIn, draftID: nil)
+            XCTFail("Expected FailingLocalWrite to throw")
+        } catch {}
+        let rowsAfterFault = try await workingDB.checkIns(profileID: profile.id)
+        XCTAssertTrue(rowsAfterFault.isEmpty)
+
+        // AppModel.submitCheckIn failure path (unwritable store) preserves answers & emits no analytics
+        let badNamespace = "b2-4-bad-\(UUID().uuidString)"
+        let badLocation = LocalStoreLocation(namespace: badNamespace)
+        let badDBURL = try badLocation.databaseURL()
+        let badDir = badDBURL.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: badDir) }
+        try FileManager.default.createDirectory(at: badDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: badDBURL.path, contents: Data("not-sqlite".utf8))
+        let failingStore = makeTestPhase1Store(namespace: badNamespace)
+        let analytics = SpyUsageAnalyticsRecorder()
+        let failingModel = makeTestAppModel(store: failingStore, analytics: analytics)
+        failingModel.setSessionForTesting(profileID: profile.id, userID: userID)
+
+        var form = MorningCheckInForm()
+        form.occurrence = .yes
+        form.presentState = .exhausted
+        let failed = await failingModel.submitCheckIn(form)
+        XCTAssertFalse(failed)
+        XCTAssertTrue(failingModel.checkIns.isEmpty)
+        XCTAssertEqual(failingModel.feedbackMessage, "The check-in could not be saved. Your answers remain on screen.")
+        XCTAssertFalse(analytics.events.contains { $0.event == .dailyCheckInSubmitted })
+
+        // Retry on working store succeeds locally and queues sync operation
+        let workingModel = makeTestAppModel(
+            store: makeTestPhase1Store(namespace: namespace),
+            analytics: analytics
+        )
+        workingModel.setSessionForTesting(profileID: profile.id, userID: userID)
+        let retried = await workingModel.submitCheckIn(form)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(workingModel.checkIns.count, 1)
+        let ops = try await workingDB.operations(profileID: profile.id)
+        XCTAssertTrue(ops.contains { $0.entityType == .checkIn && $0.state == .pending })
+
+        // Date rollover allows a separate check-in on a different local date
+        let yesterday = SubmittedCheckIn(
+            id: UUID(),
+            profileID: profile.id,
+            reportedForLocalDate: "2020-01-01",
+            reportedTimezoneID: TimeZone.current.identifier,
+            occurrence: .no,
+            perceivedIntensity: nil,
+            presentState: nil,
+            spcOutcome: nil,
+            postEpisodeSupport: nil,
+            sleepHelpOutcome: .audioHelped,
+            note: nil,
+            createdAt: Date().addingTimeInterval(-86400),
+            updatedAt: Date().addingTimeInterval(-86400),
+            revision: 1,
+            deletedAt: nil
+        )
+        try await workingDB.submitCheckIn(yesterday, draftID: nil)
+        let allRows = try await workingDB.checkIns(profileID: profile.id)
+        XCTAssertEqual(allRows.count, 2)
+    }
 }

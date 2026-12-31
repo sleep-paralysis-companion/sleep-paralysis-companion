@@ -114,11 +114,11 @@ func waitForAppModel(
     XCTFail("Timed out waiting for app state.", file: file, line: line)
 }
 
-actor ScriptedOAuthSessionService: OAuthSessionServicing {
-    nonisolated let isConfigured: Bool
-    private var result: Result<AuthenticationSessionMaterial, any Error>
-    private var restoreResult: SessionRestoreResult?
-    private var restoreError: (any Error)?
+final class ScriptedOAuthSessionService: OAuthSessionServicing, @unchecked Sendable {
+    let isConfigured: Bool
+    private let result: Result<AuthenticationSessionMaterial, any Error>
+    private let restoreResult: SessionRestoreResult?
+    private let restoreError: (any Error)?
 
     init(
         isConfigured: Bool = true,
@@ -148,6 +148,27 @@ actor ScriptedOAuthSessionService: OAuthSessionServicing {
             throw error
         }
     }
+
+    func acceptSignIn(_ material: AuthenticationSessionMaterial) async throws {
+        _ = material
+    }
+
+    func withdrawAcceptedSignInIfCurrentMatches(_ material: AuthenticationSessionMaterial) async throws {
+        _ = material
+    }
+
+    /// Faithful SDK owner for the canned result: a successful scripted
+    /// exchange leaves the session in SDK storage, so publication observes
+    /// it; a failed one leaves nothing.
+    var currentSDKOwnerID: UUID? {
+        if case let .success(material) = result {
+            material.userID
+        } else {
+            nil
+        }
+    }
+
+    func recordSignInSucceeded() {}
 
     func signOut() async throws {}
 
@@ -183,22 +204,34 @@ func makeTestPhase1Store(namespace: String = "test-\(UUID().uuidString)") -> Int
 
 @MainActor
 func makeTestAppModel(
+    isolatedPresentation: Bool = false,
     authService: any OAuthSessionServicing = UnavailableOAuthSessionService(),
     store: IntegratedPhase1Store? = nil,
     reminders: SleepReminderService? = nil,
+    wakeAlarms: WakeAlarmService? = nil,
+    subscriptionService: (any SubscriptionServiceProtocol)? = nil,
     catalogAudioService: (any CatalogAudioLibraryServicing)? = nil,
-    analytics: (any UsageAnalyticsRecording)? = nil
+    analytics: (any UsageAnalyticsRecording)? = nil,
+    accountDeletionGateway: (any AccountDeletionGateway)? = nil,
+    structuredExportDirectory: URL = AppModel.defaultStructuredExportDirectory
 ) -> AppModel {
     let resolvedStore = store ?? makeTestPhase1Store(namespace: "test-auth-\(UUID().uuidString)")
     let resolvedReminders = reminders ?? SleepReminderService(scheduler: NoOpReminderScheduler())
+    let resolvedWakeAlarms = wakeAlarms ?? WakeAlarmService()
+    let resolvedSubscription = subscriptionService ?? MockSubscriptionService()
     return AppModel(
         environment: .development,
         accessPolicy: AccessPolicy(),
         store: resolvedStore,
         authentication: authService,
+        subscriptionService: resolvedSubscription,
+        accountDeletionGateway: accountDeletionGateway,
         reminders: resolvedReminders,
+        wakeAlarms: resolvedWakeAlarms,
         catalogAudioService: catalogAudioService,
         logger: NoOpPrivacySafeLogger(),
-        analytics: analytics ?? NoOpUsageAnalyticsRecorder()
+        analytics: analytics ?? NoOpUsageAnalyticsRecorder(),
+        structuredExportDirectory: structuredExportDirectory,
+        isolatedPresentation: isolatedPresentation
     )
 }

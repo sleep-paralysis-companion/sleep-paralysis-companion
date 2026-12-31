@@ -36,6 +36,58 @@ nonisolated struct RemoteSettingsDTO: Codable, Equatable, Sendable {
         case defaultPostEpisodeSupport = "default_post_episode_support"
         case revision
     }
+
+    /// The key's presence is part of an issued request's idempotency identity.
+    /// Decoding an older snapshot retains its omission; new requests encode null.
+    private let includesPreferredGroundingAssetID: Bool
+
+    init(
+        id: UUID,
+        ownerUserID: UUID,
+        preferredGroundingAssetID: String?,
+        preferredModality: String,
+        hapticsEnabled: Bool,
+        defaultSleepSupport: String,
+        defaultPostEpisodeSupport: String,
+        revision: Int64
+    ) {
+        self.id = id
+        self.ownerUserID = ownerUserID
+        self.preferredGroundingAssetID = preferredGroundingAssetID
+        self.preferredModality = preferredModality
+        self.hapticsEnabled = hapticsEnabled
+        self.defaultSleepSupport = defaultSleepSupport
+        self.defaultPostEpisodeSupport = defaultPostEpisodeSupport
+        self.revision = revision
+        self.includesPreferredGroundingAssetID = true
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        ownerUserID = try values.decode(UUID.self, forKey: .ownerUserID)
+        includesPreferredGroundingAssetID = values.contains(.preferredGroundingAssetID)
+        preferredGroundingAssetID = try values.decodeIfPresent(String.self, forKey: .preferredGroundingAssetID)
+        preferredModality = try values.decode(String.self, forKey: .preferredModality)
+        hapticsEnabled = try values.decode(Bool.self, forKey: .hapticsEnabled)
+        defaultSleepSupport = try values.decode(String.self, forKey: .defaultSleepSupport)
+        defaultPostEpisodeSupport = try values.decode(String.self, forKey: .defaultPostEpisodeSupport)
+        revision = try values.decode(Int64.self, forKey: .revision)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(ownerUserID, forKey: .ownerUserID)
+        if includesPreferredGroundingAssetID {
+            try values.encode(preferredGroundingAssetID, forKey: .preferredGroundingAssetID)
+        }
+        try values.encode(preferredModality, forKey: .preferredModality)
+        try values.encode(hapticsEnabled, forKey: .hapticsEnabled)
+        try values.encode(defaultSleepSupport, forKey: .defaultSleepSupport)
+        try values.encode(defaultPostEpisodeSupport, forKey: .defaultPostEpisodeSupport)
+        try values.encode(revision, forKey: .revision)
+    }
 }
 
 nonisolated struct RemoteAlarmPreferenceDTO: Codable, Equatable, Sendable {
@@ -373,6 +425,6 @@ nonisolated enum RemoteMutationError: Error, Equatable, Sendable {
     case authentication
     case authorization
     case validation
-    case conflict(remoteRevision: Int64)
+    case conflict(remoteRevision: Int64?)
     case staleResponse
 }

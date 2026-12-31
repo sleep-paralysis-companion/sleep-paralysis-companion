@@ -64,7 +64,7 @@ settings:
     GCC_WARN_UNUSED_FUNCTION: YES
     GCC_WARN_UNUSED_VARIABLE: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
-    MARKETING_VERSION: 1.0.1
+    MARKETING_VERSION: 1.0.2
     ONLY_ACTIVE_ARCH: YES
     SDKROOT: iphoneos
     STRING_CATALOG_GENERATE_SYMBOLS: YES
@@ -161,6 +161,8 @@ targets:
     platform: iOS
     sources:
       - path: Tests/Unit
+      - path: Configuration/Products.storekit
+        buildPhase: resources
     dependencies:
       - target: SleepParalysisCompanion
       - package: GRDB
@@ -168,6 +170,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -Wno-error=deprecated-declarations"
         PRODUCT_BUNDLE_IDENTIFIER: "$(SPC_BUNDLE_IDENTIFIER).unittests"
         SWIFT_APPROACHABLE_CONCURRENCY: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SleepParalysisCompanion.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/SleepParalysisCompanion"
@@ -178,11 +181,14 @@ targets:
     platform: iOS
     sources:
       - path: Tests/UI
+      - path: Configuration/Products.storekit
+        buildPhase: resources
     dependencies:
       - target: SleepParalysisCompanion
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -Wno-error=deprecated-declarations"
         PRODUCT_BUNDLE_IDENTIFIER: "$(SPC_BUNDLE_IDENTIFIER).uitests"
         TEST_TARGET_NAME: SleepParalysisCompanion
 
@@ -195,6 +201,7 @@ schemes:
         SPCUITests: [test]
     run:
       config: Development
+      storeKitConfiguration: Configuration/Products.storekit
       commandLineArguments:
         "-SPCEnvironment development": true
     test:

@@ -58,8 +58,10 @@ actor SupabaseAccountDeletionGateway: AccountDeletionGateway {
                 from: data
             )
             if [408, 429, 500, 502, 503, 504].contains(code) {
+                // Ambiguous replies may preserve only the original operation's authority.
+                let issued = payload?.requestID == requestID ? payload?.retryToken : nil
                 throw AccountDeletionGatewayError.recoverable(
-                    retryToken: payload?.retryToken ?? retryToken
+                    retryToken: issued ?? retryToken
                 )
             }
             throw AccountDeletionGatewayError.rejected

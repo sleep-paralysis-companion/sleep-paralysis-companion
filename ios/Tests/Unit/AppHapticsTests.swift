@@ -74,7 +74,7 @@ final class AppHapticsTests: XCTestCase {
         model.setLaunchDestinationForTesting(.home)
         model.setSessionForTesting(profileID: profile.id, userID: Phase1BFixture.userID)
 
-        let success = model.savePartnerCallSettings(
+        let success = await model.savePartnerCallSettings(
             sleep: .quickSleep,
             postEpisode: .calmingAudio,
             partnerName: "Alex",
@@ -83,19 +83,19 @@ final class AppHapticsTests: XCTestCase {
         )
         XCTAssertTrue(success)
         XCTAssertEqual(model.settings?.hapticsEnabled, false)
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(model.settings?.hapticsEnabled, false)
         XCTAssertEqual(model.partnerContact?.name, "Alex")
+        let persisted = try await database.settings(profileID: profile.id)
+        XCTAssertEqual(persisted?.hapticsEnabled, false)
     }
 
-    func testSavePartnerCallSettingsFailsOnInvalidPhoneNumber() {
+    func testSavePartnerCallSettingsFailsOnInvalidPhoneNumber() async {
         let model = makeTestAppModel()
         model.setLaunchDestinationForTesting(.home)
         let profileID = UUID()
         let userID = UUID()
         model.setSessionForTesting(profileID: profileID, userID: userID)
 
-        let success = model.savePartnerCallSettings(
+        let success = await model.savePartnerCallSettings(
             sleep: .quickSleep,
             postEpisode: .calmingAudio,
             partnerName: "Alex",

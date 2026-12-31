@@ -69,6 +69,18 @@ struct MoonMark: View {
     }
 }
 
+enum NightPrimaryAction {
+    static let cornerRadius: CGFloat = 24
+
+    static var gradient: LinearGradient {
+        LinearGradient(
+            colors: [Color(red: 0.40, green: 0.28, blue: 0.83), Color(red: 0.20, green: 0.49, blue: 0.84)],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+}
+
 struct NightCard<Content: View>: View {
     @ViewBuilder let content: Content
 

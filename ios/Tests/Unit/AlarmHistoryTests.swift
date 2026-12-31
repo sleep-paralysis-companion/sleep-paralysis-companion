@@ -59,12 +59,26 @@ final class AlarmHistoryTests: XCTestCase {
     }
 
     @MainActor
-    func testDeleteScheduleUIRemovesScheduleAndClearsTonightID() {
-        let model = makeTestAppModel()
-        model.setLaunchDestinationForTesting(.home)
-        let profileID = UUID()
+    func testDeleteScheduleUIRemovesScheduleAndClearsTonightID() async throws {
+        let namespace = "hist-del-\(UUID().uuidString)"
+        let location = LocalStoreLocation(namespace: namespace)
+        defer {
+            if let dbURL = try? location.databaseURL() {
+                try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
+            }
+        }
+        let store = makeTestPhase1Store(namespace: namespace)
+        let db = try LocalDatabase(path: location.databaseURL().path)
         let userID = UUID()
-        model.setSessionForTesting(profileID: profileID, userID: userID)
+        let profile = try await db.activateAuthenticatedProfile(
+            userID: userID,
+            provider: .apple,
+            sessionExpiresAt: Date().addingTimeInterval(3600),
+            now: Date()
+        )
+        let model = makeTestAppModel(store: store)
+        model.setLaunchDestinationForTesting(.home)
+        model.setSessionForTesting(profileID: profile.id, userID: userID)
 
         let schedule = ScheduleUIModel(
             name: "To Be Deleted",
@@ -86,6 +100,9 @@ final class AlarmHistoryTests: XCTestCase {
 
         // Delete schedule as invoked by the history view card delete action
         model.deleteScheduleUI(schedule)
+        for _ in 0 ..< 100 where model.alarmSchedules.contains(where: { $0.id == schedule.id }) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
 
         XCTAssertFalse(model.alarmSchedules.contains(where: { $0.id == schedule.id }))
         XCTAssertNil(model.tonightScheduleID, "Deleting tonight's schedule must clear tonightScheduleID")

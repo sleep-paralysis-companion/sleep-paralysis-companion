@@ -19,6 +19,16 @@ nonisolated enum AuthenticationPresentationState: Equatable, Sendable {
     case sessionExpired
 }
 
+/// Non-secret entry hint derived strictly from the saved local profile and
+/// its persisted account binding (AUTH-2). Never stores emails, identifiers,
+/// profile contents, or rejected sign-in candidates.
+nonisolated struct SavedAccountEntryHint: Equatable, Sendable {
+    let hasSavedProfile: Bool
+    let provider: AuthenticationProvider?
+
+    static let empty = Self(hasSavedProfile: false, provider: nil)
+}
+
 /// The type of alert represented by an alarm schedule.
 ///
 /// A sleep schedule has a bedtime and a wake time. A wake-only recurring
@@ -306,7 +316,7 @@ nonisolated struct AlarmSchedule: Codable, Equatable, Identifiable, Sendable {
             weekdaysMask: schedule.weekdaysMask,
             bedtimeReminderLeadMinutes: schedule.reminderLeadMinutes,
             wakeReminderLeadMinutes: schedule.wakeReminderLeadMinutes,
-            finalWakeAlarmEnabled: true,
+            finalWakeAlarmEnabled: schedule.finalWakeAlarmEnabled,
             wakeAudio: .defaultBundled,
             isEnabled: schedule.isEnabled,
             createdAt: createdAt,
@@ -581,8 +591,9 @@ nonisolated struct SleepSchedule: Codable, Equatable, Sendable {
     var weekdaysMask: Int
     var reminderLeadMinutes: Int
     var isEnabled: Bool
-    /// `nil` means the person has turned the wake-up audio alarm off.
+    /// `nil` disables gentle audio independently of the final wake alarm.
     var wakeReminderLeadMinutes: Int?
+    var finalWakeAlarmEnabled: Bool
 
     init(
         sleepHour: Int,
@@ -592,7 +603,8 @@ nonisolated struct SleepSchedule: Codable, Equatable, Sendable {
         weekdaysMask: Int,
         reminderLeadMinutes: Int,
         isEnabled: Bool,
-        wakeReminderLeadMinutes: Int? = nil
+        wakeReminderLeadMinutes: Int? = nil,
+        finalWakeAlarmEnabled: Bool = true
     ) {
         self.sleepHour = sleepHour
         self.sleepMinute = sleepMinute
@@ -602,6 +614,7 @@ nonisolated struct SleepSchedule: Codable, Equatable, Sendable {
         self.reminderLeadMinutes = reminderLeadMinutes
         self.isEnabled = isEnabled
         self.wakeReminderLeadMinutes = wakeReminderLeadMinutes
+        self.finalWakeAlarmEnabled = finalWakeAlarmEnabled
     }
 
     static let defaultValue = SleepSchedule(
@@ -626,7 +639,7 @@ nonisolated struct SleepSchedule: Codable, Equatable, Sendable {
     }
 
     var wakeAlarmIsRequested: Bool {
-        wakeReminderLeadMinutes != nil
+        finalWakeAlarmEnabled || wakeReminderLeadMinutes != nil
     }
 
     var alarmSchedule: AlarmSchedule {
@@ -642,6 +655,7 @@ nonisolated struct SleepSchedule: Codable, Equatable, Sendable {
         reminderLeadMinutes = schedule.bedtimeReminderLeadMinutes ?? 0
         isEnabled = schedule.isEnabled
         wakeReminderLeadMinutes = schedule.wakeReminderLeadMinutes
+        finalWakeAlarmEnabled = schedule.finalWakeAlarmEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -653,6 +667,7 @@ nonisolated struct SleepSchedule: Codable, Equatable, Sendable {
         case reminderLeadMinutes
         case isEnabled
         case wakeReminderLeadMinutes
+        case finalWakeAlarmEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -665,6 +680,7 @@ nonisolated struct SleepSchedule: Codable, Equatable, Sendable {
         reminderLeadMinutes = try container.decode(Int.self, forKey: .reminderLeadMinutes)
         isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
         wakeReminderLeadMinutes = try container.decodeIfPresent(Int.self, forKey: .wakeReminderLeadMinutes)
+        finalWakeAlarmEnabled = try container.decodeIfPresent(Bool.self, forKey: .finalWakeAlarmEnabled) ?? true
     }
 }
 

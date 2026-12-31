@@ -351,7 +351,9 @@ final class CatalogAudioLibraryModel {
         }
 
         do {
+            let scope = AlarmSoundSelectionStore.activeScope
             let url = try await service.preflightAlarm(asset)
+            guard scope == AlarmSoundSelectionStore.activeScope else { return }
             selectedAlarmAssetID = asset.id
             AlarmSoundSelectionStore.selectAlarm(
                 assetID: asset.id,

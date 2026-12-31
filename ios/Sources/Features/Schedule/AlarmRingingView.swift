@@ -11,6 +11,7 @@ struct AlarmRingingView: View {
     var body: some View {
         ZStack {
             NightBackground()
+                .accessibilityHidden(true)
 
             VStack(spacing: 0) {
                 Spacer()
@@ -35,6 +36,7 @@ struct AlarmRingingView: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("alarm.ringing.screen")
     }
 
@@ -128,11 +130,13 @@ struct AlarmRingingView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
 
-                Text("Check-in")
-                    .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.85))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                if canStartMorningCheckIn {
+                    Text("Check-in")
+                        .font(AppFont.inter(size: 13, relativeTo: .footnote, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.85))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
             }
             .frame(maxWidth: .infinity, minHeight: 64)
             .background(
@@ -157,9 +161,17 @@ struct AlarmRingingView: View {
         .disabled(isActionTriggered)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Stop alarm")
-        .accessibilityHint("Dismisses the alarm and immediately begins morning check-in.")
+        .accessibilityHint(
+            canStartMorningCheckIn
+                ? "Dismisses the alarm and immediately begins morning check-in."
+                : "Dismisses the alarm."
+        )
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("alarm.stop")
+    }
+
+    private var canStartMorningCheckIn: Bool {
+        model.checkAccess(for: .checkInHistory)
     }
 
     private var currentTimeString: String {

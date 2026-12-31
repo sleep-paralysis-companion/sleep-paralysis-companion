@@ -18,13 +18,17 @@ struct CheckInDetailView: View {
     @State private var editing = false
 
     var body: some View {
-        Group {
+        ZStack {
+            HomeBackground()
+
             if let value = model.selectedCheckIn {
                 List {
                     Section("Date") {
                         LabeledContent("Reported for", value: value.reportedForLocalDate)
                         LabeledContent("Episode", value: value.occurrence == .yes ? "Yes" : "No")
                     }
+                    .listRowBackground(HomeScreenPalette.cardSecondary)
+
                     if value.occurrence == .yes {
                         Section("Descriptive details") {
                             if let presentState = value.presentState {
@@ -37,21 +41,31 @@ struct CheckInDetailView: View {
                                 LabeledContent("Used after episode", value: support.displayName)
                             }
                         }
+                        .listRowBackground(HomeScreenPalette.cardSecondary)
                     } else if let sleepHelp = value.sleepHelpOutcome {
                         Section("SPC and sleep") {
                             LabeledContent("Outcome", value: sleepHelp.displayName)
                         }
+                        .listRowBackground(HomeScreenPalette.cardSecondary)
                     }
+
                     if let note = value.note {
-                        Section("Private note") { Text(note) }
+                        Section("Private note") {
+                            Text(note)
+                        }
+                        .listRowBackground(HomeScreenPalette.cardSecondary)
                     }
+
                     Section {
                         Button("Edit entry", systemImage: "pencil") { editing = true }
+                            .foregroundStyle(HomeScreenPalette.iconTint)
                         Button("Delete entry", systemImage: "trash", role: .destructive) {
                             showingDelete = true
                         }
                     }
+                    .listRowBackground(HomeScreenPalette.cardSecondary)
                 }
+                .scrollContentBackground(.hidden)
                 .sheet(isPresented: $editing) {
                     NavigationStack {
                         CheckInEditorView(model: model, editing: value)
@@ -70,6 +84,8 @@ struct CheckInDetailView: View {
                 ContentUnavailableView("Entry unavailable", systemImage: "clock.badge.questionmark")
             }
         }
+        .foregroundStyle(.white)
+        .preferredColorScheme(.dark)
         .navigationTitle("History detail")
         .navigationBarTitleDisplayMode(.inline)
     }

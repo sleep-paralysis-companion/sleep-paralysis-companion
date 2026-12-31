@@ -52,19 +52,44 @@ nonisolated enum ExportError: Error, Equatable, Sendable {
     case cleanupFailed
 }
 
+nonisolated struct StructuredExportFileOperations: Sendable {
+    var contentsOfDirectory: @Sendable (URL) throws -> [URL]
+    var removeItem: @Sendable (URL) throws -> Void
+    var fileExists: @Sendable (URL) -> Bool
+
+    static let live = Self(
+        contentsOfDirectory: { directory in
+            try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: nil,
+                options: []
+            )
+        },
+        removeItem: { url in
+            try FileManager.default.removeItem(at: url)
+        },
+        fileExists: { url in
+            FileManager.default.fileExists(atPath: url.path)
+        }
+    )
+}
+
 nonisolated struct LocalExportService: Sendable {
     private let clock: any Phase1BClock
     private let identifier: any IdentifierGenerating
     private let protection: any ProtectedFileApplying
+    private let fileOperations: StructuredExportFileOperations
 
     init(
         clock: any Phase1BClock,
         identifier: any IdentifierGenerating,
-        protection: any ProtectedFileApplying
+        protection: any ProtectedFileApplying,
+        fileOperations: StructuredExportFileOperations = .live
     ) {
         self.clock = clock
         self.identifier = identifier
         self.protection = protection
+        self.fileOperations = fileOperations
     }
 
     func create(
@@ -137,12 +162,77 @@ nonisolated struct LocalExportService: Sendable {
 
     func remove(_ artifactURL: URL) throws {
         do {
-            if FileManager.default.fileExists(atPath: artifactURL.path) {
-                try FileManager.default.removeItem(at: artifactURL)
+            if fileOperations.fileExists(artifactURL) {
+                try fileOperations.removeItem(artifactURL)
             }
+        } catch where Self.isNoSuchFile(error) {
+            return
         } catch {
             throw ExportError.cleanupFailed
         }
+    }
+
+    /// Removes all temporary structured export files and the app-owned export
+    /// directory itself. Treats verified absence as idempotent success,
+    /// refuses paths outside `temporaryDirectory`, and propagates unreadable,
+    /// locked, or removal errors instead of suppressing them.
+    func removeAll(in directory: URL) throws {
+        guard Self.isInsideTemporaryDirectory(directory) else {
+            throw ExportError.cleanupFailed
+        }
+        do {
+            let entries = try fileOperations.contentsOfDirectory(directory)
+            for entry in entries {
+                do {
+                    try fileOperations.removeItem(entry)
+                } catch where Self.isNoSuchFile(error) {
+                    continue
+                }
+            }
+            do {
+                try fileOperations.removeItem(directory)
+            } catch where Self.isNoSuchFile(error) {
+                return
+            }
+        } catch where Self.isNoSuchFile(error) {
+            return
+        } catch {
+            throw ExportError.cleanupFailed
+        }
+        if fileOperations.fileExists(directory) {
+            throw ExportError.cleanupFailed
+        }
+    }
+
+    static func isInsideTemporaryDirectory(_ directory: URL) -> Bool {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let candidate = directory
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let prefix = tempRoot.hasSuffix("/") ? tempRoot : tempRoot + "/"
+        return candidate.hasPrefix(prefix) && candidate != tempRoot
+    }
+
+    private static func isNoSuchFile(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        while let nsError = current {
+            if nsError.domain == NSCocoaErrorDomain,
+               nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError
+            {
+                return true
+            }
+            if nsError.domain == NSPOSIXErrorDomain,
+               nsError.code == Int(POSIXErrorCode.ENOENT.rawValue)
+            {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     private func encodedFiles(
@@ -153,7 +243,7 @@ nonisolated struct LocalExportService: Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
 
-        let settingsData = try encoder.encode(snapshot.settings)
+        let settingsData = try encoder.encode(SettingsExport(snapshot.settings))
         let alarmData = try encoder.encode(snapshot.alarm)
         let visibleCheckIns = snapshot.checkIns.filter { $0.deletedAt == nil }
         let checkInsData = try encoder.encode(visibleCheckIns.map(CheckInExport.init))
@@ -238,6 +328,32 @@ private nonisolated struct CheckInExport: Codable {
         updatedAt = value.updatedAt
         revision = value.revision
         deletedAt = value.deletedAt
+    }
+}
+
+private nonisolated struct SettingsExport: Encodable {
+    let profileID: UUID
+    let preferredGroundingAssetID: String?
+    let preferredModality: GroundingModality
+    let hapticsEnabled: Bool
+    let lastSelectedHistoryPeriod: HistoryPeriod
+    let diagnosticsEnabled: Bool
+    let defaultSleepSupport: DefaultEpisodeSupport
+    let defaultPostEpisodeSupport: DefaultEpisodeSupport
+    let updatedAt: Date
+    let revision: Int64
+
+    init(_ value: AppSettings) {
+        profileID = value.profileID
+        preferredGroundingAssetID = value.preferredGroundingAssetID
+        preferredModality = value.preferredModality
+        hapticsEnabled = value.hapticsEnabled
+        lastSelectedHistoryPeriod = value.lastSelectedHistoryPeriod
+        diagnosticsEnabled = value.diagnosticsEnabled
+        defaultSleepSupport = value.defaultSleepSupport
+        defaultPostEpisodeSupport = value.defaultPostEpisodeSupport
+        updatedAt = value.updatedAt
+        revision = value.revision
     }
 }
 

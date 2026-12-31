@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import UserNotifications
 
 nonisolated enum SystemAudioAssetRole: Sendable {
@@ -25,30 +26,65 @@ nonisolated enum AlarmSoundSelectionStore {
     private static let selectedNotificationAssetIDKey = "app.sleepcompanion.notification.selectedAssetID"
     private static let selectedNotificationFileNameKey = "app.sleepcompanion.notification.selectedFileName"
 
+    private static let scope = Mutex<String?>(nil)
+
+    static var activeScope: String? {
+        scope.withLock { $0 }
+    }
+
+    static func activate(profileID: UUID, legacy: Bool) {
+        let suffix = "." + profileID.uuidString
+        scope.withLock { current in
+            let defaults = UserDefaults.standard
+            if legacy {
+                for key in [
+                    selectedAlarmAssetIDKey, selectedAlarmFileNameKey,
+                    selectedNotificationAssetIDKey, selectedNotificationFileNameKey,
+                ] {
+                    if let value = defaults.string(forKey: key) {
+                        if defaults.string(forKey: key + suffix) == nil {
+                            defaults.set(value, forKey: key + suffix)
+                        }
+                        defaults.removeObject(forKey: key)
+                    }
+                }
+            }
+            current = suffix
+        }
+    }
+
+    static func deactivate() {
+        scope.withLock { $0 = nil }
+    }
+
+    private static func scoped(_ key: String) -> String {
+        key + (activeScope ?? "")
+    }
+
     static func selectedAlarmAssetID() -> String? {
-        UserDefaults.standard.string(forKey: selectedAlarmAssetIDKey)
+        UserDefaults.standard.string(forKey: scoped(selectedAlarmAssetIDKey))
     }
 
     static func selectedAlarmSoundFileName() -> String? {
-        UserDefaults.standard.string(forKey: selectedAlarmFileNameKey)
+        UserDefaults.standard.string(forKey: scoped(selectedAlarmFileNameKey))
     }
 
     static func selectAlarm(assetID: String, fileName: String) {
-        UserDefaults.standard.set(assetID, forKey: selectedAlarmAssetIDKey)
-        UserDefaults.standard.set(fileName, forKey: selectedAlarmFileNameKey)
+        UserDefaults.standard.set(assetID, forKey: scoped(selectedAlarmAssetIDKey))
+        UserDefaults.standard.set(fileName, forKey: scoped(selectedAlarmFileNameKey))
     }
 
     static func selectedNotificationAssetID() -> String? {
-        UserDefaults.standard.string(forKey: selectedNotificationAssetIDKey)
+        UserDefaults.standard.string(forKey: scoped(selectedNotificationAssetIDKey))
     }
 
     static func selectNotification(assetID: String, fileName: String) {
-        UserDefaults.standard.set(assetID, forKey: selectedNotificationAssetIDKey)
-        UserDefaults.standard.set(fileName, forKey: selectedNotificationFileNameKey)
+        UserDefaults.standard.set(assetID, forKey: scoped(selectedNotificationAssetIDKey))
+        UserDefaults.standard.set(fileName, forKey: scoped(selectedNotificationFileNameKey))
     }
 
     static func selectedNotificationSoundFileName() -> String? {
-        UserDefaults.standard.string(forKey: selectedNotificationFileNameKey)
+        UserDefaults.standard.string(forKey: scoped(selectedNotificationFileNameKey))
     }
 }
 
