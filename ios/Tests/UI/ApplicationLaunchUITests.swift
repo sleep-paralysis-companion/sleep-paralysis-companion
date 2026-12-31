@@ -52,7 +52,7 @@ final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
         let app = authenticatedApplication(namespace: namespace, userID: userA, premiumActive: true)
         app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "sequence"
         app.launchEnvironment["SPC_UI_TEST_AUTH_INITIAL_PROVIDER"] = "google"
-        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "user_b,cancel,offline,user_a"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "sdk_conflict,cancel,offline,user_a"
         app.launchEnvironment["SPC_UI_TEST_AUTH_EXCHANGE_LOG"] = logURL.path
         app.launch()
         defer { app.terminate() }
@@ -91,7 +91,7 @@ final class ApplicationLaunchUITests: XCTestCase, SPCUITestHelper {
         // Returning entry ("Welcome back"): no private Home while signed
         // out, and the synthetic account never appears on this screen.
         XCTAssertTrue(app.staticTexts["Welcome back"].waitForExistence(timeout: 8), app.debugDescription)
-        XCTAssertTrue(app.staticTexts["Use the account you used on this iPhone."].exists)
+        XCTAssertTrue(app.staticTexts["Sign in to reopen your data or use another account."].exists)
         XCTAssertFalse(app.buttons["home.manualEpisode"].exists)
         XCTAssertFalse(app.otherElements["app.tab.shell"].exists)
         XCTAssertFalse(

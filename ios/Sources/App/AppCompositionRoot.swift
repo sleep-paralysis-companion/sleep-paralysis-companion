@@ -494,9 +494,10 @@ enum AppCompositionRoot {
                     refreshToken: "ui-test-only",
                     expiresAt: Date.distantFuture
                 )
-            case "user_b":
-                latestSDKOwner = userB
-                ownerBox.withLock { $0 = userB }
+            case "user_b", "sdk_conflict":
+                latestSDKOwner = outcome == "sdk_conflict" ? initialUserID : userB
+                let sdkOwner = latestSDKOwner
+                ownerBox.withLock { $0 = sdkOwner }
                 return AuthenticationSessionMaterial(
                     userID: userB,
                     provider: provider,

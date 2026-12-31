@@ -22,7 +22,7 @@ struct AppRootView: View {
 
     var body: some View {
         if let model {
-            SessionContent(model: model)
+            SessionContent(model: model).id(ObjectIdentifier(model))
         } else if let installation {
             Group {
                 if scenePhase == .active, verified, let current = installation.current {
@@ -128,7 +128,9 @@ private struct SessionContent: View {
                 .id(model.paywallSessionID)
         }
         .task {
-            model.activate(restoredState: restoredNavigation)
+            if model.launchDestination == .loading {
+                model.activate(restoredState: restoredNavigation)
+            }
             attemptManualEpisodeHandoff()
         }
         .onChange(of: model.restorationValue) { _, value in

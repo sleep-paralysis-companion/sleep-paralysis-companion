@@ -113,7 +113,7 @@ struct FigmaAuthenticationView: View {
 
     private var headingSubtitle: String {
         isReturning
-            ? "Use the account you used on this iPhone."
+            ? "Sign in to reopen your data or use another account."
             : "Continue with Apple or Google to sign in or create an account."
     }
 

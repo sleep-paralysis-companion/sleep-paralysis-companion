@@ -43,14 +43,14 @@ struct DataPrivacyView: View {
                 .listRowBackground(HomeScreenPalette.cardSecondary)
 
                 Section {
-                    Button("Delete all local app data", systemImage: "trash", role: .destructive) {
+                    Button("Delete local data for this account", systemImage: "trash", role: .destructive) {
                         confirmLocalDeletion = true
                     }
                 } header: {
                     Text("Delete app data")
                 } footer: {
                     Text(
-                        "This removes this device’s Sleep Paralysis Companion data and local personal audio. " +
+                        "This removes only this account’s data and personal audio from this device. " +
                             "It is distinct from deleting the Supabase account. " +
                             HelpLegalCopy.subscriptionOwnershipNotice
                     )
@@ -65,13 +65,13 @@ struct DataPrivacyView: View {
         .preferredColorScheme(.dark)
         .navigationTitle("Data and privacy")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("Delete all local Sleep Paralysis Companion data?", isPresented: $confirmLocalDeletion) {
+        .confirmationDialog("Delete this account’s local data?", isPresented: $confirmLocalDeletion) {
             Button("Delete local data", role: .destructive) { model.deleteAllLocalData() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(
-                "This removes protected local records, schedules, reminders, exports, " +
-                    "and all personal audio from this device."
+                "This removes this account’s local records, schedules, reminders, exports, " +
+                    "and personal audio from this device."
             )
         }
         .sheet(

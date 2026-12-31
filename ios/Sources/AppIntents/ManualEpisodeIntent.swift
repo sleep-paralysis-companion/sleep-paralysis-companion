@@ -75,6 +75,10 @@ nonisolated struct ManualEpisodeActivationStore: Sendable {
         return activation
     }
 
+    func discardPending() throws {
+        try persist([], in: appGroupDefaults())
+    }
+
     func firstPending() throws -> Activation? {
         try pending(in: appGroupDefaults()).first
     }

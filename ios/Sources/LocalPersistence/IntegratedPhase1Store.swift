@@ -1,18 +1,5 @@
 import Foundation
 
-nonisolated struct Phase1ResumeSnapshot: Sendable {
-    let profile: LocalProfile
-    let questionnaireDraft: QuestionnaireDraft?
-    let persona: PersonaAnswerAggregate?
-    let clips: [PersonalAudioClipMetadata]
-    let audioDefault: LocalRecoveryAudioDefault?
-    let schedule: SleepSchedule
-    let schedules: [AlarmSchedule]
-    let checkIns: [SubmittedCheckIn]
-    let settings: AppSettings
-    let partnerContact: PartnerContact?
-}
-
 enum AlarmScheduleSavePhase: Sendable {
     case beforeSQLiteWrite
     case afterSQLiteCommitBeforeQueue
@@ -33,7 +20,7 @@ enum AlarmScheduleSaveError: Error {
 }
 
 actor IntegratedPhase1Store {
-    private let location: LocalStoreLocation
+    nonisolated let location: LocalStoreLocation
     private let protection: any ProtectedFileApplying
     private let preferences: AccountBoundPreferencesStore
     private let remote: (any RemoteMutationGateway)?
@@ -89,6 +76,17 @@ actor IntegratedPhase1Store {
         self.preferences = preferences
         self.remote = remote
         self.alarmSaveHook = alarmSaveHook
+    }
+
+    nonisolated func sibling(at destination: LocalStoreLocation) -> IntegratedPhase1Store {
+        IntegratedPhase1Store(location: destination, protection: protection, preferences: preferences, remote: remote)
+    }
+
+    func linkedOwner() async throws -> UUID? {
+        guard let profile = try await databaseInstance().activeProfile() else { return nil }
+        guard let owner = profile.accountUserID, profile.ownership == .accountLinked,
+              profile.accountLinkState == .linked else { throw AuthenticationError.wrongAccount }
+        return owner
     }
 
     /// AUTH-2 read-only entry hint from the saved local profile binding.
@@ -257,7 +255,7 @@ actor IntegratedPhase1Store {
         let cache = CatalogAudioCacheCoordinator(
             remote: remote,
             index: LocalDatabaseCatalogAudioCacheIndex(database: database),
-            files: CatalogAudioFileStore(),
+            files: CatalogAudioFileStore(accountFolder: location.accountFolder),
             transfer: configuration.makeTransfer(),
             capacity: SystemCatalogAudioStorageCapacityChecker()
         )

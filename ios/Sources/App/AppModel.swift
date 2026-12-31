@@ -41,6 +41,9 @@ final class AppModel {
     nonisolated let usesInstallation: Bool
 
     var permitsPresentation: Bool {
+        if let accountRoot {
+            return accountRoot.current === self && !isClosingAccount
+        }
         guard usesInstallation else { return true }
         guard let installationGeneration else { return false }
         return installation?.permits(self, installationGeneration) == true
@@ -362,7 +365,9 @@ final class AppModel {
     let accessPolicy: AccessPolicy
     let providedAudio = ProvidedRecoveryAudio.approvedCatalog
 
-    let store: IntegratedPhase1Store
+    @ObservationIgnored weak var accountRoot: AccountSessionRoot?
+    @ObservationIgnored private var isClosingAccount = false
+    private(set) var store: IntegratedPhase1Store
     let authentication: any OAuthSessionServicing
     let subscriptionService: any SubscriptionServiceProtocol
     private let accountDeletionGateway: (any AccountDeletionGateway)?
@@ -598,7 +603,7 @@ final class AppModel {
     }
 
     func activate(restoredState: String = "") {
-        guard !usesInstallation else { return }
+        guard !usesInstallation, permitsPresentation else { return }
         // Never overlap startup restoration with an in-flight local deletion
         // cleanup operation (AUTH-2.2).
         if activeDeletionCleanupTask != nil {
@@ -686,9 +691,29 @@ final class AppModel {
         }
     #endif
 
+    private func prepareAccountStore() -> Bool {
+        do {
+            if let accountRoot {
+                guard accountRoot.current === self else { return false }
+                store = try accountRoot.selectedStore()
+            }
+        } catch {
+            startupRecoveryKind = .localDataUnavailable
+            feedbackMessage = "Your protected local data could not be opened. Nothing was replaced."
+            launchDestination = .recoverableError
+            return false
+        }
+        return true
+    }
+
     private func performActivation(restoredState: String) async {
         startupRecoveryKind = nil
         deletionCleanupFailure = nil
+        guard prepareAccountStore() else { return }
+        await activateSelectedStore(restoredState: restoredState)
+    }
+
+    private func activateSelectedStore(restoredState: String) async {
         // An interrupted local deletion must finish before inspecting any profile.
         // Fail closed with the protected cleanup record (AUTH-2.2).
         if await blockActivationIfLocalDeletionPending() {
@@ -994,6 +1019,10 @@ final class AppModel {
     /// cooperatively cancelling prior work, then runs the attempt on a
     /// stored task that callers and tests can await to completion.
     func signIn(provider: AuthenticationProvider) {
+        if let accountRoot {
+            guard accountRoot.current === self, !isClosingAccount, userID == nil,
+                  launchDestination == .authentication else { return }
+        }
         if usesInstallation {
             installation?.choose(provider, from: self)
             return
@@ -1035,6 +1064,56 @@ final class AppModel {
         activeSignInTask = nil
     }
 
+    /// After expiry or an interrupted logout, no in-memory profile may remain.
+    /// Withdraw the last local owner's system effects before accepting another.
+    private func prepareForAccountChange(to destination: IntegratedPhase1Store) async throws {
+        guard store.location.accountFolder != destination.location.accountFolder,
+              let oldProfile = try await store.automaticRestoreProfileID() else { return }
+        try Task.checkCancellation()
+        let schedules = try await store.alarmSchedules(profileID: oldProfile)
+        try Task.checkCancellation()
+        try await removeScheduleEffects(schedules)
+        try Task.checkCancellation()
+        await sleepSessionLiveActivities.end()
+        cancelPendingSnoozeBackupNotification()
+        await cleanupAllStructuredExports()
+    }
+
+    private func validatedStore(for candidate: AuthenticationSessionMaterial) async throws -> IntegratedPhase1Store {
+        let destination: IntegratedPhase1Store
+        if let accountRoot {
+            guard authentication.currentSDKOwnerID == candidate.userID else {
+                throw AuthenticationError.wrongAccount
+            }
+            destination = try await accountRoot.destination(for: candidate.userID)
+        } else {
+            destination = store
+        }
+        try await destination.validateAuthenticatedCandidate(session: candidate)
+        try await prepareForAccountChange(to: destination)
+        return destination
+    }
+
+    private func prepareCatalog(for destination: IntegratedPhase1Store) async -> (any CatalogAudioLibraryServicing)? {
+        guard accountRoot != nil, let catalogAudioConfiguration else { return nil }
+        do {
+            return try await destination.makeCatalogAudioService(configuration: catalogAudioConfiguration)
+        } catch {
+            return UnavailableCatalogAudioService()
+        }
+    }
+
+    private func commitSelection(_ destination: IntegratedPhase1Store, attemptID: UUID) throws {
+        guard let accountRoot else { return }
+        guard accountRoot.current === self, isCurrentSignInAttempt(attemptID),
+              !Task.isCancelled else { throw CancellationError() }
+        try accountRoot.select(destination)
+        if store.location.accountFolder != destination.location.accountFolder {
+            try? ManualEpisodeActivationStore.live().discardPending()
+        }
+        store = destination
+    }
+
     private func performSignIn(provider: AuthenticationProvider, attemptID: UUID) async {
         defer {
             // Only the owning attempt clears its own registration; a
@@ -1065,20 +1144,25 @@ final class AppModel {
             let candidate = try await authentication.signIn(provider: provider, attemptID: attemptID)
             guard isCurrentSignInAttempt(attemptID) else { return }
             try Task.checkCancellation()
-            try await store.validateAuthenticatedCandidate(session: candidate)
+            let destination = try await validatedStore(for: candidate)
             guard isCurrentSignInAttempt(attemptID) else { return }
             try Task.checkCancellation()
             try await authentication.acceptSignIn(candidate, attemptID: attemptID)
             guard isCurrentSignInAttempt(attemptID) else { return }
-            let snapshot = try await activateAcceptedCandidate(candidate, attemptID: attemptID)
+            let snapshot = try await activateAcceptedCandidate(candidate, attemptID: attemptID, store: destination)
             guard isCurrentSignInAttempt(attemptID) else { return }
             try Task.checkCancellation()
             // AUTH-1B.2: recheck authorization before publication — the
             // shared SDK session may have changed while activation was
             // suspended. Never publish a candidate the SDK no longer
             // authorizes. Success is recorded only after this passes.
+            let catalog = await prepareCatalog(for: destination)
             try await confirmSDKOwnerMatches(candidate, attemptID: attemptID)
             guard isCurrentSignInAttempt(attemptID) else { return }
+            try commitSelection(destination, attemptID: attemptID)
+            if let catalog {
+                catalogAudioService = catalog
+            }
             authentication.recordSignInSucceeded()
             publish(snapshot: snapshot, session: candidate, restoredState: "")
             authenticationState = .ready
@@ -1159,7 +1243,8 @@ final class AppModel {
     /// propagates and access stays closed.
     private func activateAcceptedCandidate(
         _ candidate: AuthenticationSessionMaterial,
-        attemptID: UUID
+        attemptID: UUID,
+        store: IntegratedPhase1Store
     ) async throws -> Phase1ResumeSnapshot {
         do {
             // Interactive recovery requires usable, verified matching
@@ -1170,6 +1255,9 @@ final class AppModel {
             // recheck before publication remains the final guard.
             let recovery = authentication.currentSDKOwnerID == candidate.userID
                 && !candidate.accessToken.isEmpty && !candidate.refreshToken.isEmpty
+            if accountRoot != nil, !recovery {
+                throw AuthenticationError.wrongAccount
+            }
             return try await store.resume(
                 session: candidate,
                 credentialRecovery: recovery,
@@ -1905,6 +1993,7 @@ final class AppModel {
         surfaceWakeAlarmWarnings: Bool = true
     ) async {
         guard !usesInstallation else { return }
+        guard permitsPresentation, !isClosingAccount else { return }
         let expectedUserID = userID ?? self.userID
         let expectedProfileID = profileID ?? self.profileID
 
@@ -1929,6 +2018,7 @@ final class AppModel {
         let currentSchedules = alarmSchedules
         var outcomes: [WakeAlarmSchedulingOutcome] = []
         for schedule in currentSchedules {
+            guard !isClosingAccount else { return }
             let current = alarmSchedulingStates[schedule.id]
                 ?? AlarmScheduleSchedulingState(scheduleID: schedule.id)
             let reconciled = await wakeAlarms.reconcile(schedule: schedule, state: current)
@@ -1939,7 +2029,10 @@ final class AppModel {
         }
 
         updateWakeAlarmOutcome(from: outcomes)
+        presentScheduleWarnings(surfaceWakeAlarmWarnings: surfaceWakeAlarmWarnings)
+    }
 
+    private func presentScheduleWarnings(surfaceWakeAlarmWarnings: Bool) {
         if hasOutstandingScheduleWarning {
             if surfaceWakeAlarmWarnings, launchDestination != .chooseYourPlan {
                 feedbackMessage = composedScheduleWarningMessage()
@@ -3920,12 +4013,16 @@ final class AppModel {
             installation?.signOut(self)
             return
         }
+        if let accountRoot {
+            guard accountRoot.current === self, !isClosingAccount, userID != nil else { return }
+        }
         signOutSingleProfile()
     }
 
     private func signOutSingleProfile() {
         guard !hasPendingLocalDeletionCleanup, activeDeletionCleanupTask == nil else { return }
         pendingLaunchRoute = nil
+        isClosingAccount = true
         // AUTH-1C: logout owns the session from this synchronous point;
         // an outstanding provider callback that completes later is
         // discarded and cannot resurrect the signed-out session.
@@ -3935,37 +4032,114 @@ final class AppModel {
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { isClosingAccount = false }
             let signingOutProfileID = profileID
             let signingOutUserID = userID
             do {
+                if accountRoot != nil {
+                    try await stopAccountEffects()
+                }
                 try await authentication.signOut()
             } catch {
                 feedbackMessage = "The remote session may still be active. Try signing out again."
                 return
             }
             guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
-            var reminderCleanupFailed = false
-            do {
-                try await reminders.removeForSigningOut { [weak self] in
-                    await MainActor.run {
-                        self?.profileID == signingOutProfileID && self?.userID == signingOutUserID
-                    }
-                }
-            } catch {
-                reminderCleanupFailed = true
+            if accountRoot != nil {
+                await cleanupAllStructuredExports()
+                let hint = await (try? store.savedAccountEntryHint()) ?? .empty
+                clearSessionState()
+                replaceSignedOutModel(hint: hint)
+                return
             }
-            guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
-            await cleanupAllStructuredExports()
-            guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
-            let entryHint = await (try? store.savedAccountEntryHint()) ?? .empty
-            guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
-            clearSessionState()
-            savedAccountEntryHint = entryHint
-            launchDestination = .authentication
-            if reminderCleanupFailed {
-                feedbackMessage = "Signed out, but some bedtime reminders could not be removed. Try again later."
-            }
+            await finishSingleStoreLogout(signingOutProfileID: signingOutProfileID, signingOutUserID: signingOutUserID)
         }
+    }
+
+    private func finishSingleStoreLogout(signingOutProfileID: UUID?, signingOutUserID: UUID?) async {
+        var reminderCleanupFailed = false
+        do {
+            try await reminders.removeForSigningOut { [weak self] in
+                await MainActor.run {
+                    self?.profileID == signingOutProfileID && self?.userID == signingOutUserID
+                }
+            }
+        } catch {
+            reminderCleanupFailed = true
+        }
+        guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
+        await cleanupAllStructuredExports()
+        guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
+        let entryHint = await (try? store.savedAccountEntryHint()) ?? .empty
+        guard profileID == signingOutProfileID, userID == signingOutUserID else { return }
+        clearSessionState()
+        savedAccountEntryHint = entryHint
+        launchDestination = .authentication
+        if reminderCleanupFailed {
+            feedbackMessage = "Signed out, but some bedtime reminders could not be removed. Try again later."
+        }
+    }
+
+    private func stopAccountEffects() async throws {
+        await store.pauseBackgroundSync()
+        try? ManualEpisodeActivationStore.live().discardPending()
+        backgroundRefreshTask?.cancel()
+        await backgroundRefreshTask?.value
+        let pending = Array(scheduleSaveTasks.values)
+        for task in pending {
+            task.cancel()
+        }
+        tonightScheduleSaveTask?.cancel()
+        for task in pending {
+            await task.value
+        }
+        await tonightScheduleSaveTask?.value
+        try await removeScheduleEffects(alarmSchedules)
+        await sleepSessionLiveActivities.end()
+        cleanupAudioExport()
+        catalogAudioPlayer.stop()
+        alarmSnoozeTask?.cancel()
+        cancelPendingSnoozeBackupNotification()
+    }
+
+    private func removeScheduleEffects(_ schedules: [AlarmSchedule]) async throws {
+        try await reminders.removeForSigningOut { !Task.isCancelled }
+        for schedule in schedules {
+            try Task.checkCancellation()
+            let state = alarmSchedulingStates[schedule.id] ?? AlarmScheduleSchedulingState(scheduleID: schedule.id)
+            let result = await wakeAlarms.cancel(schedule: schedule, state: state)
+            guard result.systemState != .failed else { throw Phase1ActionError.persistenceFailed }
+        }
+    }
+
+    private func replaceSignedOutModel(
+        hint: SavedAccountEntryHint,
+        destination: LaunchDestination = .authentication,
+        message: String? = nil
+    ) {
+        guard let accountRoot, accountRoot.current === self else { return }
+        stopForegroundAlarmMonitoring()
+        catalogNetworkMonitor?.cancel()
+        let replacement = AppModel(
+            environment: environment,
+            accessPolicy: accessPolicy,
+            store: store,
+            authentication: authentication,
+            subscriptionService: subscriptionService,
+            accountDeletionGateway: accountDeletionGateway,
+            reminders: reminders,
+            wakeAlarms: wakeAlarms,
+            catalogAudioConfiguration: catalogAudioConfiguration,
+            logger: logger,
+            analytics: analytics,
+            structuredExportDirectory: structuredExportDirectory,
+            defaults: defaults
+        )
+        replacement.savedAccountEntryHint = hint
+        replacement.authenticationState = authentication.isConfigured ? .ready : .configurationRequired
+        replacement.launchDestination = destination
+        replacement.feedbackMessage = message
+        accountRoot.replace(self, with: replacement)
     }
 
     /// Redundant boolean fence for an unfinished local-deletion cleanup
@@ -4146,7 +4320,7 @@ final class AppModel {
     }
 
     func deleteAllLocalData() {
-        guard !usesInstallation else { return }
+        guard !usesInstallation, permitsPresentation else { return }
         guard let userID, let profileID else { return }
         guard !hasPendingLocalDeletionCleanup, activeDeletionCleanupTask == nil else { return }
         invalidateSignInAttempt()
@@ -4369,6 +4543,7 @@ final class AppModel {
         clearSessionState()
         savedAccountEntryHint = .empty
         launchDestination = .splash
+        replaceSignedOutModel(hint: .empty, destination: .splash)
     }
 
     private static func classifyDeletionFailure(_ error: Error) -> LocalDeletionFailureKind {
@@ -4407,7 +4582,7 @@ final class AppModel {
 
     // swiftlint:disable:next cyclomatic_complexity
     func deleteRemoteAccount() {
-        guard !usesInstallation else { return }
+        guard !usesInstallation, permitsPresentation else { return }
         guard let profileID, let userID else { return }
         guard let accountDeletionGateway else {
             feedbackMessage = "Account deletion is unavailable until the secure service is configured."
@@ -4465,6 +4640,7 @@ final class AppModel {
                 savedAccountEntryHint = .empty
                 launchDestination = .splash
                 feedbackMessage = AccountDeletionFeedback.completed
+                replaceSignedOutModel(hint: .empty, destination: .splash, message: feedbackMessage)
             } catch let error as AuthenticationError {
                 guard self.userID == userID, self.profileID == profileID else { return }
                 accountDeletionState = await coordinator.state
@@ -4622,6 +4798,12 @@ final class AppModel {
         session: AuthenticationSessionMaterial,
         restoredState: String
     ) {
+        if accountRoot != nil {
+            AlarmSoundSelectionStore.activate(
+                profileID: snapshot.profile.id,
+                legacy: store.location.accountFolder == nil
+            )
+        }
         self.session = session
         userID = session.userID
         profileID = snapshot.profile.id
@@ -4655,6 +4837,9 @@ final class AppModel {
 
         if !usesInstallation {
             observeEntitlementUpdates()
+            if accountRoot != nil {
+                Task { [weak self] in await self?.loadSubscriptionsAndRefreshEntitlements() }
+            }
         }
 
         backgroundRefreshTask?.cancel()
@@ -4677,7 +4862,8 @@ final class AppModel {
     private func restoreSleepSessionIfNeeded() {
         guard !usesInstallation, let profileID else { return }
         let persisted = defaults.object(forKey: Self.sleepSessionStartedAtKey(for: profileID)) as? Date
-        guard let startedAt = sleepSessionLiveActivities.activeStartedAt ?? persisted else { return }
+        guard let startedAt = accountRoot == nil ? sleepSessionLiveActivities.activeStartedAt ?? persisted : persisted
+        else { return }
         sleepSessionStartedAt = startedAt
         isSleepSessionPresented = true
         UIApplication.shared.isIdleTimerDisabled = true
@@ -4735,6 +4921,9 @@ final class AppModel {
     }
 
     private func clearSessionState() {
+        if accountRoot?.current === self {
+            AlarmSoundSelectionStore.deactivate()
+        }
         installationGeneration = nil
         // Clearing the session takes ownership from any outstanding
         // interactive attempt (AUTH-1D): deletion paths reach here without

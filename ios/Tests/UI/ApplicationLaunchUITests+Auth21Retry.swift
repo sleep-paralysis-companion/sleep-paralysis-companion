@@ -6,6 +6,75 @@ import XCTest
 /// files stay within the file length budget.
 extension ApplicationLaunchUITests {
     @MainActor
+    func testAppleGoogleAppleThroughAppRoot() {
+        let app = freshApplication()
+        let logURL = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        app.launchEnvironment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] = UUID().uuidString
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "configured_sequence"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "user_a,user_b,user_a"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_EXCHANGE_LOG"] = logURL.path
+        app.launchEnvironment["SPC_UI_TEST_PREMIUM_ACTIVE"] = "1"
+        app.launch()
+        defer {
+            app.terminate()
+            try? FileManager.default.removeItem(at: logURL)
+        }
+
+        func tap(_ button: XCUIElement) {
+            XCTAssertTrue(button.waitForExistence(timeout: 12))
+            makeHittable(button, in: app)
+            button.tap()
+        }
+
+        func showMe() {
+            let dismiss = app.buttons["Dismiss message"].firstMatch
+            if dismiss.exists, dismiss.isHittable {
+                dismiss.tap()
+            }
+            tap(app.buttons["Me"])
+        }
+
+        func setMarkerAndLogOut(_ marker: String) {
+            showMe()
+            let edit = app.buttons["Edit Profile"]
+            XCTAssertTrue(waitForExistenceByScrolling(edit, in: app))
+            tap(edit)
+            let name = app.textFields["profile.displayName"]
+            tap(name)
+            name.typeText(marker)
+            tap(app.buttons["Save"])
+            XCTAssertTrue(app.staticTexts["Hi, \(marker)"].firstMatch.waitForExistence(timeout: 8))
+            let logout = app.buttons["me.logOut"]
+            XCTAssertTrue(waitForExistenceByScrolling(logout, in: app))
+            tap(logout)
+            tap(app.buttons.matching(NSPredicate(format: "label == 'Log Out' AND identifier != 'me.logOut'"))
+                .firstMatch)
+            XCTAssertTrue(app.staticTexts["Welcome back"].waitForExistence(timeout: 12))
+            XCTAssertFalse(app.staticTexts["Hi, \(marker)"].exists)
+        }
+
+        tap(app.buttons["splash.continue"])
+        for _ in 0 ..< 3 {
+            tap(app.buttons["Build my sleep profile"])
+        }
+        tap(app.buttons["authentication.apple"])
+        completeShowcaseOnboarding(in: app, isEntitled: true)
+        setMarkerAndLogOut("Switch Apple")
+        tap(app.buttons["authentication.google"])
+        XCTAssertTrue(app.buttons["Weekly"].waitForExistence(timeout: 12))
+        XCTAssertFalse(app.staticTexts["Hi, Switch Apple"].exists)
+        completeShowcaseOnboarding(in: app, isEntitled: true)
+        setMarkerAndLogOut("Switch Google")
+        tap(app.buttons["authentication.apple"])
+        XCTAssertTrue(app.otherElements["app.tab.shell"].waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["Weekly"].exists)
+        showMe()
+        XCTAssertTrue(app.staticTexts["Hi, Switch Apple"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["Hi, Switch Google"].exists)
+        waitForExchangeLog(["apple", "google", "apple"], at: logURL)
+    }
+
+    @MainActor
     func testNewStoreWithSurvivingIdentityRequiresSignIn() {
         checkNewStoreLaunch(survivingIdentity: true)
     }

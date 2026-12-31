@@ -725,7 +725,7 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
               tapVisibleMeRow(privacyButton, in: app, checkpoint: "billing-privacy-visible")
         else { return XCTFail(app.debugDescription) }
         XCTAssertTrue(app.navigationBars["Data and privacy"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons["Delete all local app data"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Delete local data for this account"].waitForExistence(timeout: 4))
         capture("data-privacy-dark", app: app)
         app.navigationBars.buttons.element(boundBy: 0).tap()
 

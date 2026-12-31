@@ -3,6 +3,30 @@ import Foundation
 import Supabase
 import XCTest
 
+/// Only the logout response is simulated. All other HTTP is rejected.
+private final class AccountSwitchLogoutTransport: URLProtocol {
+    override static func canInit(with _: URLRequest) -> Bool {
+        true
+    }
+
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url, url.path == "/auth/v1/logout", request.httpMethod == "POST",
+              let response = HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 /// AUTH-0-1 Task 3: relaunch over the rejected-B window with reconstructed
 /// service instances.
 ///
@@ -35,6 +59,174 @@ final class Auth01ReconstructedLaunchTests: XCTestCase {
     private let userB = UUID(
         uuid: (0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x4B, 0xBB, 0x8B, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB)
     )
+
+    @MainActor
+    func testProductionRootAppleGoogleAppleIsolatesAndRestoresBothStores() async throws {
+        let key = UUID().uuidString
+        let storage = Auth01InMemoryAuthStorage()
+        let network = URLSessionConfiguration.ephemeral
+        network.protocolClasses = [AccountSwitchLogoutTransport.self]
+        let client = try SupabaseClient(
+            supabaseURL: XCTUnwrap(URL(string: "https://switch.invalid")),
+            supabaseKey: "test-anon-key",
+            options: SupabaseClientOptions(
+                auth: .init(
+                    storage: storage,
+                    storageKey: key,
+                    autoRefreshToken: false,
+                    emitLocalSessionAsInitialSession: true
+                ),
+                global: .init(session: URLSession(configuration: network))
+            )
+        )
+        let provider = Auth01PersistenceMirroringAuthenticator(
+            storage: storage, storageKey: key, behavior: .failure(AuthenticationError.cancelled)
+        )
+        let identities = KeychainSessionStore(keychain: LockedKeychain())
+        let service = SupabaseOAuthSessionService(
+            client: client,
+            sessionStore: identities,
+            oauthAuthenticator: provider,
+            logger: NoOpPrivacySafeLogger()
+        )
+        let store = makeTestPhase1Store(namespace: key)
+        let root = AccountSessionRoot(model: makeTestAppModel(authService: service, store: store))
+        defer { AlarmSoundSelectionStore.deactivate() }
+        root.current.activate()
+        await waitForAppModel { root.current.launchDestination == .splash }
+        root.current.continueFromSplash()
+        root.current.skipIntroduction()
+
+        func enter(_ owner: UUID, via method: AuthenticationProvider) async throws -> AppModel {
+            let model = root.current
+            XCTAssertEqual(model.launchDestination, .authentication)
+            try provider.setBehavior(.success(Auth01Markers.sdkSession(
+                userID: owner,
+                provider: method,
+                accessMarker: owner == userA ? Auth01Markers.accessA : Auth01Markers.accessB,
+                refreshMarker: owner == userA ? Auth01Markers.refreshA : Auth01Markers.refreshB,
+                expiresAt: Date().addingTimeInterval(3600)
+            )))
+            model.signIn(provider: method)
+            await model.activeSignInTask?.value
+            XCTAssertEqual(model.userID, owner)
+            XCTAssertEqual(try identities.readIdentity()?.userID, owner)
+            XCTAssertEqual(client.auth.currentSession?.user.id, owner)
+            XCTAssertEqual(model.accountAccessState, .signedInMatching)
+            return model
+        }
+
+        func leave(_ model: AppModel) async throws {
+            model.signOut()
+            await waitForAppModel { root.current !== model }
+            XCTAssertNil(model.profileID)
+            XCTAssertNil(root.current.userID)
+            XCTAssertNil(try identities.readIdentity())
+            XCTAssertNil(client.auth.currentSession)
+            XCTAssertTrue(root.current.checkIns.isEmpty)
+        }
+
+        let apple = try await enter(userA, via: .apple)
+        let first = try XCTUnwrap(apple.profileID)
+        let clip = PersonalAudioClipMetadata(
+            id: UUID(),
+            profileID: first,
+            source: .recorded,
+            storageFormat: .m4a,
+            byteCount: 1024,
+            durationMilliseconds: 2000,
+            createdOrImportedAt: Date(),
+            availability: .ready,
+            protectionVersion: 1
+        )
+        try await apple.store.saveClip(clip, userID: userA)
+        var schedule = AlarmSchedule(
+            name: "Apple only",
+            kind: .wakeOnlyRecurring,
+            bedtimeHour: nil,
+            bedtimeMinute: nil,
+            wakeHour: 9,
+            wakeMinute: 15,
+            weekdaysMask: 0b0001_0000,
+            bedtimeReminderLeadMinutes: nil,
+            wakeReminderLeadMinutes: nil,
+            finalWakeAlarmEnabled: true
+        )
+        schedule.isEnabled = false
+        _ = try await apple.store.saveAlarmSchedule(schedule, profileID: first, userID: userA)
+        try await apple.store.updateBedtimeRemindersEnabled(false, profileID: first)
+        let checkIn = auth01Sentinel(profileID: first)
+        try await apple.store.saveCheckIn(checkIn, userID: userA)
+        _ = try await apple.store.updateDisplayName("Apple marker", profileID: first, userID: userA)
+        AlarmSoundSelectionStore.selectAlarm(assetID: "apple-sound", fileName: "apple.caf")
+        try await leave(apple)
+
+        let google = try await enter(userB, via: .google)
+        let second = try XCTUnwrap(google.profileID)
+        XCTAssertNotEqual(first, second)
+        XCTAssertNotEqual(apple.store.location.accountFolder, google.store.location.accountFolder)
+        XCTAssertTrue(google.checkIns.isEmpty)
+        XCTAssertTrue(google.personalClips.isEmpty)
+        XCTAssertTrue(google.alarmSchedules.isEmpty)
+        XCTAssertEqual(google.settings?.bedtimeRemindersEnabled, true)
+        XCTAssertNil(google.profile?.displayName)
+        XCTAssertNil(AlarmSoundSelectionStore.selectedAlarmAssetID())
+        XCTAssertEqual(google.launchDestination, .question(.episodeFrequency))
+        _ = try await google.store.updateDisplayName("Google marker", profileID: second, userID: userB)
+        let googleCheckIn = auth01Sentinel(profileID: second)
+        try await google.store.saveCheckIn(googleCheckIn, userID: userB)
+        let selected = try root.selectedStore()
+        let saved = try await selected.automaticRestoreProfileID()
+        XCTAssertEqual(saved, second)
+        let rebuilt = AccountSessionRoot(model: makeTestAppModel(
+            authService: service,
+            store: makeTestPhase1Store(namespace: key)
+        ))
+        rebuilt.current.activate()
+        await waitForAppModel { rebuilt.current.launchDestination != .loading }
+        XCTAssertEqual(rebuilt.current.profileID, second)
+        XCTAssertEqual(rebuilt.current.profile?.displayName, "Google marker")
+        XCTAssertEqual(rebuilt.current.checkIns.map(\.id), [googleCheckIn.id])
+        rebuilt.current.stopForegroundAlarmMonitoring()
+        apple.signOut()
+        XCTAssertEqual(root.current.userID, userB)
+        try await leave(google)
+
+        let restored = try await enter(userA, via: .apple)
+        XCTAssertEqual(restored.profileID, first)
+        XCTAssertEqual(restored.personalClips.map(\.id), [clip.id])
+        XCTAssertEqual(restored.alarmSchedules.map(\.id), [schedule.id])
+        XCTAssertEqual(restored.settings?.bedtimeRemindersEnabled, false)
+        XCTAssertEqual(restored.profile?.displayName, "Apple marker")
+        XCTAssertEqual(restored.checkIns.map(\.id), [checkIn.id])
+        XCTAssertEqual(AlarmSoundSelectionStore.selectedAlarmAssetID(), "apple-sound")
+        try await leave(restored)
+        let other = try await enter(userB, via: .google)
+        XCTAssertEqual(other.profileID, second)
+        XCTAssertEqual(other.profile?.displayName, "Google marker")
+        XCTAssertEqual(other.checkIns.map(\.id), [googleCheckIn.id])
+        XCTAssertNil(AlarmSoundSelectionStore.selectedAlarmAssetID())
+        try await leave(other)
+        try await other.store.deleteLocalData(expectedUserID: userB, expectedProfileID: second)
+        let surviving = try await enter(userA, via: .apple)
+        XCTAssertEqual(surviving.profileID, first)
+        XCTAssertEqual(surviving.checkIns.map(\.id), [checkIn.id])
+    }
+
+    @MainActor
+    func testAccountRootInvalidSelectionCannotFallBackToAnotherOwner() async throws {
+        let store = makeTestPhase1Store()
+        let location = store.location
+        let marker = try location.databaseURL().deletingLastPathComponent().appendingPathComponent("active-store")
+        try Data("../primary".utf8).write(to: marker, options: .atomic)
+        let root = AccountSessionRoot(model: makeTestAppModel(store: store))
+        root.current.activate()
+        await waitForAppModel { root.current.launchDestination != .loading }
+        XCTAssertEqual(root.current.launchDestination, .recoverableError)
+        XCTAssertNil(root.current.userID)
+        XCTAssertNil(root.current.profileID)
+        XCTAssertThrowsError(try root.selectedStore())
+    }
 
     private struct PersistedBundle {
         let namespace: String

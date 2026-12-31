@@ -69,7 +69,7 @@ extension ApplicationLaunchUITests {
         completeShowcaseOnboarding(in: app, isEntitled: true)
         XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 12))
 
-        // Me -> Data and privacy -> Delete all local app data -> confirm
+        // Me -> Data and privacy -> Delete local data for this account -> confirm
         let meTab = app.buttons["Me"]
         makeHittable(meTab, in: app)
         meTab.tap()
@@ -82,7 +82,7 @@ extension ApplicationLaunchUITests {
             dismiss.tap()
         }
         dataPrivacy.tap()
-        let deleteRow = app.buttons["Delete all local app data"]
+        let deleteRow = app.buttons["Delete local data for this account"]
         XCTAssertTrue(waitForExistenceByScrolling(deleteRow, in: app))
         makeHittable(deleteRow, in: app)
         deleteRow.tap()
@@ -191,7 +191,7 @@ extension ApplicationLaunchUITests {
         let app = authenticatedApplication(namespace: namespace, userID: userA, premiumActive: true)
         app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "expired"
         app.launchEnvironment["SPC_UI_TEST_AUTH_INITIAL_PROVIDER"] = "google"
-        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "user_b"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "sdk_conflict"
         app.launch()
         defer { app.terminate() }
 

@@ -1,6 +1,19 @@
 import Foundation
 import GRDB
 
+nonisolated struct Phase1ResumeSnapshot: Sendable {
+    let profile: LocalProfile
+    let questionnaireDraft: QuestionnaireDraft?
+    let persona: PersonaAnswerAggregate?
+    let clips: [PersonalAudioClipMetadata]
+    let audioDefault: LocalRecoveryAudioDefault?
+    let schedule: SleepSchedule
+    let schedules: [AlarmSchedule]
+    let checkIns: [SubmittedCheckIn]
+    let settings: AppSettings
+    let partnerContact: PartnerContact?
+}
+
 extension LocalDatabase {
     /// Read-only sign-in entry hint derived strictly from the saved local
     /// profile and its account binding (AUTH-2). Never exposes an email,
