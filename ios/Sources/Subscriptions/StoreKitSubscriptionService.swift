@@ -1,5 +1,6 @@
 import Foundation
 import StoreKit
+import Synchronization
 
 /// Protocol defining the interface for StoreKit 2 subscription and purchase operations.
 ///
@@ -43,6 +44,23 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
         StoreKitSubscriptionService()
     }
 
+    static func live(for userID: UUID) -> StoreKitSubscriptionService {
+        StoreKitSubscriptionService(userID: userID)
+    }
+
+    /// One service per accepted app session. Neither sign-out nor a new login may rebind an old transaction.
+    nonisolated let userID: UUID?
+    private let retired = Mutex(false)
+
+    private nonisolated var isRetired: Bool {
+        retired.withLock { $0 }
+    }
+
+    /// Invalidate a pending preflight immediately, even when listener shutdown is still queued.
+    nonisolated func retire() {
+        retired.withLock { $0 = true }
+    }
+
     private(set) var currentEntitlement: SubscriptionEntitlementStatus = .inactive
     private(set) var availableProducts: [Product] = []
 
@@ -57,11 +75,12 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
     private var updatesTask: Task<Void, Never>?
     private var renewalUpdatesTask: Task<Void, Never>?
     private var expirationTask: Task<Void, Never>?
-    private var refreshTask: Task<SubscriptionEntitlementStatus, Never>?
+    private var refreshTask: Task<AccountResult, Never>?
     private var entitlementContinuations: [UUID: AsyncStream<SubscriptionEntitlementStatus>.Continuation] = [:]
 
-    init(autoStartListener: Bool = true) {
-        if autoStartListener {
+    init(userID: UUID? = nil, autoStartListener: Bool = true) {
+        self.userID = userID
+        if autoStartListener, userID != nil {
             Task { [weak self] in
                 await self?.startTransactionListener()
             }
@@ -161,17 +180,19 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
     // MARK: - Transaction Listener
 
     func startTransactionListener() async {
-        guard updatesTask == nil else { return }
+        guard !isRetired, userID != nil, updatesTask == nil else { return }
         updatesTask = Task { [weak self] in
-            guard let self else { return }
-            await self.listenForTransactions()
+            for await update in Transaction.updates {
+                guard !Task.isCancelled, let self else { break }
+                await self.acceptUpdate(update)
+            }
         }
         renewalUpdatesTask = Task { [weak self] in
             for await status in Product.SubscriptionInfo.Status.updates {
                 guard !Task.isCancelled, let self else { break }
-                if await self.verifiedSource(for: status) != nil {
-                    _ = await self.refreshEntitlements()
-                }
+                guard case let .verified(transaction) = status.transaction,
+                      transaction.appAccountToken == self.userID else { continue }
+                _ = await self.refreshEntitlements()
             }
         }
     }
@@ -185,17 +206,13 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
         expirationTask = nil
     }
 
-    func listenForTransactions() async {
-        for await result in Transaction.updates {
-            guard !Task.isCancelled else { break }
-            do {
-                let transaction = try checkVerified(result)
-                await transaction.finish()
-                _ = await refreshEntitlements()
-            } catch {
-                // Cryptographic verification failed; do not finish, do not unlock.
-            }
-        }
+    private func acceptUpdate(_ update: VerificationResult<Transaction>) async {
+        guard case let .verified(transaction) = update,
+              let userID, transaction.appAccountToken == userID,
+              SubscriptionProductTier(productID: transaction.productID) != nil
+        else { return }
+        _ = await refreshEntitlements()
+        await transaction.finish()
     }
 
     // MARK: - Entitlements Refresh
@@ -205,17 +222,32 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
         let transactionID: UInt64
     }
 
+    private struct AccountSource {
+        let token: UUID?
+        let evidence: EntitlementResolver.Source
+    }
+
+    private struct AccountResult: Sendable {
+        let status: SubscriptionEntitlementStatus
+        let conflict: SubscriptionError?
+    }
+
     func refreshEntitlements() async -> SubscriptionEntitlementStatus {
+        await refreshAccount().status
+    }
+
+    private func refreshAccount() async -> AccountResult {
+        guard !isRetired, let userID else { return AccountResult(status: .inactive, conflict: .signInRequired) }
         let previous = refreshTask
         let task = Task {
             _ = await previous?.value
-            return await readEntitlements()
+            return await readEntitlements(for: userID)
         }
         refreshTask = task
         return await task.value
     }
 
-    private func readEntitlements() async -> SubscriptionEntitlementStatus {
+    private func readEntitlements(for owner: UUID) async -> AccountResult {
         if availableProducts.isEmpty {
             _ = try? await loadProducts()
         }
@@ -234,7 +266,8 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
             let key = TransactionKey(productID: transaction.productID, transactionID: transaction.id)
             guard statusesByTransaction[key] == nil else { continue }
             if let source = await verifiedSource(for: transaction.subscriptionStatus),
-               source.transactionID == transaction.id, source.tier.productID == transaction.productID
+               source.evidence.transactionID == transaction.id, source.evidence.tier.productID == transaction.productID,
+               source.token == transaction.appAccountToken
             {
                 sources.append(source)
             } else if let source = entitlementSource(for: transaction, renewal: .unavailable) {
@@ -242,26 +275,39 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
             }
         }
 
-        let status = EntitlementResolver.resolve(sources, now: Date())
+        // Resolve only this user's signed transactions. Other active transactions can prevent a
+        // duplicate payment, but can never influence this user's plan, dates, access or revocation.
+        let now = Date()
+        let owned = sources.filter { $0.token == owner }.map(\.evidence)
+        let status = EntitlementResolver.resolve(owned, now: now)
+        let conflict = sources.first { source in
+            source.token != owner && EntitlementResolver.resolve([source.evidence], now: now).isActive
+        }.map { source -> SubscriptionError in
+            source.token == nil ? .unlinkedPurchase : .accountOwnershipConflict
+        }
         let result = if !status.isActive, !status.isRevoked, await hasRevokedLatestTransaction() {
             SubscriptionEntitlementStatus.revoked
         } else {
             status
         }
+        guard !isRetired else { return AccountResult(status: .inactive, conflict: .signInRequired) }
         if result != currentEntitlement {
             notifyEntitlementChanged(result)
         }
         scheduleExpirationRefresh(for: result)
-        return result
+        return AccountResult(status: result, conflict: conflict)
     }
 
-    private func verifiedSources(for groupIDs: Set<String>) async -> [TransactionKey: EntitlementResolver.Source] {
-        var sources: [TransactionKey: EntitlementResolver.Source] = [:]
+    private func verifiedSources(for groupIDs: Set<String>) async -> [TransactionKey: AccountSource] {
+        var sources: [TransactionKey: AccountSource] = [:]
         for groupID in groupIDs {
             let statuses = await (try? Product.SubscriptionInfo.status(for: groupID)) ?? []
             for status in statuses {
                 if let source = verifiedSource(for: status) {
-                    let key = TransactionKey(productID: source.tier.productID, transactionID: source.transactionID)
+                    let key = TransactionKey(
+                        productID: source.evidence.tier.productID,
+                        transactionID: source.evidence.transactionID
+                    )
                     sources[key] = source
                 }
             }
@@ -271,10 +317,11 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
 
     private func verifiedSource(
         for status: Product.SubscriptionInfo.Status?
-    ) -> EntitlementResolver.Source? {
+    ) -> AccountSource? {
         guard let status, case let .verified(transaction) = status.transaction,
               case let .verified(info) = status.renewalInfo,
               info.originalTransactionID == transaction.originalID,
+              info.appAccountToken == nil || info.appAccountToken == transaction.appAccountToken,
               info.currentProductID == transaction.productID
         else { return nil }
 
@@ -293,13 +340,13 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
     private func entitlementSource(
         for transaction: Transaction,
         renewal: EntitlementResolver.Renewal
-    ) -> EntitlementResolver.Source? {
+    ) -> AccountSource? {
         guard let tier = SubscriptionProductTier(productID: transaction.productID),
               transaction.productType == (tier.isLifetime ? .nonConsumable : .autoRenewable),
               !transaction.isUpgraded
         else { return nil }
 
-        return EntitlementResolver.Source(
+        let evidence = EntitlementResolver.Source(
             tier: tier,
             transactionID: transaction.id,
             purchaseDate: transaction.purchaseDate,
@@ -310,6 +357,7 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
             isRevoked: transaction.revocationDate != nil,
             renewal: renewal
         )
+        return AccountSource(token: transaction.appAccountToken, evidence: evidence)
     }
 
     private func scheduleExpirationRefresh(for status: SubscriptionEntitlementStatus) {
@@ -330,7 +378,8 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
         var latestTransaction: Transaction?
         for productID in SubscriptionProductTier.allProductIDs {
             guard let latest = await Transaction.latest(for: productID),
-                  let transaction = try? checkVerified(latest)
+                  let transaction = try? checkVerified(latest),
+                  let userID, transaction.appAccountToken == userID
             else {
                 continue
             }
@@ -347,12 +396,35 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
 
     // MARK: - Purchases
 
+    private func validatedPurchase(
+        _ verification: VerificationResult<Transaction>,
+        for product: Product,
+        owner: UUID
+    ) throws -> Transaction {
+        let transaction = try checkVerified(verification)
+        guard let token = transaction.appAccountToken else { throw SubscriptionError.unlinkedPurchase }
+        guard token == owner else { throw SubscriptionError.accountOwnershipConflict }
+        guard transaction.productID == product.id, transaction.revocationDate == nil else {
+            throw SubscriptionError.unverifiedTransaction("")
+        }
+        return transaction
+    }
+
     func purchase(_ product: Product) async throws -> PurchaseOutcome {
         do {
-            let result = try await product.purchase()
+            guard let userID else { return .failed(.signInRequired) }
+            guard SubscriptionProductTier(productID: product.id) != nil else {
+                return .failed(.productNotFound(product.id))
+            }
+            if let conflict = await refreshAccount().conflict {
+                return .failed(conflict)
+            }
+            try Task.checkCancellation()
+            guard !isRetired else { return .failed(.signInRequired) }
+            let result = try await product.purchase(options: [.appAccountToken(userID)])
             switch result {
             case let .success(verification):
-                let transaction = try checkVerified(verification)
+                let transaction = try validatedPurchase(verification, for: product, owner: userID)
                 await transaction.finish()
                 _ = await refreshEntitlements()
                 return .success(transaction)
@@ -371,6 +443,7 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
     }
 
     func purchase(tier: SubscriptionProductTier) async throws -> PurchaseOutcome {
+        guard !isRetired, userID != nil else { return .failed(.signInRequired) }
         let targetProduct = try await product(for: tier)
         return try await purchase(targetProduct)
     }
@@ -385,14 +458,17 @@ actor StoreKitSubscriptionService: SubscriptionServiceProtocol {
     // MARK: - Restore Purchases
 
     func restorePurchases() async throws -> SubscriptionEntitlementStatus {
+        guard !isRetired, userID != nil else { throw SubscriptionError.signInRequired }
         do {
             try await AppStore.sync()
-            return await refreshEntitlements()
         } catch {
-            throw SubscriptionError.restoreFailed(
-                "Failed to restore App Store purchases: \(error.localizedDescription)"
-            )
+            throw SubscriptionError.restoreFailed("")
         }
+        let account = await refreshAccount()
+        if !account.status.isActive, let conflict = account.conflict {
+            throw conflict
+        }
+        return account.status
     }
 
     // MARK: - Verification

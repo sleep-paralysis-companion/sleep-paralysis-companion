@@ -1,4 +1,5 @@
 import AlarmKit
+import AVFoundation
 import Foundation
 @testable import SleepParalysisCompanion
 import XCTest
@@ -191,6 +192,107 @@ final class OnboardingPersistenceTests: XCTestCase {
     }
 
     @MainActor
+    func testOnboardingImportsPlayableLocalVoiceAndRejectsDamagedCopy() async throws {
+        let namespace = "voice-setup-\(UUID().uuidString)"
+        let session = Phase1BFixture.session(userID: UUID())
+        let auth = ScriptedOAuthSessionService(result: .success(session), restoreResult: .fresh(session))
+        let store = makeTestPhase1Store(namespace: namespace)
+        let model = makeTestAppModel(authService: auth, store: store)
+        try await startOnboarding(model)
+        model.answer(frequency: .rarely)
+        try await waitUntil { model.launchDestination == .question(.postEpisodeFeeling) }
+        model.answer(feeling: .shakeItOff)
+        try await waitUntil { model.launchDestination == .question(.calmingPersonContext) }
+        model.answer(context: .alone)
+        try await waitUntil { model.launchDestination == .personalAudio }
+
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString) voice.M4A")
+        defer { try? FileManager.default.removeItem(at: source) }
+        let file = try AVAudioFile(forWriting: source, settings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 44100,
+            AVNumberOfChannelsKey: 1,
+        ])
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 44100))
+        buffer.frameLength = buffer.frameCapacity
+        try file.write(from: buffer)
+        file.close()
+
+        model.importAudio(from: source)
+        try await waitUntil { !model.personalClips.isEmpty || model.feedbackMessage != nil }
+        XCTAssertNil(model.feedbackMessage)
+        let clip = try XCTUnwrap(model.personalClips.first)
+        XCTAssertEqual(clip.storageFormat, .m4a)
+        XCTAssertEqual(clip.profileID, model.profileID)
+        XCTAssertEqual(clip.source, .imported)
+        let files = PersonalAudioFileStore()
+        let saved = try await files.existingURL(for: clip)
+        XCTAssertEqual(saved.lastPathComponent, "\(clip.id.uuidString).m4a")
+        XCTAssertEqual(try Data(contentsOf: source), try Data(contentsOf: saved))
+        XCTAssertGreaterThan(try AVAudioPlayer(contentsOf: saved).duration, 0)
+
+        try Data([0, 1, 2]).write(to: source)
+        model.importAudio(from: source)
+        try await waitUntil { model.feedbackMessage != nil }
+        let message = PersonalAudioImportError.message(for: PersonalAudioImportError.invalidAudio)
+        XCTAssertEqual(model.feedbackMessage, message)
+        let snapshot = try await store.resume(session: session)
+        XCTAssertEqual(snapshot.clips.map(\.id), [clip.id])
+        XCTAssertEqual(model.launchDestination, .personalAudio)
+        try await files.delete(clip)
+    }
+
+    @MainActor
+    func testInterruptedPlanResumesUntilExplicitSkipEvenAfterImpression() async throws {
+        let namespace = "interrupted-plan-\(UUID().uuidString)"
+        let session = Phase1BFixture.session(userID: UUID())
+        let auth = ScriptedOAuthSessionService(result: .success(session), restoreResult: .fresh(session))
+        let store = makeTestPhase1Store(namespace: namespace)
+        let model = makeTestAppModel(authService: auth, store: store)
+        try await startOnboarding(model)
+        model.answer(frequency: .rarely)
+        try await waitUntil { model.launchDestination == .question(.postEpisodeFeeling) }
+        model.answer(feeling: .shakeItOff)
+        try await waitUntil { model.launchDestination == .question(.calmingPersonContext) }
+        model.answer(context: .alone)
+        try await waitUntil { model.launchDestination == .personalAudio }
+        model.continueFromAudioSetup()
+        model.continueFromRecommendedSetup()
+        model.saveSleepSchedule(.defaultValue, requestPermission: true)
+        model.saveSleepSchedule(.defaultValue, requestPermission: true)
+        try await waitUntil { model.launchDestination == .chooseYourPlan }
+        XCTAssertFalse(model.hasPresentedOnboardingPaywall)
+
+        let id = try XCTUnwrap(model.profileID)
+        do {
+            try await store.completeOnboardingPlan(profileID: id, userID: UUID())
+            XCTFail("A different account must not be able to acknowledge this plan")
+        } catch {}
+        let snapshot = try await store.resume(session: session)
+        XCTAssertEqual(snapshot.schedules.count, 1)
+        XCTAssertEqual(snapshot.pendingOnboardingPlan, .showThenRequestReminders)
+        XCTAssertNotNil(snapshot.profile.onboardingCompletedAt)
+
+        // Killed after the save but before SwiftUI attached the plan.
+        let beforeAppearance = makeTestAppModel(authService: auth, store: makeTestPhase1Store(namespace: namespace))
+        beforeAppearance.activate()
+        try await waitUntil { beforeAppearance.launchDestination == .chooseYourPlan }
+        XCTAssertFalse(beforeAppearance.hasPresentedOnboardingPaywall)
+        beforeAppearance.onboardingPlanAppeared()
+        XCTAssertTrue(beforeAppearance.hasPresentedOnboardingPaywall)
+
+        // Interrupted after seeing the plan. The impression is not a dismissal.
+        let afterAppearance = makeTestAppModel(authService: auth, store: makeTestPhase1Store(namespace: namespace))
+        afterAppearance.activate()
+        try await waitUntil { afterAppearance.launchDestination == .chooseYourPlan }
+        XCTAssertTrue(afterAppearance.hasPresentedOnboardingPaywall)
+        afterAppearance.skipOnboardingPlan()
+        try await waitUntil { afterAppearance.launchDestination == .home }
+        let afterSkip = try await store.resume(session: session)
+        XCTAssertEqual(afterSkip.pendingOnboardingPlan, .none)
+    }
+
+    @MainActor
     func testSameSessionDisplayNameUpdatePreservesOnboardingCompletionAndRelaunchesHome() async throws {
         let namespace = "b2-1-repro-\(UUID().uuidString)"
         let location = LocalStoreLocation(namespace: namespace)
@@ -230,6 +332,7 @@ final class OnboardingPersistenceTests: XCTestCase {
         try await waitUntil { model.launchDestination == .chooseYourPlan }
 
         model.skipOnboardingPlan()
+        try await waitUntil { model.launchDestination == .home }
         XCTAssertEqual(model.launchDestination, .home)
 
         let profileID = try XCTUnwrap(model.profileID)

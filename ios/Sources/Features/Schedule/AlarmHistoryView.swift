@@ -59,55 +59,62 @@ struct AlarmHistoryView: View {
         ZStack {
             NightBackground()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    header
-                        .padding(.top, 18)
+            VStack(spacing: 12) {
+                navigationControls
+                    .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 18 : 24)
+                    .padding(.top, 18)
+                    .frame(maxWidth: 680)
 
-                    if let feedbackMessage {
-                        HStack(alignment: .top, spacing: 8) {
-                            AppFeedbackBanner(message: feedbackMessage)
-                            Button {
-                                AppHaptics.selectionChanged(hapticsEnabled: hapticsEnabled)
-                                onDismissFeedback()
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 20))
-                                    .foregroundStyle(.white.opacity(0.75))
-                                    .frame(width: 44, height: 44)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        heading
+
+                        if let feedbackMessage {
+                            HStack(alignment: .top, spacing: 8) {
+                                AppFeedbackBanner(message: feedbackMessage)
+                                Button {
+                                    AppHaptics.selectionChanged(hapticsEnabled: hapticsEnabled)
+                                    onDismissFeedback()
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 20))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                        .frame(width: 44, height: 44)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Dismiss message")
+                                .accessibilityIdentifier("schedule.history.dismissFeedback")
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Dismiss message")
-                            .accessibilityIdentifier("schedule.history.dismissFeedback")
+                            .padding(.top, 14)
                         }
-                        .padding(.top, 14)
-                    }
 
-                    if localSchedules.isEmpty {
-                        emptyState
-                            .padding(.top, 44)
-                    } else {
-                        tonightSection
-                            .padding(.top, 32)
+                        if localSchedules.isEmpty {
+                            emptyState
+                                .padding(.top, 44)
+                        } else {
+                            tonightSection
+                                .padding(.top, 32)
 
-                        otherSchedulesSection
-                            .padding(.top, 30)
-                    }
+                            otherSchedulesSection
+                                .padding(.top, 30)
+                        }
 
-                    if localSchedules.count >= maximumScheduleCount {
-                        maximumCountMessage
-                            .padding(.top, 24)
+                        if localSchedules.count >= maximumScheduleCount {
+                            maximumCountMessage
+                                .padding(.top, 24)
+                        }
                     }
+                    .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 18 : 24)
+                    .padding(.bottom, 32)
+                    .frame(maxWidth: 680, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 18 : 24)
-                .padding(.bottom, 32)
-                .frame(maxWidth: 680, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
         }
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("schedule.alarmHistory")
         .onChange(of: schedules) { _, newValue in
             localSchedules = newValue
@@ -127,65 +134,67 @@ struct AlarmHistoryView: View {
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Button {
-                    AppHaptics.secondaryCTA(hapticsEnabled: hapticsEnabled)
-                    onBack()
-                } label: {
-                    Image(systemName: "arrow.left")
-                        .font(.system(size: 21, weight: .medium))
-                        .frame(width: 48, height: 48)
-                        .background(Color.white.opacity(0.07))
-                        .clipShape(Circle())
-                        .overlay {
-                            Circle()
-                                .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                        }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Back")
-                .accessibilityIdentifier("schedule.history.back")
-
-                Spacer()
-
-                Button {
-                    AppHaptics.secondaryCTA(hapticsEnabled: hapticsEnabled)
-                    onAdd()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 28, weight: .regular))
-                        .frame(width: 56, height: 56)
-                        .background(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.43, green: 0.18, blue: 0.94),
-                                    Color(red: 0.31, green: 0.13, blue: 0.73),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .clipShape(Circle())
-                        .shadow(color: Color.purple.opacity(0.45), radius: 14, y: 5)
-                }
-                .buttonStyle(.plain)
-                .disabled(localSchedules.count >= maximumScheduleCount)
-                .opacity(localSchedules.count >= maximumScheduleCount ? 0.48 : 1)
-                .accessibilityLabel("Add schedule")
-                .accessibilityHint(
-                    localSchedules.count >= maximumScheduleCount
-                        ? "The maximum number of schedules has been reached."
-                        : "Creates another sleep schedule or wake-only alarm."
-                )
-                .accessibilityIdentifier("schedule.history.add")
+    private var navigationControls: some View {
+        HStack {
+            Button {
+                AppHaptics.secondaryCTA(hapticsEnabled: hapticsEnabled)
+                onBack()
+            } label: {
+                Image(systemName: "arrow.left")
+                    .font(.system(size: 21, weight: .medium))
+                    .frame(width: 48, height: 48)
+                    .background(Color.white.opacity(0.07))
+                    .clipShape(Circle())
+                    .overlay {
+                        Circle()
+                            .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                    }
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Back")
+            .accessibilityIdentifier("schedule.history.back")
 
+            Spacer()
+
+            Button {
+                AppHaptics.secondaryCTA(hapticsEnabled: hapticsEnabled)
+                onAdd()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 28, weight: .regular))
+                    .frame(width: 56, height: 56)
+                    .background(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.43, green: 0.18, blue: 0.94),
+                                Color(red: 0.31, green: 0.13, blue: 0.73),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .clipShape(Circle())
+                    .shadow(color: Color.purple.opacity(0.45), radius: 14, y: 5)
+            }
+            .buttonStyle(.plain)
+            .disabled(localSchedules.count >= maximumScheduleCount)
+            .opacity(localSchedules.count >= maximumScheduleCount ? 0.48 : 1)
+            .accessibilityLabel("Add schedule")
+            .accessibilityHint(
+                localSchedules.count >= maximumScheduleCount
+                    ? "The maximum number of schedules has been reached."
+                    : "Creates another sleep schedule or wake-only alarm."
+            )
+            .accessibilityIdentifier("schedule.history.add")
+        }
+    }
+
+    private var heading: some View {
+        VStack(alignment: .leading, spacing: 0) {
             Text("Alarm History")
                 .font(AppFont.latoBold(size: dynamicTypeSize.isAccessibilitySize ? 30 : 32, relativeTo: .largeTitle))
                 .tracking(-0.6)
-                .padding(.top, 26)
+                .padding(.top, 14)
                 .accessibilityAddTraits(.isHeader)
 
             Text("Manage your sleep schedules without\ncreating a new alarm every night.")

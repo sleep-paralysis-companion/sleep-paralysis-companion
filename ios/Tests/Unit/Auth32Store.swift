@@ -147,10 +147,11 @@ nonisolated enum Auth32Store {
         }
         let version = try rows(db, "SELECT schema_version FROM spc_schema_metadata WHERE singleton = 1")
         guard let value = version.first?.first.flatMap(Int.init) else { throw Auth32Error.corrupt }
-        if !historical, (10 ... 12).contains(value) {
+        let requiresMigration = (10 ..< LocalSchema.currentVersion).contains(value)
+        if !historical, requiresMigration {
             throw Auth32Error.migration
         }
-        guard (historical && (10 ... 12).contains(value)) || value == LocalSchema.currentVersion else {
+        guard (historical && requiresMigration) || value == LocalSchema.currentVersion else {
             throw Auth32Error.version
         }
         let reference = try DatabaseQueue()

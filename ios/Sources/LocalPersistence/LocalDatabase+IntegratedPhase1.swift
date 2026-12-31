@@ -1,8 +1,16 @@
 import Foundation
 import GRDB
 
+/// Stored only in local_profiles. Keep it out of profile DTOs and exports.
+nonisolated enum PendingOnboardingPlan: Int, Sendable {
+    case none = 0
+    case show = 1
+    case showThenRequestReminders = 2
+}
+
 nonisolated struct Phase1ResumeSnapshot: Sendable {
     let profile: LocalProfile
+    let pendingOnboardingPlan: PendingOnboardingPlan
     let questionnaireDraft: QuestionnaireDraft?
     let persona: PersonaAnswerAggregate?
     let clips: [PersonalAudioClipMetadata]
@@ -158,18 +166,44 @@ extension LocalDatabase {
     func markIntegratedOnboardingComplete(
         profileID: UUID,
         userID: UUID,
-        completedAt: Date
+        completedAt: Date,
+        pendingPlan: PendingOnboardingPlan = .none
     ) throws {
         try write { database in
-            guard var profile = try LocalProfileRecord.fetchOne(database, key: profileID.uuidString),
+            guard let profile = try LocalProfileRecord.fetchOne(database, key: profileID.uuidString),
                   profile.accountUserID == userID.uuidString
             else {
                 throw AuthenticationError.wrongAccount
             }
             if profile.onboardingCompletedAt == nil {
-                profile.onboardingCompletedAt = completedAt.timeIntervalSince1970
-                try profile.update(database)
+                // Persist the checkpoint in the same transaction as completion. A
+                // crash between schedule save and SwiftUI presentation must resume it.
+                try database.execute(
+                    sql: "UPDATE local_profiles SET onboardingCompletedAt = ?, pendingOnboardingPlan = ? WHERE id = ?",
+                    arguments: [completedAt.timeIntervalSince1970, pendingPlan.rawValue, profile.id]
+                )
             }
+        }
+    }
+
+    func pendingOnboardingPlan(profileID: UUID, userID: UUID) throws -> PendingOnboardingPlan {
+        try pool.read { database in
+            guard let raw = try Int.fetchOne(
+                database,
+                sql: "SELECT pendingOnboardingPlan FROM local_profiles WHERE id = ? AND accountUserID = ?",
+                arguments: [profileID.uuidString, userID.uuidString]
+            ), let plan = PendingOnboardingPlan(rawValue: raw) else { throw LocalDatabaseError.corruptOrUnreadable }
+            return plan
+        }
+    }
+
+    func completeOnboardingPlan(profileID: UUID, userID: UUID) throws {
+        try write { database in
+            try database.execute(
+                sql: "UPDATE local_profiles SET pendingOnboardingPlan = 0 WHERE id = ? AND accountUserID = ?",
+                arguments: [profileID.uuidString, userID.uuidString]
+            )
+            guard database.changesCount == 1 else { throw AuthenticationError.wrongAccount }
         }
     }
 

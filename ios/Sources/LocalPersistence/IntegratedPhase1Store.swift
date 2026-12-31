@@ -5,11 +5,7 @@ enum AlarmScheduleSavePhase: Sendable {
     case afterSQLiteCommitBeforeQueue
 }
 
-/// Test-only interception stages for `IntegratedPhase1Store.resume`
-/// (AUTH-1B.2): `willActivate` fires after the accepted identity write but
-/// before the transactional activation guard; `willSnapshot` fires after
-/// enqueue/recovery but before the snapshot and before the background worker
-/// starts. Production never sets the hook.
+/// Test-only resume hooks after identity write and before snapshot/background sync.
 enum Phase1ResumeStage: String, Sendable {
     case willActivate
     case willSnapshot
@@ -40,8 +36,7 @@ actor IntegratedPhase1Store {
     private var exportFileOperations: StructuredExportFileOperations = .live
     private var exportInterception: (@Sendable () async throws -> Void)?
 
-    /// Test-only interception for post-acceptance activation faults
-    /// (AUTH-1B.2). Nil in production.
+    /// Test-only post-acceptance activation faults (AUTH-1B.2).
     func setResumeInterception(_ hook: (@Sendable (Phase1ResumeStage) async throws -> Void)?) {
         resumeInterception = hook
     }
@@ -52,14 +47,12 @@ actor IntegratedPhase1Store {
         profileLookupInterception = hook
     }
 
-    /// Test-only file-operation seam for structured export removal faults
-    /// (AUTH-2.2.1). Defaults to `.live` in production.
+    /// Test-only structured export removal faults (AUTH-2.2.1).
     func setExportFileOperations(_ operations: StructuredExportFileOperations) {
         exportFileOperations = operations
     }
 
-    /// Test-only interception fired after reading the export snapshot and
-    /// before creating the ZIP archive (AUTH-2.2.1). Nil in production.
+    /// Test-only interception between snapshot and ZIP creation (AUTH-2.2.1).
     func setExportInterception(_ hook: (@Sendable () async throws -> Void)?) {
         exportInterception = hook
     }
@@ -269,7 +262,8 @@ actor IntegratedPhase1Store {
     func saveSchedule(
         _ schedule: SleepSchedule,
         profileID: UUID,
-        userID: UUID
+        userID: UUID,
+        pendingPlan: PendingOnboardingPlan = .none
     ) async throws -> AlarmPreference {
         guard schedule.isValid else { throw Phase1ActionError.invalidSchedule }
         try await preferences.write(schedule, userID: userID)
@@ -315,10 +309,16 @@ actor IntegratedPhase1Store {
         try await database.markIntegratedOnboardingComplete(
             profileID: profileID,
             userID: userID,
-            completedAt: now
+            completedAt: now,
+            pendingPlan: pendingPlan
         )
-        await synchronizePending(profileID: profileID, userID: userID)
+        // Display the next screen as soon as the local save commits, even offline.
+        launchBackgroundSync(profileID: profileID, userID: userID)
         return preference
+    }
+
+    func completeOnboardingPlan(profileID: UUID, userID: UUID) async throws {
+        try await databaseInstance().completeOnboardingPlan(profileID: profileID, userID: userID)
     }
 
     func saveAlarmSchedule(
@@ -620,8 +620,9 @@ actor IntegratedPhase1Store {
         guard let settings = try await database.settings(profileID: profile.id) else {
             throw LocalDatabaseError.corruptOrUnreadable
         }
-        return Phase1ResumeSnapshot(
+        return try await Phase1ResumeSnapshot(
             profile: profile,
+            pendingOnboardingPlan: database.pendingOnboardingPlan(profileID: profile.id, userID: userID),
             questionnaireDraft: questionnaireDraft,
             persona: persona,
             clips: clips,

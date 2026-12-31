@@ -1,3 +1,4 @@
+import StoreKitTest
 import UIKit
 import XCTest
 
@@ -5,6 +6,97 @@ import XCTest
 /// original suite, so the tests keep their class and selectors while both
 /// files stay within the file length budget.
 extension ApplicationLaunchUITests {
+    /// Keep the same install and StoreKit history across Google A → B → C → A.
+    /// Only A checks out. B must remain free even after requesting a restore.
+    @MainActor
+    func testThreeFreeAccountsShowPaywallOnSameInstallation() throws {
+        let catalog = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "Products", withExtension: "storekit"))
+        let session = try SKTestSession(contentsOf: catalog)
+        session.resetToDefaultState()
+        session.clearTransactions()
+        session.disableDialogs = true
+        defer { session.clearTransactions() }
+
+        let directory = URL(filePath: "/tmp", directoryHint: .isDirectory).appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try "authorized".write(to: directory.appending(path: "authorization"), atomically: true, encoding: .utf8)
+
+        let app = freshApplication()
+        app.launchEnvironment["SPC_UI_TEST_AUTHENTICATED_USER_ID"] = UUID().uuidString
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SCENARIO"] = "configured_sequence"
+        app.launchEnvironment["SPC_UI_TEST_AUTH_SEQUENCE"] = "user_a,user_b,user_c,user_a"
+        app.launchEnvironment["SPC_UI_TEST_ME_REMINDER_DIRECTORY"] = directory.path
+        app.launch()
+        defer { app.terminate() }
+
+        func tap(_ button: XCUIElement) {
+            XCTAssertTrue(button.waitForExistence(timeout: 12), app.debugDescription)
+            makeHittable(button, in: app)
+            button.tap()
+        }
+
+        func showMe(expectLifetime: Bool) {
+            XCTAssertTrue(app.otherElements["app.tab.shell"].waitForExistence(timeout: 15), app.debugDescription)
+            XCTAssertFalse(app.staticTexts["onboarding.plan.title"].exists)
+            tap(app.buttons["Me"])
+            let status = expectLifetime ? "Lifetime Access" : "Free Plan"
+            XCTAssertTrue(app.staticTexts[status].waitForExistence(timeout: 12), app.debugDescription)
+            XCTAssertEqual(app.buttons["me.upgrade"].exists, !expectLifetime)
+        }
+
+        func logOut() {
+            let logout = app.buttons["me.logOut"]
+            XCTAssertTrue(waitForExistenceByScrolling(logout, in: app))
+            tap(logout)
+            tap(app.buttons.matching(NSPredicate(format: "label == 'Log Out' AND identifier != 'me.logOut'"))
+                .firstMatch)
+            XCTAssertTrue(app.staticTexts["Welcome back"].waitForExistence(timeout: 12))
+        }
+
+        tap(app.buttons["splash.continue"])
+        for _ in 0 ..< 3 {
+            tap(app.buttons["Build my sleep profile"])
+        }
+        for account in ["A", "B", "C"] {
+            tap(app.buttons["authentication.google"])
+            reachOnboardingPlan(in: app)
+            let skip = app.buttons["onboardingPlan.skip"]
+            XCTAssertTrue(skip.wait(for: \.isHittable, toEqual: true, timeout: 8))
+            XCTAssertTrue(app.buttons["paywall.tier.annual"].waitForExistence(timeout: 8))
+            XCTAssertFalse(app.otherElements["app.tab.shell"].exists)
+            capture("new-free-account-\(account)-plan", app: app)
+
+            if account == "A" {
+                tap(app.buttons["paywall.tier.lifetime"])
+                tap(app.buttons["onboarding.plan.continue"])
+                XCTAssertTrue(app.staticTexts["onboarding.review.title"].waitForExistence(timeout: 8))
+                XCTAssertTrue(session.allTransactions().isEmpty)
+                tap(app.buttons["onboarding.review.confirm"])
+            } else {
+                if account == "B" {
+                    tap(app.buttons["paywall.restore"])
+                    XCTAssertTrue(
+                        app.descendants(matching: .any)["paywall.errorMessage"].firstMatch
+                            .waitForExistence(timeout: 12),
+                        app.debugDescription
+                    )
+                    XCTAssertTrue(app.staticTexts["onboarding.plan.title"].exists)
+                }
+                tap(skip)
+            }
+            showMe(expectLifetime: account == "A")
+            XCTAssertEqual(session.allTransactions().map(\.productIdentifier), [
+                "app.sleepcompanion.spc.premium.lifetime",
+            ])
+            logOut()
+        }
+
+        tap(app.buttons["authentication.google"])
+        showMe(expectLifetime: true)
+        XCTAssertFalse(app.buttons["Weekly"].exists)
+    }
+
     @MainActor
     func testAppleGoogleAppleThroughAppRoot() {
         let app = freshApplication()

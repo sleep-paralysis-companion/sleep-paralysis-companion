@@ -148,14 +148,14 @@ final class Auth44SubscriptionsTests: XCTestCase {
         XCTAssertFalse(modelA.subscriptionEntitlement.isActive)
     }
 
-    func testSameAppleIDTwoIdentitiesIsolatePaywallUIAndSuccessorRestore() async throws {
-        let activeStatus = SubscriptionEntitlementStatus.active(
-            tier: .monthly,
-            expirationDate: Date().addingTimeInterval(86400 * 30),
-            isInTrial: false,
-            isAutoRenewOn: true
-        )
-        let service = MockSubscriptionService(initialStatus: .inactive)
+    func testSameAppleIDTwoIdentitiesCannotRestoreEachOthersPurchases() async throws {
+        let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "Products", withExtension: "storekit"))
+        let session = try SKTestSession(contentsOf: config)
+        session.resetToDefaultState()
+        session.clearTransactions()
+        session.disableDialogs = true
+        defer { session.clearTransactions() }
+        let service = StoreKitSubscriptionService.live()
         let rig = try await Auth34Rig(self)
         defer { try? rig.flow.shutdown() }
         let source = Auth41Installation(rig)
@@ -166,22 +166,29 @@ final class Auth44SubscriptionsTests: XCTestCase {
         XCTAssertTrue(modelA.isPaywallPresented)
         XCTAssertNotNil(modelA.paywallSessionID)
 
+        let first = try XCTUnwrap(modelA.subscriptionService as? StoreKitSubscriptionService)
+        XCTAssertEqual(first.userID, rig.first.subject)
+        let purchase = try await first.purchase(tier: .lifetime)
+        XCTAssertTrue(purchase.isSuccess)
+        await modelA.refreshSubscriptionStatus()
+        XCTAssertTrue(modelA.subscriptionEntitlement.hasLifetimeAccess)
         modelA.signOut()
         try shell.resume(XCTUnwrap(shell.closing))
 
-        // Same Apple ID device store now holds an active monthly subscription.
-        // Ownership sharing policy remains BLOCKED for product decision; B never
-        // inherits A's paywall presentation and restores explicitly on its own model.
-        await service.setEntitlement(activeStatus)
         let modelB = try await select(rig.second, source, shell)
         XCTAssertFalse(modelB.isPaywallPresented)
         XCTAssertNil(modelB.paywallSessionID)
         XCTAssertNil(modelB.purchasePendingMessage)
         XCTAssertNil(modelB.purchaseErrorMessage)
 
+        let second = try XCTUnwrap(modelB.subscriptionService as? StoreKitSubscriptionService)
+        XCTAssertEqual(second.userID, rig.second.subject)
+        XCTAssertFalse(first === second)
+        await modelB.refreshSubscriptionStatus()
+        XCTAssertFalse(modelB.subscriptionEntitlement.isActive)
         await modelB.restorePurchases()
-        XCTAssertTrue(modelB.subscriptionEntitlement.isActive)
-        XCTAssertEqual(modelB.feedbackMessage, "Your purchases were restored.")
+        XCTAssertFalse(modelB.subscriptionEntitlement.isActive)
+        XCTAssertEqual(modelB.feedbackMessage, SubscriptionError.accountOwnershipConflict.localizedDescription)
         XCTAssertFalse(modelA.subscriptionEntitlement.isActive)
         XCTAssertNil(modelA.feedbackMessage)
     }

@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import UniformTypeIdentifiers
 
 nonisolated enum PersonalAudioDurationValidator {
     static func milliseconds(from duration: CMTime) throws -> Int64 {
@@ -84,6 +85,42 @@ enum PersonalAudioLifecycleCoordinator {
     }
 }
 
+nonisolated enum PersonalAudioImportError: Error, Equatable {
+    case unsupportedFormat
+    case unreadableSource
+    case invalidAudio
+    case tooLong
+    case tooLarge
+    case copyFailed
+
+    static var supportedTypes: [UTType] {
+        PersonalAudioStorageFormat.allCases.compactMap { UTType(filenameExtension: $0.rawValue) }
+    }
+
+    static func message(for error: Error) -> String {
+        if error as? PersonaAudioValidationError == .maximumPersonalAudioClipsReached {
+            return "You can keep up to 10 clips. Remove a clip before importing another."
+        }
+        if (error as? CocoaError)?.code == .fileWriteOutOfSpace {
+            return "There isn’t enough space on this iPhone. Free up space and try again."
+        }
+        switch error as? Self {
+        case .unsupportedFormat:
+            return "Choose an M4A, MP3, WAV, AIFF or CAF audio file."
+        case .unreadableSource:
+            return "This file couldn’t be opened. Download it in Files, then choose it again."
+        case .invalidAudio:
+            return "This clip couldn’t be played. Choose a different audio file."
+        case .tooLong:
+            return "Choose a clip up to 3 minutes long."
+        case .tooLarge:
+            return "Choose an audio file up to 25 MB."
+        case .copyFailed, nil:
+            return "The clip couldn’t be saved on this iPhone. Please try again."
+        }
+    }
+}
+
 actor PersonalAudioFileStore {
     private let protection: any ProtectedFileApplying
 
@@ -96,60 +133,106 @@ actor PersonalAudioFileStore {
         profileID: UUID,
         clipID: UUID
     ) async throws -> PersonalAudioClipMetadata {
-        let scoped = sourceURL.startAccessingSecurityScopedResource()
-        defer {
-            if scoped {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
         let format = try Self.format(for: sourceURL)
-        let directory = try directoryURL(profileID: profileID)
-        let destination = try clipURL(
+        let destination = try clipURL(profileID: profileID, clipID: clipID, format: format)
+        let directory = destination.deletingLastPathComponent()
+        try protection.applyProtection(to: directory, kind: .personalAudio)
+        // Keep the format hint for AVFoundation, never the user-selected filename.
+        let temporary = directory.appendingPathComponent("\(UUID().uuidString).\(format.rawValue)")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let byteCount = try await Self.coordinatedCopy(from: sourceURL, to: temporary)
+        try Task.checkCancellation()
+        try protection.applyProtection(to: temporary, kind: .personalAudio)
+        let milliseconds = try Self.validateAudio(at: temporary)
+        try Task.checkCancellation()
+        try FileManager.default.moveItem(at: temporary, to: destination)
+        return PersonalAudioClipMetadata(
+            id: clipID,
             profileID: profileID,
-            clipID: clipID,
-            format: format
+            source: .imported,
+            storageFormat: format,
+            byteCount: byteCount,
+            durationMilliseconds: milliseconds,
+            createdOrImportedAt: Date(),
+            availability: .ready,
+            protectionVersion: 1
         )
-        let temporary = directory.appendingPathComponent(UUID().uuidString, isDirectory: false)
-        do {
-            try FileManager.default.copyItem(at: sourceURL, to: temporary)
-            let values = try temporary.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-            guard values.isRegularFile == true,
-                  let byteCount = values.fileSize,
-                  byteCount > 0
-            else {
-                throw Phase1ActionError.audioUnavailable
+    }
+
+    /// File providers may need to download a selected item. Keep coordination off the main
+    /// actor and the Swift concurrency pool, holding the picker grant through the entire read.
+    private nonisolated static func coordinatedCopy(from source: URL, to temporary: URL) async throws -> Int64 {
+        guard source.isFileURL else { throw PersonalAudioImportError.unreadableSource }
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let scoped = source.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped {
+                        source.stopAccessingSecurityScopedResource()
+                    }
+                }
+                var coordinationError: NSError?
+                var result: Result<Int64, Error> = .failure(PersonalAudioImportError.unreadableSource)
+                NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { file in
+                    result = Result { try copyFile(from: file, to: temporary) }
+                }
+                continuation.resume(with: result)
             }
-            let asset = AVURLAsset(url: temporary)
-            let duration = try await asset.load(.duration)
-            try Task.checkCancellation()
-            let milliseconds = try PersonalAudioDurationValidator.milliseconds(from: duration)
-            guard PersonalAudioPolicy.validates(
-                source: .imported,
-                storageFormat: format,
-                byteCount: Int64(byteCount),
-                durationMilliseconds: milliseconds
-            ) else {
-                throw PersonaAudioValidationError.invalidAudioMetadata
-            }
-            try Task.checkCancellation()
-            try FileManager.default.moveItem(at: temporary, to: destination)
-            try protection.applyProtection(to: destination, kind: .personalAudio)
-            return PersonalAudioClipMetadata(
-                id: clipID,
-                profileID: profileID,
-                source: .imported,
-                storageFormat: format,
-                byteCount: Int64(byteCount),
-                durationMilliseconds: milliseconds,
-                createdOrImportedAt: Date(),
-                availability: .ready,
-                protectionVersion: 1
-            )
-        } catch {
-            try? FileManager.default.removeItem(at: temporary)
-            try? FileManager.default.removeItem(at: destination)
-            throw error
         }
+    }
+
+    private nonisolated static func copyFile(from source: URL, to temporary: URL) throws -> Int64 {
+        let manager = FileManager.default
+        // A provider can replace the contents at the very same URL. Read current attributes
+        // under file coordination instead of reusing the picker's cached resource values.
+        guard let attributes = try? manager.attributesOfItem(atPath: source.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? Int64
+        else {
+            throw PersonalAudioImportError.unreadableSource
+        }
+        guard size > 0 else { throw PersonalAudioImportError.invalidAudio }
+        guard size <= PersonalAudioPolicy.maximumByteCount else { throw PersonalAudioImportError.tooLarge }
+        guard let input = try? FileHandle(forReadingFrom: source) else {
+            throw PersonalAudioImportError.unreadableSource
+        }
+        defer { try? input.close() }
+        // Create our own protected file to avoid inheriting read-only provider metadata.
+        try Data().write(
+            to: temporary,
+            options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication]
+        )
+        let output = try FileHandle(forWritingTo: temporary)
+        defer { try? output.close() }
+        var copied: Int64 = 0
+        while let chunk = try input.read(upToCount: 65536), !chunk.isEmpty {
+            copied += Int64(chunk.count)
+            guard copied <= PersonalAudioPolicy.maximumByteCount else { throw PersonalAudioImportError.tooLarge }
+            try output.write(contentsOf: chunk)
+        }
+        try output.synchronize()
+        guard copied == size, try manager.attributesOfItem(atPath: temporary.path)[.size] as? Int64 == copied else {
+            throw PersonalAudioImportError.copyFailed
+        }
+        return copied
+    }
+
+    private nonisolated static func validateAudio(at url: URL) throws -> Int64 {
+        guard let audio = try? AVAudioFile(forReading: url),
+              audio.length > 0, audio.processingFormat.sampleRate > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 1024)
+        else { throw PersonalAudioImportError.invalidAudio }
+        let duration = Double(audio.length) / audio.processingFormat.sampleRate
+        guard let milliseconds = try? PersonalAudioDurationValidator.milliseconds(from: duration) else {
+            throw PersonalAudioImportError.tooLong
+        }
+        do {
+            try audio.read(into: buffer)
+            guard buffer.frameLength > 0 else { throw PersonalAudioImportError.invalidAudio }
+        } catch {
+            throw PersonalAudioImportError.invalidAudio
+        }
+        return milliseconds
     }
 
     func recordingURL(profileID: UUID, clipID: UUID) throws -> URL {
@@ -313,7 +396,7 @@ actor PersonalAudioFileStore {
         case "wav": .wav
         case "aif", "aiff": .aiff
         case "caf": .caf
-        default: throw Phase1ActionError.audioUnavailable
+        default: throw PersonalAudioImportError.unsupportedFormat
         }
     }
 }

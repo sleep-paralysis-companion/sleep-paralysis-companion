@@ -142,7 +142,7 @@ final class Auth3HistoryTests: XCTestCase {
     }
 
     private func compare(_ before: Auth3Observation, _ after: Auth3Observation) {
-        XCTAssertTrue(after.version == 13)
+        XCTAssertTrue(after.version == LocalSchema.currentVersion)
         XCTAssertTrue(after.history == LocalSchema.migrator().migrations)
         XCTAssertTrue(after.marker == before.marker)
         XCTAssertNoThrow(try Auth33Database.compare(before, after))

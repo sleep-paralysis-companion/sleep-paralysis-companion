@@ -2,6 +2,8 @@ import StoreKitTest
 import XCTest
 
 final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
+    private let ownerID = UUID()
+
     override func setUpWithError() throws {
         continueAfterFailure = false
     }
@@ -226,8 +228,11 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
         let session = try storeKitSession()
         defer { session.clearTransactions() }
 
-        try await session.buyProduct(identifier: "app.sleepcompanion.spc.premium.annual")
-        let annualApp = authenticatedApplication()
+        try await session.buyProduct(
+            identifier: "app.sleepcompanion.spc.premium.annual",
+            options: [.appAccountToken(ownerID)]
+        )
+        let annualApp = authenticatedApplication(userID: ownerID.uuidString)
         annualApp.launchEnvironment["SPC_UI_TEST_OPEN_ME"] = "1"
         annualApp.launch()
         XCTAssertTrue(
@@ -283,8 +288,11 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
 
         session.resetToDefaultState()
         session.clearTransactions()
-        try await session.buyProduct(identifier: "app.sleepcompanion.spc.premium.monthly")
-        let monthlyApp = authenticatedApplication()
+        try await session.buyProduct(
+            identifier: "app.sleepcompanion.spc.premium.monthly",
+            options: [.appAccountToken(ownerID)]
+        )
+        let monthlyApp = authenticatedApplication(userID: ownerID.uuidString)
         monthlyApp.launchEnvironment["SPC_UI_TEST_OPEN_ME"] = "1"
         monthlyApp.launch()
         XCTAssertTrue(monthlyApp.buttons["View all plans"].waitForExistence(timeout: 12))
@@ -313,9 +321,12 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
         session.clearTransactions()
         try await session.buyProduct(
             identifier: "app.sleepcompanion.spc.premium.monthly",
-            options: [.purchaseDate(Date(timeIntervalSinceNow: -2 * 86400), renewalBehavior: .cancelImmediately)]
+            options: [
+                .appAccountToken(ownerID),
+                .purchaseDate(Date(timeIntervalSinceNow: -2 * 86400), renewalBehavior: .cancelImmediately),
+            ]
         )
-        let nonRenewingApp = authenticatedApplication()
+        let nonRenewingApp = authenticatedApplication(userID: ownerID.uuidString)
         nonRenewingApp.launchEnvironment["SPC_UI_TEST_OPEN_ME"] = "1"
         nonRenewingApp.launch()
         XCTAssertTrue(nonRenewingApp.buttons["View all plans"].waitForExistence(timeout: 12))
@@ -331,8 +342,11 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
 
         session.resetToDefaultState()
         session.clearTransactions()
-        try await session.buyProduct(identifier: "app.sleepcompanion.spc.premium.lifetime")
-        let lifetimeApp = authenticatedApplication()
+        try await session.buyProduct(
+            identifier: "app.sleepcompanion.spc.premium.lifetime",
+            options: [.appAccountToken(ownerID)]
+        )
+        let lifetimeApp = authenticatedApplication(userID: ownerID.uuidString)
         lifetimeApp.launchEnvironment["SPC_UI_TEST_OPEN_ME"] = "1"
         lifetimeApp.launch()
         XCTAssertTrue(lifetimeApp.buttons["View all plans"].waitForExistence(timeout: 12))
@@ -363,9 +377,12 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
     func testOwnedPlanDetailsAndManagementRemainReachableAtAccessibilityXXXL() async throws {
         let session = try storeKitSession()
         defer { session.clearTransactions() }
-        try await session.buyProduct(identifier: "app.sleepcompanion.spc.premium.annual")
+        try await session.buyProduct(
+            identifier: "app.sleepcompanion.spc.premium.annual",
+            options: [.appAccountToken(ownerID)]
+        )
 
-        let app = authenticatedApplication()
+        let app = authenticatedApplication(userID: ownerID.uuidString)
         app.launchEnvironment["SPC_UI_TEST_OPEN_ME"] = "1"
         app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
@@ -414,9 +431,12 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
     func testOwnershipNavigationSequenceForNativeRecording() async throws {
         let session = try storeKitSession()
         defer { session.clearTransactions() }
-        try await session.buyProduct(identifier: "app.sleepcompanion.spc.premium.annual")
+        try await session.buyProduct(
+            identifier: "app.sleepcompanion.spc.premium.annual",
+            options: [.appAccountToken(ownerID)]
+        )
 
-        let app = authenticatedApplication()
+        let app = authenticatedApplication(userID: ownerID.uuidString)
         app.launchEnvironment["SPC_UI_TEST_OPEN_ME"] = "1"
         app.launch()
         let viewPlans = app.buttons["View all plans"]
@@ -591,7 +611,6 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
         XCTAssertTrue(saveSchedule.waitForExistence(timeout: 8))
         makeHittable(saveSchedule, in: app)
         saveSchedule.tap()
-        acceptNotificationPermissionIfNeeded()
 
         let planTitle = app.staticTexts["onboarding.plan.title"]
         XCTAssertTrue(planTitle.waitForExistence(timeout: 8), app.debugDescription)
@@ -621,6 +640,7 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
         let skip = app.buttons["onboardingPlan.skip"]
         XCTAssertTrue(skip.isHittable)
         skip.tap()
+        acceptNotificationPermissionIfNeeded()
 
         XCTAssertTrue(app.buttons["sleepSession.start"].waitForExistence(timeout: 8))
         XCTAssertFalse(app.staticTexts["onboarding.plan.title"].exists)
@@ -685,6 +705,7 @@ final class SubscriptionPaywallUITests: XCTestCase, SPCUITestHelper {
         let skip = app.buttons["onboardingPlan.skip"]
         XCTAssertTrue(skip.isHittable)
         skip.tap()
+        acceptNotificationPermissionIfNeeded()
         XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 12))
         XCTAssertFalse(app.staticTexts["onboarding.plan.title"].exists)
     }

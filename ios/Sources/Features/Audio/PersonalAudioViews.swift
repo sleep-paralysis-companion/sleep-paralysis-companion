@@ -104,11 +104,17 @@ private struct LegacyPersonalAudioSetupView: View {
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(
             isPresented: $isImporting,
-            allowedContentTypes: [.audio],
+            allowedContentTypes: PersonalAudioImportError.supportedTypes,
             allowsMultipleSelection: false
         ) { result in
-            if case let .success(urls) = result, let url = urls.first {
-                model.importAudio(from: url)
+            switch result {
+            case let .success(urls):
+                if let url = urls.first {
+                    model.importAudio(from: url)
+                }
+            case let .failure(error):
+                guard model.permitsPresentation, (error as? CocoaError)?.code != .userCancelled else { return }
+                model.feedbackMessage = PersonalAudioImportError.message(for: PersonalAudioImportError.unreadableSource)
             }
         }
         .confirmationDialog(

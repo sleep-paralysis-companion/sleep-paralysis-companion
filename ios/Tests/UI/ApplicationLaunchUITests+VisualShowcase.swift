@@ -238,9 +238,6 @@ extension ApplicationLaunchUITests {
         let saveSchedule = app.buttons["schedule.save"]
         makeHittable(saveSchedule, in: app)
         saveSchedule.tap()
-        if fixtureWakeHour == nil {
-            acceptNotificationPermissionIfNeeded()
-        }
         let onboardingPlanTitle = app.staticTexts["onboarding.plan.title"]
         if !isEntitled {
             XCTAssertTrue(onboardingPlanTitle.waitForExistence(timeout: 8), app.debugDescription)
@@ -249,6 +246,9 @@ extension ApplicationLaunchUITests {
             XCTAssertTrue(app.buttons["paywall.tier.annual"].waitForExistence(timeout: 8), app.debugDescription)
             capture("11a-onboarding-plan", app: app)
             skipPlan.tap()
+        }
+        if fixtureWakeHour == nil {
+            acceptNotificationPermissionIfNeeded()
         }
 
         XCTAssertTrue(app.buttons["home.manualEpisode"].waitForExistence(timeout: 12))

@@ -2,6 +2,7 @@ import StoreKitTest
 import XCTest
 
 final class SubscriptionEntitlementEvidenceUITests: XCTestCase, SPCUITestHelper {
+    private let ownerID = UUID()
     private let lifetimeID = "app.sleepcompanion.spc.premium.lifetime"
 
     override func setUpWithError() throws {
@@ -69,7 +70,7 @@ final class SubscriptionEntitlementEvidenceUITests: XCTestCase, SPCUITestHelper 
         app.buttons["onboarding.plan.continue"].tap()
         XCTAssertTrue(app.staticTexts["paywall.trial.title"].waitForExistence(timeout: 8))
         capture("10-trial-before-lifetime", app: app)
-        try await session.buyProduct(identifier: lifetimeID)
+        try await session.buyProduct(identifier: lifetimeID, options: [.appAccountToken(ownerID)])
         assertOwnershipDestination(in: app)
         XCTAssertEqual(session.allTransactions().map(\.productIdentifier), [lifetimeID])
         capture("11-lifetime-after-trial", app: app)
@@ -83,7 +84,7 @@ final class SubscriptionEntitlementEvidenceUITests: XCTestCase, SPCUITestHelper 
         openFreeCheckout(in: app)
         app.buttons["paywall.tier.monthly"].tap()
         XCTAssertEqual(app.buttons["paywall.tier.monthly"].value as? String, "Selected")
-        try await session.buyProduct(identifier: lifetimeID)
+        try await session.buyProduct(identifier: lifetimeID, options: [.appAccountToken(ownerID)])
         assertOwnershipDestination(in: app)
     }
 
@@ -98,7 +99,7 @@ final class SubscriptionEntitlementEvidenceUITests: XCTestCase, SPCUITestHelper 
         XCTAssertTrue(continueToPayment.waitForExistence(timeout: 8))
         continueToPayment.tap()
         XCTAssertTrue(app.buttons["onboarding.review.confirm"].waitForExistence(timeout: 8))
-        try await session.buyProduct(identifier: lifetimeID)
+        try await session.buyProduct(identifier: lifetimeID, options: [.appAccountToken(ownerID)])
         assertOwnershipDestination(in: app)
     }
 
@@ -202,7 +203,7 @@ final class SubscriptionEntitlementEvidenceUITests: XCTestCase, SPCUITestHelper 
 
     @MainActor
     private func launchMe(fixture: String? = nil, arguments: [String] = []) -> XCUIApplication {
-        let app = authenticatedApplication(subscriptionFixture: fixture)
+        let app = authenticatedApplication(userID: ownerID.uuidString, subscriptionFixture: fixture)
         app.launchEnvironment["SPC_UI_TEST_OPEN_ME"] = "1"
         app.launchArguments += arguments
         app.launch()

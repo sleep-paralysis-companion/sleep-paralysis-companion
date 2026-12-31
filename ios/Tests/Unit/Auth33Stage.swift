@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+@testable import SleepParalysisCompanion
 import SQLite3
 
 extension Auth33Migration {
@@ -37,6 +38,7 @@ extension Auth33Migration {
             (11, (.beforeEleven, .eleven)),
             (12, (.beforeTwelve, .twelve)),
             (13, (.beforeThirteen, .thirteen)),
+            (14, (.beforeFourteen, .fourteen)),
         ]
         for (version, (start, finish)) in upgrades where version > before.version {
             try step(start)
@@ -105,7 +107,7 @@ extension Auth33Migration {
             throw Auth32Error.stale
         }
         let after = try observe(root)
-        guard after.version == 13, let marker = before.marker,
+        guard after.version == LocalSchema.currentVersion, let marker = before.marker,
               after.marker == request.principal.seal(root: request.target.uuidString) + marker.dropFirst(32),
               try Auth33Files.originals(root, required: true) == request.originals else { throw Auth32Error.corrupt }
         try Auth33Database.compare(before, after)

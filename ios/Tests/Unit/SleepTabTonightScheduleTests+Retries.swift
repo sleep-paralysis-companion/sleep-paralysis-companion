@@ -171,20 +171,18 @@ extension SleepTabTonightScheduleTests {
         model.setLaunchDestinationForTesting(.sleepSchedule)
 
         model.saveSleepSchedule(SleepSchedule.defaultValue, requestPermission: true)
-        try await waitUntil {
-            model.launchDestination == .chooseYourPlan && model.wakeAlarmOutcome == .denied
-        }
-
-        // Checkout must not be obstructed by AppFeedbackBanner
+        try await waitUntil { model.launchDestination == .chooseYourPlan }
+        XCTAssertEqual(model.wakeAlarmOutcome, .notRequested)
         XCTAssertNil(model.feedbackMessage)
+        model.skipOnboardingPlan()
+        try await waitUntil { model.launchDestination == .home && model.wakeAlarmOutcome == .denied }
+
         // Real denial/failure must still be recorded for the next Home/schedule surface
         XCTAssertFalse(
             model.scheduleReconciliationWarnings.isEmpty,
             "Onboarding must preserve wake alarm warnings rather than discarding them"
         )
 
-        model.skipOnboardingPlan()
-        XCTAssertEqual(model.launchDestination, .home)
         XCTAssertNotNil(
             model.feedbackMessage,
             "Preserved wake alarm warning must surface once onboarding checkout completes"

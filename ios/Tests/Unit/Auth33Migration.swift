@@ -1,9 +1,11 @@
 import CryptoKit
 import Foundation
+@testable import SleepParalysisCompanion
 
 nonisolated enum Auth33Point: CaseIterable {
     case beforeFreeze, frozen, discovered, journaled, protection, backup, backedUp, copy, copied
-    case beforeEleven, eleven, beforeTwelve, twelve, beforeThirteen, thirteen, manifest, flush, verified
+    case beforeEleven, eleven, beforeTwelve, twelve, beforeThirteen, thirteen
+    case beforeFourteen, fourteen, manifest, flush, verified
     case beforeInstall, installed, beforeFence, fenced, beforePublish, published, sealed, boundary
 }
 
@@ -122,7 +124,9 @@ nonisolated struct Auth33Migration {
             }
         }
         let before = try original()
-        guard request.generation == 0 || before.version == 13 else { throw Auth32Error.migration }
+        guard request.generation == 0 || before.version == LocalSchema.currentVersion else {
+            throw Auth32Error.migration
+        }
         try step(.discovered)
         try Auth33Files.budget(source, available: available)
         try check()

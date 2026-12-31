@@ -96,7 +96,7 @@ nonisolated enum Auth33Database {
         let current = try queue.read { db in
             try Int.fetchOne(db, sql: "SELECT schema_version FROM spc_schema_metadata WHERE singleton = 1")
         }
-        guard let current, (10 ... 12).contains(current), version == current + 1 else {
+        guard let current, (10 ..< LocalSchema.currentVersion).contains(current), version == current + 1 else {
             throw Auth32Error.version
         }
         let migrator = LocalSchema.migrator()
@@ -110,7 +110,8 @@ nonisolated enum Auth33Database {
 
     static func compare(_ original: Auth3Observation, _ upgraded: Auth3Observation) throws {
         let migrator = LocalSchema.migrator()
-        guard (10 ... 13).contains(original.version), (original.version ... 13).contains(upgraded.version),
+        guard (10 ... LocalSchema.currentVersion).contains(original.version),
+              (original.version ... LocalSchema.currentVersion).contains(upgraded.version),
               original.history == Array(migrator.migrations.prefix(original.version)),
               upgraded.history == Array(migrator.migrations.prefix(upgraded.version))
         else {
@@ -140,8 +141,11 @@ nonisolated enum Auth33Database {
         guard original.tables["grdb_migrations"] == original.history.map({ [$0.databaseValue] }) else {
             throw Auth32Error.corrupt
         }
-        if original.version == 10, upgraded.version >= 11 {
-            expected["app_settings"] = expected["app_settings"]?.map { $0 + [1.databaseValue] }
+        let additions = [(11, "app_settings", 1), (13, "alarm_preferences", 1), (14, "local_profiles", 0)]
+        for (version, table, value) in additions
+            where original.version < version && upgraded.version >= version
+        {
+            expected[table] = expected[table]?.map { $0 + [value.databaseValue] }
         }
         if original.version < 12, upgraded.version >= 12 {
             expected["settings_outbound_requests"] = []
@@ -162,9 +166,6 @@ nonisolated enum Auth33Database {
                 }
                 return result
             }
-        }
-        if original.version < 13, upgraded.version >= 13 {
-            expected["alarm_preferences"] = expected["alarm_preferences"]?.map { $0 + [1.databaseValue] }
         }
         guard expected == upgraded.tables else { throw Auth32Error.corrupt }
     }

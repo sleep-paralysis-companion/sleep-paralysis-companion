@@ -95,6 +95,9 @@ nonisolated struct ReviewedSubscriptionProduct: Sendable {
 nonisolated enum SubscriptionError: Error, Equatable, Sendable, LocalizedError {
     case productNotFound(String)
     case unverifiedTransaction(String)
+    case accountOwnershipConflict
+    case unlinkedPurchase
+    case signInRequired
     case purchaseFailed(String)
     case restoreFailed(String)
     case networkError(String)
@@ -105,6 +108,13 @@ nonisolated enum SubscriptionError: Error, Equatable, Sendable, LocalizedError {
         switch self {
         case .productNotFound:
             "The selected subscription option is currently unavailable. Please try again later."
+        case .accountOwnershipConflict:
+            "This App Store purchase is linked to another Sleep Paralysis Companion account. " +
+                "Sign in to the account you used to purchase it."
+        case .unlinkedPurchase:
+            "This App Store purchase has no linked app account. Please contact support before buying again."
+        case .signInRequired:
+            "Sign in to your Sleep Paralysis Companion account to buy or restore a plan."
         case .unverifiedTransaction:
             "We could not verify this transaction with the App Store. Please try again."
         case let .purchaseFailed(message):

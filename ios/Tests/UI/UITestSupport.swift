@@ -261,7 +261,6 @@ extension SPCUITestHelper where Self: XCTestCase {
             makeHittable(saveSchedule, in: app)
         }
         saveSchedule.tap()
-        acceptNotificationPermissionIfNeeded()
         XCTAssertTrue(app.staticTexts["onboarding.plan.title"].waitForExistence(timeout: 8))
     }
 

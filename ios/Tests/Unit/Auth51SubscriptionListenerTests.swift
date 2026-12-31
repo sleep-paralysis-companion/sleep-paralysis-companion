@@ -376,13 +376,14 @@ final class Auth51SubscriptionListenerTests: XCTestCase {
         XCTAssertTrue(model.checkAccess(for: .personalAudio))
         XCTAssertTrue(model.checkAccess(for: .checkInHistory))
 
-        // 2. Sign out: observer terminates and a stale update delivered while signed out changes nothing.
+        // 2. Sign-out clears ownership immediately. A stale callback cannot restore access or revoke the next user.
         try await signOutA(model: model, harness: harness, service: service)
+        XCTAssertEqual(model.subscriptionEntitlement, .inactive)
         let staleDelivered = await service.broadcast(.revoked, updateCurrent: false)
         XCTAssertEqual(staleDelivered, 0)
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertTrue(model.subscriptionEntitlement.isActive)
-        XCTAssertFalse(model.subscriptionEntitlement.isRevoked)
+        XCTAssertEqual(model.subscriptionEntitlement, .inactive)
+        XCTAssertFalse(model.checkAccess(for: .personalAudio))
 
         // 3. Sign back in as A in the same root (no activate, no scene refresh, no Me/paywall).
         await service.resetPeakActiveCount()

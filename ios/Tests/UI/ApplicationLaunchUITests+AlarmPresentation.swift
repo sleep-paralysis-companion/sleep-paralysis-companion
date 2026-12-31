@@ -424,8 +424,24 @@ extension ApplicationLaunchUITests {
         makeHittable(manageLink, in: app)
         manageLink.tap()
         XCTAssertTrue(app.otherElements["schedule.alarmHistory"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons["schedule.history.add"].isHittable)
+        let back = app.buttons["schedule.history.back"]
+        let add = app.buttons["schedule.history.add"]
+        XCTAssertTrue(back.isHittable && add.isHittable)
+        let backTop = back.frame.minY
+        let addTop = add.frame.minY
+        let history = app.scrollViews.containing(.staticText, identifier: "Alarm History").firstMatch
+        XCTAssertTrue(history.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(history.frame.minY, max(back.frame.maxY, add.frame.maxY))
         capture("b3-3-xxxl-alarm-history", app: app)
+        history.swipeUp()
+        XCTAssertEqual(back.frame.minY, backTop, accuracy: 1)
+        XCTAssertEqual(add.frame.minY, addTop, accuracy: 1)
+        XCTAssertTrue(back.isHittable && add.isHittable)
+        let statusBar = app.statusBars.firstMatch
+        if statusBar.exists {
+            XCTAssertGreaterThanOrEqual(min(back.frame.minY, add.frame.minY), statusBar.frame.maxY)
+        }
+        capture("b3-3-xxxl-alarm-history-scrolled", app: app)
         app.terminate()
     }
 }

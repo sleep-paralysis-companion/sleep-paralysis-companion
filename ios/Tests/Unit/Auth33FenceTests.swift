@@ -11,7 +11,7 @@ final class Auth33FenceTests: XCTestCase {
         try Auth33Fence.prepare(url)
         try Auth33Fence.verify(url)
         XCTAssertThrowsError(try LocalDatabase(path: url.path)) { error in
-            XCTAssertEqual(error as? LocalDatabaseError, .unsupportedNewerSchema(found: 2_147_483_647, supported: 13))
+            XCTAssertEqual(error as? LocalDatabaseError, .unsupportedNewerSchema(found: 2_147_483_647, supported: 14))
         }
         try Auth33Fence.verify(url)
     }
@@ -36,7 +36,7 @@ final class Auth33FenceTests: XCTestCase {
         let database = try LocalDatabase(path: url.path)
         let pool = await database.pool
         let version = try await database.schemaVersion()
-        XCTAssertEqual(version, 13)
+        XCTAssertEqual(version, LocalSchema.currentVersion)
         try pool.close()
     }
 }

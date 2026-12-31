@@ -38,7 +38,7 @@ final class Auth33DatabaseTests: XCTestCase {
             let copied = try Auth33Database.inspect(root, principal: principal, profile: Phase1BFixture.profileID)
             XCTAssertTrue(copied.fingerprint == original.fingerprint)
             try Auth33Database.compare(original, copied)
-            for target in (history.version + 1) ... 13 {
+            for target in (history.version + 1) ... LocalSchema.currentVersion {
                 try Auth33Database.upgrade(root, to: target)
                 let upgraded = try Auth33Database.inspect(root, principal: principal, profile: Phase1BFixture.profileID)
                 try Auth33Database.compare(original, upgraded)

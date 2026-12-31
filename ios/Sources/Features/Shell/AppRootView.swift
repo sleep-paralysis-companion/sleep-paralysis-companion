@@ -212,6 +212,11 @@ private struct SessionContent: View {
             PaywallView(model: model, presentation: .onboarding) {
                 model.skipOnboardingPlan()
             }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                if phase == .active {
+                    model.onboardingPlanAppeared()
+                }
+            }
             .toolbar(.hidden, for: .navigationBar)
             .navigationBarBackButtonHidden(true)
         case .home:

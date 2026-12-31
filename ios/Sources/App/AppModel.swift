@@ -124,6 +124,9 @@ final class AppModel {
     var isPaywallPresented: Bool = false
     private(set) var paywallSessionID: UUID?
     private(set) var paywallSource = "manual"
+    @ObservationIgnored private var pendingOnboardingPlan: PendingOnboardingPlan = .none
+    @ObservationIgnored private var isCompletingPlan = false
+    @ObservationIgnored private var isSavingOnboardingSchedule = false
     var hasPresentedOnboardingPaywall: Bool {
         guard let profileID else { return false }
         return hasShownOnboardingPaywall(for: profileID)
@@ -139,7 +142,14 @@ final class AppModel {
     private(set) var accountAccessState = AccountAccessState.signedOut
     private(set) var savedAccountEntryHint = SavedAccountEntryHint.empty
     private(set) var profileID: UUID?
-    private(set) var userID: UUID?
+    private(set) var userID: UUID? {
+        didSet {
+            if oldValue != userID {
+                bindStoreKitToCurrentAccount()
+            }
+        }
+    }
+
     private(set) var questionnaireDraft: QuestionnaireDraft?
     private(set) var persona: PersonaAnswerAggregate?
     private(set) var personalClips: [PersonalAudioClipMetadata] = []
@@ -369,7 +379,7 @@ final class AppModel {
     @ObservationIgnored private var isClosingAccount = false
     private(set) var store: IntegratedPhase1Store
     let authentication: any OAuthSessionServicing
-    let subscriptionService: any SubscriptionServiceProtocol
+    private(set) var subscriptionService: any SubscriptionServiceProtocol
     private let accountDeletionGateway: (any AccountDeletionGateway)?
     private let accountDeletionIdentifier: any IdentifierGenerating
     private let accountDeletionClock: any Phase1BClock
@@ -446,8 +456,7 @@ final class AppModel {
     }
 
     private func matchesSubscriptionPublication(_ token: SubscriptionPublicationToken) -> Bool {
-        guard !usesInstallation || permitsPresentation else { return false }
-        return subscriptionPublicationToken == token
+        permitsPresentation && subscriptionPublicationToken == token
     }
 
     private func identifyAnalytics(userID: UUID?) {
@@ -640,6 +649,18 @@ final class AppModel {
         }
     }
 
+    /// A signed-in session owns its own StoreKit stream, cached status and in-flight refresh.
+    /// Never retarget a running service to a different person, even during a same-device switch.
+    private func bindStoreKitToCurrentAccount() {
+        guard let previous = subscriptionService as? StoreKitSubscriptionService else { return }
+        previous.retire()
+        entitlementUpdatesTask?.cancel()
+        subscriptionEntitlement = .inactive
+        subscriptionService = userID.map { StoreKitSubscriptionService.live(for: $0) }
+            ?? StoreKitSubscriptionService.live()
+        Task { await previous.stopTransactionListener() }
+    }
+
     private func observeEntitlementUpdates() {
         entitlementUpdatesTask?.cancel()
         let token = subscriptionPublicationToken
@@ -680,7 +701,12 @@ final class AppModel {
                 trackColdOpenIfNeeded()
                 return true
             }
-            if ProcessInfo.processInfo.environment["SPC_UI_TEST_OPEN_ME"] == "1" {
+            if environment["SPC_UI_TEST_OPEN_ME"] == "1" {
+                if let rawID = environment["SPC_UI_TEST_AUTHENTICATED_USER_ID"], let id = UUID(uuidString: rawID) {
+                    userID = id
+                    observeEntitlementUpdates()
+                    Task { [weak self] in await self?.loadSubscriptionsAndRefreshEntitlements() }
+                }
                 launchDestination = .home
                 selectedTab = .me
                 path = []
@@ -818,6 +844,10 @@ final class AppModel {
     }
 
     private func loadSubscriptionsAndRefreshEntitlements() async {
+        // Before an accepted login, there is no StoreKit owner to refresh.
+        if let live = subscriptionService as? StoreKitSubscriptionService, live.userID == nil {
+            return
+        }
         guard !usesInstallation || permitsPresentation else { return }
         let token = subscriptionPublicationToken
         do {
@@ -1354,16 +1384,25 @@ final class AppModel {
             feedbackMessage = "Choose a valid sleep and wake time."
             return
         }
+        guard permitsPresentation, !isSavingOnboardingSchedule, launchDestination != .chooseYourPlan else { return }
         let isCompletingOnboarding = launchDestination == .sleepSchedule
+        isSavingOnboardingSchedule = isCompletingOnboarding
+        let plan: PendingOnboardingPlan = if isCompletingOnboarding {
+            requestPermission ? .showThenRequestReminders : .show
+        } else {
+            .none
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { isSavingOnboardingSchedule = false }
             do {
                 let wakePreference = try await store.saveSchedule(
                     schedule,
                     profileID: profileID,
-                    userID: userID
+                    userID: userID,
+                    pendingPlan: plan
                 )
-                guard self.userID == userID, self.profileID == profileID else { return }
+                guard permitsPresentation, self.userID == userID, self.profileID == profileID else { return }
                 if self.profile?.id == profileID,
                    self.profile?.onboardingCompletedAt == nil
                 {
@@ -1378,23 +1417,14 @@ final class AppModel {
                     updatedAt: wakePreference.updatedAt
                 )
                 alarmSchedules = [namedSchedule]
-                if isCompletingOnboarding, launchDestination == .sleepSchedule {
-                    resetNavigation()
-                    selectedTab = .home
-                    if subscriptionEntitlement.isActive {
-                        launchDestination = .home
-                    } else if !hasShownOnboardingPaywall(for: profileID) {
-                        markOnboardingPaywallShown(for: profileID)
-                        launchDestination = .chooseYourPlan
-                        trackPaywallImpression(source: "onboarding")
-                    } else {
-                        launchDestination = .home
-                    }
-                } else if !isCompletingOnboarding {
-                    launchDestination = .home
-                    resetNavigation()
-                    selectedTab = .home
+                if isCompletingOnboarding {
+                    guard launchDestination == .sleepSchedule else { return }
+                    resumeOnboardingPlan(plan)
+                    return
                 }
+                launchDestination = .home
+                resetNavigation()
+                selectedTab = .home
                 await refreshScheduleDeviceArtifacts(
                     requestPermission: requestPermission,
                     userID: userID,
@@ -1993,7 +2023,7 @@ final class AppModel {
         surfaceWakeAlarmWarnings: Bool = true
     ) async {
         guard !usesInstallation else { return }
-        guard permitsPresentation, !isClosingAccount else { return }
+        guard permitsPresentation, !isClosingAccount, pendingOnboardingPlan == .none else { return }
         let expectedUserID = userID ?? self.userID
         let expectedProfileID = profileID ?? self.profileID
 
@@ -2013,7 +2043,9 @@ final class AppModel {
             }
         }
 
-        guard self.userID == expectedUserID, self.profileID == expectedProfileID else { return }
+        guard self.userID == expectedUserID, self.profileID == expectedProfileID,
+              permitsPresentation, pendingOnboardingPlan == .none
+        else { return }
 
         let currentSchedules = alarmSchedules
         var outcomes: [WakeAlarmSchedulingOutcome] = []
@@ -2199,27 +2231,41 @@ final class AppModel {
             applyInstallationMedia(.importFile(url))
             return
         }
-        guard let profileID, let userID else { return }
+        guard permitsPresentation, let profileID, let userID else { return }
+        guard personalClips.count < PersonalAudioPolicy.maximumClipCount else {
+            feedbackMessage = PersonalAudioImportError.message(
+                for: PersonaAudioValidationError.maximumPersonalAudioClipsReached
+            )
+            return
+        }
+        let destination = store
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let clipID = UUID()
+            @MainActor func isCurrentAccount() -> Bool {
+                self.permitsPresentation && self.profileID == profileID && self.userID == userID
+                    && self.store === destination
+            }
+            guard isCurrentAccount() else { return }
             do {
                 let metadata = try await audioFiles.importClip(
                     from: url,
                     profileID: profileID,
-                    clipID: clipID
+                    clipID: UUID()
                 )
                 try await PersonalAudioLifecycleCoordinator.persistImported(
                     persistMetadata: {
-                        try await self.store.saveClip(metadata, userID: userID)
+                        guard isCurrentAccount() else { throw CancellationError() }
+                        try await destination.saveClip(metadata, userID: userID)
                     },
                     removeCommittedBytes: {
                         try await self.audioFiles.delete(metadata)
                     }
                 )
+                guard isCurrentAccount() else { return }
                 personalClips.append(metadata)
             } catch {
-                feedbackMessage = "That audio file could not be imported. No partial copy was kept."
+                guard isCurrentAccount(), !(error is CancellationError) else { return }
+                feedbackMessage = PersonalAudioImportError.message(for: error)
             }
         }
     }
@@ -4829,6 +4875,8 @@ final class AppModel {
             launchDestination = .question(.episodeFrequency)
         } else if snapshot.profile.onboardingCompletedAt == nil {
             launchDestination = .personalAudio
+        } else if snapshot.pendingOnboardingPlan != .none {
+            resumeOnboardingPlan(snapshot.pendingOnboardingPlan)
         } else {
             launchDestination = .home
             restore(restoredState, profileID: snapshot.profile.id)
@@ -4837,12 +4885,13 @@ final class AppModel {
 
         if !usesInstallation {
             observeEntitlementUpdates()
-            if accountRoot != nil {
+            if accountRoot != nil || subscriptionService is StoreKitSubscriptionService {
                 Task { [weak self] in await self?.loadSubscriptionsAndRefreshEntitlements() }
             }
         }
 
         backgroundRefreshTask?.cancel()
+        guard snapshot.pendingOnboardingPlan == .none else { return }
         let expectedUserID = session.userID
         let expectedProfileID = snapshot.profile.id
         backgroundRefreshTask = Task { @MainActor [weak self] in
@@ -4950,17 +4999,17 @@ final class AppModel {
             task.cancel()
         }
         activeSleepTrackDownloadTasks.removeAll()
+        isPaywallPresented = false
+        paywallSessionID = nil
+        paywallSource = "manual"
+        purchaseErrorMessage = nil
+        purchasePendingMessage = nil
+        isPurchasing = false
+        isRestoring = false
+        subscriptionEntitlement = .inactive
+        availableProducts = []
+        subscriptionGroupID = nil
         if usesInstallation {
-            isPaywallPresented = false
-            paywallSessionID = nil
-            paywallSource = "manual"
-            purchaseErrorMessage = nil
-            purchasePendingMessage = nil
-            isPurchasing = false
-            isRestoring = false
-            subscriptionEntitlement = .inactive
-            availableProducts = []
-            subscriptionGroupID = nil
             hasTrackedColdOpen = false
             hasEnteredBackgroundSinceLaunch = false
             sleepSessionStartedAt = nil
@@ -4977,6 +5026,8 @@ final class AppModel {
         session = nil
         accountDeletionCoordinator = nil
         pendingAccountDeletionSession = nil
+        pendingOnboardingPlan = .none
+        isCompletingPlan = false
         userID = nil
         profileID = nil
         profile = nil
@@ -5101,9 +5152,8 @@ final class AppModel {
     }
 
     private var isSubscriptionPublicationActive: Bool {
-        !usesInstallation || (
-            permitsPresentation && launchDestination != .loading && launchDestination != .authentication
-        )
+        guard permitsPresentation else { return false }
+        return !usesInstallation || (launchDestination != .loading && launchDestination != .authentication)
     }
 
     func presentPaywall(source: String = "manual") {
@@ -5124,18 +5174,73 @@ final class AppModel {
         trackAnalytics(.paywallViewed, parameters: ["source": source])
     }
 
-    func skipOnboardingPlan() {
-        guard permitsPresentation, launchDestination == .chooseYourPlan else { return }
-        launchDestination = .home
+    private func resumeOnboardingPlan(_ plan: PendingOnboardingPlan) {
+        pendingOnboardingPlan = plan
         resetNavigation()
         selectedTab = .home
+        if subscriptionEntitlement.isActive {
+            completeOnboardingPlan()
+        } else {
+            launchDestination = .chooseYourPlan
+        }
+    }
+
+    /// An active presentation is an impression, not a completed checkout. If
+    /// interrupted here, return to this step until Skip or verified access.
+    func onboardingPlanAppeared() {
+        guard permitsPresentation, launchDestination == .chooseYourPlan, let profileID,
+              !subscriptionEntitlement.isActive, !hasShownOnboardingPaywall(for: profileID)
+        else { return }
+        markOnboardingPaywallShown(for: profileID)
+        trackPaywallImpression(source: "onboarding")
+    }
+
+    func skipOnboardingPlan() {
+        guard permitsPresentation, launchDestination == .chooseYourPlan else { return }
         purchaseErrorMessage = nil
         purchasePendingMessage = nil
-        surfaceDeferredScheduleWarningsIfNeeded()
+        completeOnboardingPlan()
     }
 
     private func finishOnboardingPlanIfPresented() {
         guard permitsPresentation, launchDestination == .chooseYourPlan else { return }
+        completeOnboardingPlan()
+    }
+
+    private func completeOnboardingPlan() {
+        guard !isCompletingPlan else { return }
+        guard pendingOnboardingPlan != .none, let userID, let profileID else {
+            enterHomeAfterPlan()
+            return
+        }
+        let plan = pendingOnboardingPlan
+        isCompletingPlan = true
+        Task { @MainActor [weak self, store] in
+            do {
+                try await store.completeOnboardingPlan(profileID: profileID, userID: userID)
+            } catch {
+                guard let self, self.permitsPresentation,
+                      self.profileID == profileID, self.userID == userID else { return }
+                self.isCompletingPlan = false
+                self.launchDestination = .chooseYourPlan
+                self.feedbackMessage = "We couldn’t save your setup. Tap Skip to try again."
+                return
+            }
+            guard let self, self.permitsPresentation,
+                  self.profileID == profileID, self.userID == userID else { return }
+            self.isCompletingPlan = false
+            self.pendingOnboardingPlan = .none
+            self.enterHomeAfterPlan()
+            // System permission dialogs must never cover checkout.
+            await self.refreshScheduleDeviceArtifacts(
+                requestPermission: plan == .showThenRequestReminders,
+                userID: userID,
+                profileID: profileID
+            )
+        }
+    }
+
+    private func enterHomeAfterPlan() {
         launchDestination = .home
         resetNavigation()
         selectedTab = .home
@@ -5208,6 +5313,8 @@ final class AppModel {
 
     private func userFacingErrorMessage(for error: SubscriptionError) -> String {
         switch error {
+        case .accountOwnershipConflict, .unlinkedPurchase, .signInRequired:
+            return error.localizedDescription
         case .productNotFound:
             return "The selected subscription option is currently unavailable. Please try again later."
         case .unverifiedTransaction:
@@ -5606,6 +5713,8 @@ private extension ProductCapability {
 private extension SubscriptionError {
     var analyticsReason: String {
         switch self {
+        case .accountOwnershipConflict, .unlinkedPurchase, .signInRequired:
+            "account_unavailable"
         case .productNotFound:
             "product_not_found"
         case .unverifiedTransaction:

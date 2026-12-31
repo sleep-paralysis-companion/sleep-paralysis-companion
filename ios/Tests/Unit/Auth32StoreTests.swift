@@ -275,11 +275,12 @@ final class Auth32StoreTests: XCTestCase {
         let statements = [
             "UPDATE local_profiles SET ownership = 'guestLocal', accountUserID = NULL, accountLinkState = 'localOnly'",
             "UPDATE local_profiles SET ownership = 'formerAccountProtected'",
-            "UPDATE spc_schema_metadata SET schema_version = 14",
+            "UPDATE spc_schema_metadata SET schema_version = 15",
             "ALTER TABLE local_profiles ADD COLUMN unexpected TEXT",
             "UPDATE account_bindings SET requiresReauthentication = 1",
             "DELETE FROM grdb_migrations WHERE identifier = 'v12_settings_replay'",
             "DELETE FROM grdb_migrations WHERE identifier = 'v13_final_wake_alarm'",
+            "DELETE FROM grdb_migrations WHERE identifier = 'v14_pending_onboarding_plan'",
             "UPDATE sync_operations SET baseRevision = baseRevision + 1 WHERE entityType = 'settings'",
             """
             INSERT INTO conversion_checkpoints (conversionID, profileID, expectedUserID, state, startedAt, updatedAt)

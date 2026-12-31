@@ -5,8 +5,14 @@ import StoreKitTest
 import XCTest
 
 final class StoreKitSubscriptionServiceTests: XCTestCase {
+    private let owner = UUID()
     private var sessionStorage: SKTestSession?
     private var serviceStorage: StoreKitSubscriptionService?
+
+    @discardableResult
+    private func buy(_ tier: SubscriptionProductTier, in session: SKTestSession) async throws -> Transaction {
+        try await session.buyProduct(identifier: tier.productID, options: [.appAccountToken(owner)])
+    }
 
     private func requireLiveStoreKitProducts() async throws {
         let service = try XCTUnwrap(serviceStorage)
@@ -187,7 +193,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         testSession.disableDialogs = true
         sessionStorage = testSession
 
-        serviceStorage = StoreKitSubscriptionService(autoStartListener: false)
+        serviceStorage = StoreKitSubscriptionService(userID: owner, autoStartListener: false)
     }
 
     override func tearDown() async throws {
@@ -197,8 +203,6 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         sessionStorage = nil
         try await super.tearDown()
     }
-
-    // MARK: - Product Fetching
 
     func testProductFetching_returnsAllThreeProductsWithCorrectIdentifiers() async throws {
         let service = try await requireService()
@@ -559,7 +563,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         let service = try XCTUnwrap(serviceStorage)
         let annual = try await service.product(for: .annual)
         let subscription = try XCTUnwrap(annual.subscription)
-        let transaction = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
+        let transaction = try await buy(.annual, in: session)
         try session.disableAutoRenewForTransaction(identifier: UInt(transaction.id))
         try await AppStore.sync()
 
@@ -579,7 +583,7 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
         XCTAssertTrue(observedCancellation, "StoreKitTest must publish disabled auto-renewal for this purchase")
 
         // Fresh service with empty availableProducts before refreshEntitlements()
-        let freshService = StoreKitSubscriptionService(autoStartListener: false)
+        let freshService = StoreKitSubscriptionService(userID: owner, autoStartListener: false)
         let refreshedStatus = await freshService.refreshEntitlements()
 
         XCTAssertTrue(refreshedStatus.isActive)
@@ -595,15 +599,15 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
 
     func testRefreshEntitlements_ignoresExpiredTierStatusWhenHigherTierIsActive() async throws {
         let session = try await requireSession()
-        _ = try await session.buyProduct(identifier: SubscriptionProductTier.monthly.productID)
+        try await buy(.monthly, in: session)
         try session.expireSubscription(productIdentifier: SubscriptionProductTier.monthly.productID)
-        _ = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
+        try await buy(.annual, in: session)
 
         try await AppStore.sync()
 
         // StoreKitTest can acknowledge purchases before StoreKit publishes the new
         // signed statuses on hosted runners; poll until the annual tier is visible.
-        let freshService = StoreKitSubscriptionService(autoStartListener: false)
+        let freshService = StoreKitSubscriptionService(userID: owner, autoStartListener: false)
         var refreshedStatus = await freshService.refreshEntitlements()
         for _ in 0 ..< 80 where refreshedStatus.activeTier != .annual {
             try await Task.sleep(for: .milliseconds(150))
@@ -647,10 +651,10 @@ final class StoreKitSubscriptionServiceTests: XCTestCase {
     func testRestorePurchases_restoresExistingEntitlements() async throws {
         let session = try await requireSession()
         // Simulate a purchase outside this service instance (e.g. on another device or prior install)
-        _ = try await session.buyProduct(identifier: SubscriptionProductTier.annual.productID)
+        try await buy(.annual, in: session)
 
         // Fresh service instance before restoration
-        let newService = StoreKitSubscriptionService(autoStartListener: false)
+        let newService = StoreKitSubscriptionService(userID: owner, autoStartListener: false)
         let initialStatus = await newService.currentEntitlement
         XCTAssertFalse(initialStatus.isActive, "Service before refresh or restore starts inactive")
 

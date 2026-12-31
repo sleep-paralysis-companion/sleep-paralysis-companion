@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 
 nonisolated enum LocalSchema {
-    static let currentVersion = 13
+    static let currentVersion = 14
 
     static func migrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -19,6 +19,7 @@ nonisolated enum LocalSchema {
         registerBedtimeReminderPreference(on: &migrator)
         registerSettingsReplay(on: &migrator)
         registerFinalWakeAlarm(on: &migrator)
+        registerPendingOnboardingPlan(on: &migrator)
         return migrator
     }
 
@@ -629,6 +630,18 @@ nonisolated enum LocalSchema {
             ALTER TABLE alarm_preferences ADD COLUMN finalWakeAlarmEnabled INTEGER NOT NULL DEFAULT 1
                 CHECK (finalWakeAlarmEnabled IN (0, 1));
             UPDATE spc_schema_metadata SET schema_version = 13 WHERE singleton = 1;
+            """)
+        }
+    }
+
+    private static func registerPendingOnboardingPlan(on migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v14_pending_onboarding_plan") { database in
+            // Existing completed profiles have no outstanding checkout. Only a
+            // new onboarding completion can create one.
+            try database.execute(sql: """
+            ALTER TABLE local_profiles ADD COLUMN pendingOnboardingPlan INTEGER NOT NULL DEFAULT 0
+                CHECK (pendingOnboardingPlan IN (0, 1, 2));
+            UPDATE spc_schema_metadata SET schema_version = 14 WHERE singleton = 1;
             """)
         }
     }

@@ -602,6 +602,11 @@ final class AppModelAccessPolicyTests: XCTestCase {
         await waitForAppModel { model.launchDestination == .chooseYourPlan }
 
         XCTAssertFalse(model.isPaywallPresented)
+        XCTAssertFalse(model.hasPresentedOnboardingPaywall)
+        XCTAssertFalse(analytics.events.contains { $0.event == .paywallViewed })
+        model.onboardingPlanAppeared()
+        model.onboardingPlanAppeared()
+        XCTAssertEqual(analytics.events.filter { $0.event == .paywallViewed }.count, 1)
         XCTAssertTrue(model.hasPresentedOnboardingPaywall)
         XCTAssertTrue(
             analytics.events.contains(
@@ -613,6 +618,7 @@ final class AppModelAccessPolicyTests: XCTestCase {
         )
 
         model.skipOnboardingPlan()
+        await waitForAppModel { model.launchDestination == .home }
         XCTAssertEqual(model.launchDestination, .home)
 
         // Later schedule edits from Home do not trigger another offer.
